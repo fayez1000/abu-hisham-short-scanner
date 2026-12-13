@@ -1,0 +1,206 @@
+name: Abu Hisham Market Universe Test V1.2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-market:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Download Nasdaq Trader files
+        run: |
+          curl -fSL --retry 2 --max-time 90 \
+            "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt" \
+            -o nasdaqlisted.txt
+
+          curl -fSL --retry 2 --max-time 90 \
+            "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt" \
+            -o otherlisted.txt
+
+      - name: Analyze Market Universe
+        run: |
+          python3 - <<'PY'
+          import csv
+          import json
+          import re
+          from collections import Counter
+
+          universe = {}
+          timestamps = {}
+          excluded = Counter()
+
+          common_pattern = re.compile(
+              r"\b(common stock|common shares|"
+              r"ordinary shares|ordinary stock)\b",
+              re.I
+          )
+
+          def load_file(filename, nasdaq=False):
+
+              with open(
+                  filename,
+                  encoding="utf-8-sig"
+              ) as f:
+                  lines = f.read().splitlines()
+
+              if len(lines) < 3:
+                  raise ValueError(
+                      "Empty or invalid file: " + filename
+                  )
+
+              footer = [
+                  x for x in lines
+                  if x.startswith("File Creation Time")
+              ]
+
+              if not footer:
+                  raise ValueError(
+                      "Missing footer: " + filename
+                  )
+
+              timestamps[filename] = footer[-1].split("|")[0]
+
+              reader = csv.DictReader(
+                  lines,
+                  delimiter="|"
+              )
+
+              required = {
+                  "Security Name",
+                  "ETF",
+                  "Test Issue"
+              }
+
+              if nasdaq:
+                  required.add("Symbol")
+              else:
+                  required.update({
+                      "ACT Symbol",
+                      "Exchange"
+                  })
+
+              if not required.issubset(
+                  set(reader.fieldnames or [])
+              ):
+                  raise ValueError(
+                      "Invalid columns: " + filename
+                  )
+
+              for row in reader:
+
+                  symbol = (
+                      row.get("Symbol")
+                      if nasdaq
+                      else row.get("ACT Symbol")
+                  )
+
+                  if not symbol:
+                      continue
+
+                  if symbol.startswith(
+                      "File Creation Time"
+                  ):
+                      continue
+
+                  if row.get("Test Issue") != "N":
+                      excluded["test_issue"] += 1
+                      continue
+
+                  if row.get("ETF") != "N":
+                      excluded["etf_or_unknown"] += 1
+                      continue
+
+                  if nasdaq:
+                      exchange = "NASDAQ"
+                  else:
+                      exchange = {
+                          "N": "NYSE",
+                          "A": "NYSEAMERICAN"
+                      }.get(row.get("Exchange"))
+
+                  if not exchange:
+                      excluded["other_exchange"] += 1
+                      continue
+
+                  name = row.get(
+                      "Security Name", ""
+                  )
+
+                  if common_pattern.search(name):
+                      equity_type = "COMMON_CANDIDATE"
+                  else:
+                      equity_type = "UNVERIFIED"
+
+                  universe[symbol] = {
+                      "exchange": exchange,
+                      "equity_type": equity_type
+                  }
+
+          load_file("nasdaqlisted.txt", True)
+          load_file("otherlisted.txt")
+
+          if not universe:
+              raise ValueError("Empty universe")
+
+          exchange_counts = Counter(
+              x["exchange"]
+              for x in universe.values()
+          )
+
+          type_counts = Counter(
+              x["equity_type"]
+              for x in universe.values()
+          )
+
+          symbols = [
+              "AAPL", "MSFT", "KAPA",
+              "DRMA", "NXAT", "GMEX",
+              "NXL", "UK", "ELPW",
+              "DBGI", "TRNR", "TGHL",
+              "ZCMD", "GNLN", "BRNX",
+              "CHGA", "PASW", "CETX",
+              "CENN", "MYSZ", "AUUD",
+              "JTAI", "WLGSF"
+          ]
+
+          print("=" * 50)
+          print("MARKET UNIVERSE TEST V1.2")
+          print("=" * 50)
+
+          for symbol in symbols:
+              row = universe.get(symbol)
+
+              if row:
+                  print(
+                      symbol,
+                      row["exchange"],
+                      row["equity_type"]
+                  )
+              else:
+                  print(
+                      symbol,
+                      "NOT_IN_ELIGIBLE_UNIVERSE"
+                  )
+
+          print("=" * 50)
+
+          print(json.dumps({
+              "version": "MARKET-TEST-V1.2",
+              "source": "Nasdaq Trader",
+              "total_eligible_listings": len(universe),
+              "exchanges": dict(exchange_counts),
+              "equity_types": dict(type_counts),
+              "excluded": dict(excluded),
+              "source_timestamps": timestamps,
+              "market_cap_verified": False,
+              "equity_type_verified": False,
+              "directory_test_completed": True
+          }, indent=2))
+
+          print("TEST COMPLETED")
+          PY
