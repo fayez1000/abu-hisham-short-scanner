@@ -1,0 +1,544 @@
+
+name: Abu Hisham Cross Verification V1.4
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cross-verification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install yfinance requests
+
+      - name: Cross Verification
+        run: |
+          python3 - <<'PY'
+          import csv
+          import io
+          import json
+          import math
+          import time
+          import re
+          import ftplib
+          import requests
+          import yfinance as yf
+
+          from datetime import datetime, timezone
+
+          VERSION = "CROSS-VERIFICATION-V1.4"
+          MAX_MARKET_CAP = 5000000
+
+          SYMBOLS = [
+              "AAPL", "MSFT",
+              "KAPA", "DRMA", "NXAT",
+              "GMEX", "NXL", "UK",
+              "ELPW", "DBGI", "TRNR",
+              "TGHL", "ZCMD", "GNLN",
+              "BRNX", "CHGA", "PASW",
+              "CETX", "CENN", "MYSZ",
+              "AUUD", "JTAI", "WLGSF"
+          ]
+
+          YAHOO_EXCHANGES = {
+              "NMS": "NASDAQ",
+              "NGM": "NASDAQ",
+              "NCM": "NASDAQ",
+              "NYQ": "NYSE",
+              "ASE": "NYSEAMERICAN"
+          }
+
+          BASE = (
+              "https://www.nasdaqtrader.com/"
+              "dynamic/SymDir/"
+          )
+
+          print("=" * 65)
+          print("ABU HISHAM SHORT SCANNER")
+          print(VERSION)
+          print("=" * 65)
+
+          def download_directory(filename):
+              response = requests.get(
+                  BASE + filename,
+                  timeout=30
+              )
+              response.raise_for_status()
+
+              content = response.text
+              if "File Creation Time:" not in content:
+                  raise ValueError(
+                      "Directory footer missing"
+                  )
+
+              return list(csv.DictReader(
+                  io.StringIO(content),
+                  delimiter="|"
+              ))
+
+          def classify_security(name):
+              name = (name or "").lower()
+
+              excluded = (
+                  r"\b(warrants?|rights?|units?|"
+                  r"preferred|debentures?|"
+                  r"notes?|etf|etn)\b"
+              )
+
+              if re.search(excluded, name):
+                  return "EXCLUDED_SECURITY"
+
+              if re.search(
+                  r"\b(common stock|common shares|"
+                  r"ordinary shares)\b",
+                  name
+              ):
+                  return "COMMON_CANDIDATE"
+
+              return "UNVERIFIED"
+
+          universe = {}
+
+          for row in download_directory(
+              "nasdaqlisted.txt"
+          ):
+              symbol = row.get("Symbol", "").strip()
+
+              if not symbol:
+                  continue
+
+              if symbol.startswith("File Creation"):
+                  continue
+
+              if row.get("Test Issue") != "N":
+                  continue
+
+              if row.get("ETF") != "N":
+                  continue
+
+              name = row.get("Security Name", "")
+
+              universe[symbol] = {
+                  "exchange": "NASDAQ",
+                  "name": name,
+                  "equity_type": classify_security(name)
+              }
+
+          other_exchanges = {
+              "N": "NYSE",
+              "A": "NYSEAMERICAN"
+          }
+
+          for row in download_directory(
+              "otherlisted.txt"
+          ):
+              symbol = row.get(
+                  "ACT Symbol", ""
+              ).strip()
+
+              exchange = other_exchanges.get(
+                  row.get("Exchange")
+              )
+
+              if not symbol or not exchange:
+                  continue
+
+              if row.get("Test Issue") != "N":
+                  continue
+
+              if row.get("ETF") != "N":
+                  continue
+
+              name = row.get("Security Name", "")
+
+              universe[symbol] = {
+                  "exchange": exchange,
+                  "name": name,
+                  "equity_type": classify_security(name)
+              }
+
+          print("DIRECTORY ROWS:", len(universe))
+
+          ibkr = {}
+          ibkr_loaded = False
+          ibkr_error = None
+          ibkr_timestamp = None
+          ibkr_eof = False
+
+          def parse_number(value):
+              try:
+                  value = str(value).strip()
+
+                  if value.startswith(">"):
+                      return None
+
+                  value = value.replace(",", "")
+                  number = float(value)
+
+                  if not math.isfinite(number):
+                      return None
+
+                  return number
+
+              except (ValueError, TypeError):
+                  return None
+
+          try:
+              lines = []
+
+              with ftplib.FTP(
+                  "ftp3.interactivebrokers.com",
+                  timeout=30
+              ) as ftp:
+                  ftp.login(
+                      user="shortstock",
+                      passwd=""
+                  )
+                  ftp.retrlines(
+                      "RETR usa.txt",
+                      lines.append
+                  )
+
+              header = None
+
+              for line in lines:
+                  if line.startswith("#BOF"):
+                      ibkr_timestamp = line
+                      continue
+
+                  if line.startswith("#EOF"):
+                      ibkr_eof = True
+                      continue
+
+                  if line.startswith("#SYM"):
+                      header = [
+                          x.strip().upper()
+                          for x in line.lstrip(
+                              "#"
+                          ).split("|")
+                      ]
+                      continue
+
+                  if line.startswith("#") or not header:
+                      continue
+
+                  values = line.split("|")
+                  row = dict(zip(header, values))
+
+                  symbol = row.get("SYM", "").strip()
+                  currency = row.get(
+                      "CUR", row.get("CURRENCY", "")
+                  ).strip()
+
+                  if not symbol or currency != "USD":
+                      continue
+
+                  available_raw = row.get(
+                      "AVAILABLE"
+                  )
+
+                  fee_raw = row.get(
+                      "FEERATE",
+                      row.get("FEE RATE")
+                  )
+
+                  record = {
+                      "available": parse_number(
+                          available_raw
+                      ),
+                      "available_raw": available_raw,
+                      "cost_to_borrow": parse_number(
+                          fee_raw
+                      ),
+                      "cost_to_borrow_raw": fee_raw
+                  }
+
+                  ibkr.setdefault(
+                      symbol, []
+                  ).append(record)
+
+              if not ibkr_eof:
+                  raise ValueError("IBKR EOF missing")
+
+              if not ibkr:
+                  raise ValueError("IBKR rows missing")
+
+              if not header or "AVAILABLE" not in header:
+                  raise ValueError(
+                      "IBKR availability field missing"
+                  )
+
+              ibkr_loaded = True
+
+          except Exception as error:
+              ibkr_error = str(error)
+              print("IBKR ERROR:", ibkr_error)
+
+          print("IBKR LOADED:", ibkr_loaded)
+          print("IBKR SYMBOLS:", len(ibkr))
+
+          stats = {
+              "tested": 0,
+              "yahoo_received": 0,
+              "exchange_agreement": 0,
+              "exchange_conflict": 0,
+              "directory_missing": 0,
+              "market_cap_pass": 0,
+              "common_candidates": 0,
+              "ibkr_present": 0,
+              "ibkr_missing": 0,
+              "ibkr_unavailable": 0,
+              "ibkr_ambiguous": 0,
+              "explicit_zero": 0,
+              "preliminary_candidates": 0,
+              "errors": 0
+          }
+
+          results = []
+
+          for symbol in SYMBOLS:
+
+              stats["tested"] += 1
+              directory = universe.get(symbol)
+
+              result = {
+                  "symbol": symbol,
+                  "directory_exchange": (
+                      directory["exchange"]
+                      if directory else None
+                  ),
+                  "directory_equity_type": (
+                      directory["equity_type"]
+                      if directory else "UNVERIFIED"
+                  ),
+                  "common_stock_verified": False,
+                  "market_cap_independently_verified": False,
+                  "short_availability": None,
+                  "cost_to_borrow": None,
+                  "preliminary_candidate": False,
+                  "final_verified": False
+              }
+
+              try:
+                  info = yf.Ticker(symbol).get_info()
+
+                  if not info:
+                      raise ValueError(
+                          "Empty Yahoo response"
+                      )
+
+                  stats["yahoo_received"] += 1
+
+                  cap = info.get("marketCap")
+                  currency = info.get("currency")
+                  quote_type = info.get("quoteType")
+
+                  yahoo_exchange = YAHOO_EXCHANGES.get(
+                      info.get("exchange")
+                  )
+
+                  valid_cap = (
+                      isinstance(cap, (int, float))
+                      and not isinstance(cap, bool)
+                      and math.isfinite(cap)
+                      and cap > 0
+                      and currency == "USD"
+                  )
+
+                  cap_pass = (
+                      valid_cap
+                      and cap < MAX_MARKET_CAP
+                  )
+
+                  if cap_pass:
+                      stats["market_cap_pass"] += 1
+
+                  if not directory:
+                      exchange_status = "DIRECTORY_MISSING"
+                      stats["directory_missing"] += 1
+
+                  elif (
+                      yahoo_exchange
+                      == directory["exchange"]
+                  ):
+                      exchange_status = "AGREEMENT"
+                      stats["exchange_agreement"] += 1
+
+                  else:
+                      exchange_status = "CONFLICT"
+                      stats["exchange_conflict"] += 1
+
+                  common_candidate = (
+                      directory is not None
+                      and directory["equity_type"]
+                      == "COMMON_CANDIDATE"
+                      and quote_type == "EQUITY"
+                  )
+
+                  if common_candidate:
+                      stats["common_candidates"] += 1
+
+                  result.update({
+                      "name": info.get("shortName"),
+                      "price": info.get(
+                          "regularMarketPrice"
+                      ),
+                      "currency": currency,
+                      "market_cap": cap,
+                      "market_cap_pass": cap_pass,
+                      "yahoo_exchange": yahoo_exchange,
+                      "exchange_status": exchange_status,
+                      "yahoo_quote_type": quote_type,
+                      "common_candidate": common_candidate
+                  })
+
+                  records = ibkr.get(symbol, [])
+
+                  if not ibkr_loaded:
+                      result["ibkr_status"] = (
+                          "SOURCE_UNAVAILABLE"
+                      )
+                      stats["ibkr_unavailable"] += 1
+
+                  elif not records:
+                      result["ibkr_status"] = "NOT_IN_FILE"
+                      stats["ibkr_missing"] += 1
+
+                  elif len(records) != 1:
+                      result["ibkr_status"] = (
+                          "AMBIGUOUS_SYMBOL"
+                      )
+                      stats["ibkr_ambiguous"] += 1
+
+                  else:
+                      stats["ibkr_present"] += 1
+                      record = records[0]
+                      available = record["available"]
+
+                      result["short_availability"] = (
+                          available
+                      )
+
+                      result["short_availability_raw"] = (
+                          record["available_raw"]
+                      )
+
+                      result["cost_to_borrow"] = (
+                          record["cost_to_borrow"]
+                      )
+
+                      if available == 0:
+                          result["ibkr_status"] = (
+                              "EXPLICIT_ZERO"
+                          )
+                          stats["explicit_zero"] += 1
+
+                      elif available is None:
+                          result["ibkr_status"] = (
+                              "VALUE_UNVERIFIED"
+                          )
+
+                      elif available > 0:
+                          result["ibkr_status"] = (
+                              "AVAILABLE"
+                          )
+
+                      else:
+                          result["ibkr_status"] = (
+                              "INVALID_VALUE"
+                          )
+
+                  preliminary = (
+                      cap_pass
+                      and exchange_status == "AGREEMENT"
+                      and common_candidate
+                  )
+
+                  result["preliminary_candidate"] = (
+                      preliminary
+                  )
+
+                  if preliminary:
+                      stats["preliminary_candidates"] += 1
+
+              except Exception as error:
+                  stats["errors"] += 1
+                  result["error"] = str(error)[:300]
+
+              results.append(result)
+
+              print(
+                  symbol,
+                  "CAP:", result.get("market_cap"),
+                  "EXCHANGE:", result.get("exchange_status"),
+                  "TYPE:", result.get("directory_equity_type"),
+                  "IBKR:", result.get("ibkr_status"),
+                  "CANDIDATE:",
+                  result["preliminary_candidate"]
+              )
+
+              time.sleep(2)
+
+          summary = {
+              "version": VERSION,
+              "checked_at": datetime.now(
+                  timezone.utc
+              ).isoformat(),
+              "sources": [
+                  "Nasdaq Trader",
+                  "Yahoo Finance",
+                  "Interactive Brokers"
+              ],
+              "market_cap_limit_usd": MAX_MARKET_CAP,
+              "directory_rows": len(universe),
+              "ibkr_loaded": ibkr_loaded,
+              "ibkr_eof_found": ibkr_eof,
+              "ibkr_timestamp": ibkr_timestamp,
+              "ibkr_error": ibkr_error,
+              "statistics": stats,
+              "missing_is_not_zero": True,
+              "common_stock_verified": False,
+              "market_cap_independently_verified": False,
+              "final_verified_matches": 0,
+              "test_completed": True
+          }
+
+          print("=" * 65)
+          print("DETAILED RESULTS")
+          print(json.dumps(results, indent=2))
+
+          print("=" * 65)
+          print("FINAL SUMMARY")
+          print(json.dumps(summary, indent=2))
+
+          print("=" * 65)
+
+          if not ibkr_loaded:
+              raise SystemExit(
+                  "FAILED: IBKR source unavailable"
+              )
+
+          if stats["yahoo_received"] != len(SYMBOLS):
+              raise SystemExit(
+                  "FAILED: Incomplete Yahoo data"
+              )
+
+          if stats["exchange_agreement"] == 0:
+              raise SystemExit(
+                  "FAILED: No exchange agreement"
+              )
+
+          print("CROSS VERIFICATION TEST COMPLETED")
+          PY
