@@ -1,0 +1,616 @@
+
+name: Abu Hisham Capital Intelligence V1.9.2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: abu-hisham-capital-v192
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests yfinance beautifulsoup4 lxml pyyaml
+
+      - name: Build inherited V1.9.1 engine
+        run: |
+          python3 - <<'PY'
+          import yaml
+          import subprocess
+          from pathlib import Path
+
+          source = Path(
+              ".github/workflows/capital-intelligence-v191.yml"
+          )
+
+          if not source.is_file():
+              raise SystemExit("V191_SOURCE_NOT_FOUND")
+
+          workflow = yaml.safe_load(
+              source.read_text(encoding="utf-8")
+          )
+
+          steps = workflow["jobs"][
+              "capital-intelligence"
+          ]["steps"]
+
+          required = [
+              "Build inherited V1.9 engine",
+              "Build Capital Intelligence V1.9.1"
+          ]
+
+          for name in required:
+              matches = [
+                  step["run"]
+                  for step in steps
+                  if step.get("name") == name
+              ]
+
+              if len(matches) != 1:
+                  raise SystemExit(
+                      "INHERITED_BUILD_NOT_FOUND: " + name
+                  )
+
+              subprocess.run(
+                  ["bash", "-e", "-c", matches[0]],
+                  check=True
+              )
+
+          if not Path(
+              "capital-engine-v191.py"
+          ).is_file():
+              raise SystemExit("V191_ENGINE_NOT_FOUND")
+
+          print("V191 INHERITED BUILD PASSED")
+          PY
+
+      - name: Build Capital Intelligence V1.9.2
+        run: |
+          python3 - <<'PY'
+          import ast
+          import textwrap
+          from pathlib import Path
+
+          code = Path(
+              "capital-engine-v191.py"
+          ).read_text(encoding="utf-8")
+
+          tree = ast.parse(code)
+
+          matches = [
+              node for node in tree.body
+              if isinstance(node, ast.FunctionDef)
+              and node.name == "parse_effect_xml"
+          ]
+
+          if len(matches) != 1:
+              raise SystemExit(
+                  "EFFECT_PARSER_NOT_FOUND"
+              )
+
+          node = matches[0]
+
+          lines = code.splitlines()
+
+          original = "\n".join(
+              lines[node.lineno - 1:node.end_lineno]
+          )
+
+          old = (
+              '    effective_date = normalize_date(\n'
+              '        single("effectivedate")\n'
+              '    )'
+          )
+
+          if original.count(old) != 1:
+              raise SystemExit(
+                  "EFFECT_DATE_PATCH_TARGET_NOT_FOUND"
+              )
+
+          replacement = textwrap.indent(
+              textwrap.dedent('''
+          from datetime import datetime
+
+          date_aliases = (
+              "finaleffectivenessdispdate",
+              "effectivedate",
+              "effectivenessdate",
+              "registrationeffectivedate"
+          )
+
+          def parse_effect_date_value(value):
+              value = str(value).strip()
+
+              formats = (
+                  "%Y-%m-%d",
+                  "%m/%d/%Y",
+                  "%m-%d-%Y",
+                  "%Y/%m/%d",
+                  "%B %d, %Y",
+                  "%b %d, %Y"
+              )
+
+              for fmt in formats:
+                  try:
+                      return datetime.strptime(
+                          value, fmt
+                      ).date().isoformat()
+
+                  except ValueError:
+                      continue
+
+              raise ValueError(
+                  "EFFECT_DATE_FORMAT_UNSUPPORTED:"
+                  + repr(value)[:80]
+              )
+
+          date_candidates = []
+          date_fields_used = []
+
+          for field in date_aliases:
+              values = fields.get(field, [])
+
+              if not values:
+                  continue
+
+              for value in values:
+                  normalized = parse_effect_date_value(
+                      value
+                  )
+
+                  date_candidates.append(normalized)
+
+              date_fields_used.append(field)
+
+          if not date_candidates:
+              available = ",".join(
+                  sorted(fields.keys())
+              )
+
+              raise ValueError(
+                  "EFFECT_DATE_FIELD_NOT_FOUND:"
+                  + available[:500]
+              )
+
+          unique_dates = set(date_candidates)
+
+          if len(unique_dates) != 1:
+              raise ValueError(
+                  "EFFECT_CONFLICTING_DATES:"
+                  + ",".join(sorted(unique_dates))
+              )
+
+          effective_date = next(iter(unique_dates))
+          ''').strip(), "    ")
+
+          patched = original.replace(
+              old, replacement, 1
+          )
+
+          return_target = (
+              '        "effective_date": effective_date,'
+          )
+
+          if patched.count(return_target) != 1:
+              raise SystemExit(
+                  "EFFECT_RETURN_PATCH_FAILED"
+              )
+
+          patched = patched.replace(
+              return_target,
+              return_target + "\n"
+              '        "effective_date_fields": date_fields_used,',
+              1
+          )
+
+          lines[
+              node.lineno - 1:node.end_lineno
+          ] = patched.splitlines()
+
+          code = "\n".join(lines)
+
+          tests = textwrap.dedent('''
+          def run_effect_v192_self_tests():
+              def fixture(
+                  date_field,
+                  date_value,
+                  extra=""
+              ):
+                  return (
+                      '<edgarSubmission '
+                      'xmlns="urn:effect-test">'
+                      '<submissionType>EFFECT</submissionType>'
+                      '<cik>0001234567</cik>'
+                      f'<{date_field}>{date_value}'
+                      f'</{date_field}>'
+                      '<fileNumber>333-123456</fileNumber>'
+                      f'{extra}'
+                      '</edgarSubmission>'
+                  ).encode()
+
+              valid_cases = [
+                  (
+                      "finalEffectivenessDispDate",
+                      "01/02/2020"
+                  ),
+                  (
+                      "finalEffectivenessDispDate",
+                      "2020-01-02"
+                  ),
+                  (
+                      "effectiveDate",
+                      "January 2, 2020"
+                  ),
+                  (
+                      "effectivenessDate",
+                      "2020/01/02"
+                  )
+              ]
+
+              for field, value in valid_cases:
+                  result = parse_effect_xml(
+                      fixture(field, value),
+                      "0001234567"
+                  )
+
+                  assert result[
+                      "effective_date"
+                  ] == "2020-01-02"
+
+                  assert result[
+                      "registration_effectiveness"
+                  ] is True
+
+                  assert result[
+                      "registration_link_verified"
+                  ] is False
+
+                  assert result[
+                      "share_issuance_verified"
+                  ] is False
+
+                  assert result[
+                      "reverse_split_verified"
+                  ] is False
+
+                  assert result[
+                      "capital_adjustment_applied"
+                  ] is False
+
+              same_date = parse_effect_xml(
+                  fixture(
+                      "finalEffectivenessDispDate",
+                      "01/02/2020",
+                      "<effectiveDate>"
+                      "2020-01-02"
+                      "</effectiveDate>"
+                  ),
+                  "0001234567"
+              )
+
+              assert same_date[
+                  "effective_date"
+              ] == "2020-01-02"
+
+              invalid_cases = [
+                  fixture(
+                      "unknownDate",
+                      "2020-01-02"
+                  ),
+                  fixture(
+                      "effectiveDate",
+                      "02/30/2020"
+                  ),
+                  fixture(
+                      "effectiveDate",
+                      "invalid-date"
+                  ),
+                  fixture(
+                      "effectiveDate",
+                      "2999-01-01"
+                  ),
+                  fixture(
+                      "finalEffectivenessDispDate",
+                      "01/02/2020",
+                      "<effectiveDate>"
+                      "2020-01-03"
+                      "</effectiveDate>"
+                  )
+              ]
+
+              for raw in invalid_cases:
+                  try:
+                      parse_effect_xml(
+                          raw, "0001234567"
+                      )
+
+                  except ValueError:
+                      continue
+
+                  raise AssertionError(
+                      "INVALID_EFFECT_DATE_ACCEPTED"
+                  )
+
+              print("V192 EFFECT DATE SELF TESTS PASSED")
+              print("XML NAMESPACE TEST PASSED")
+              print("DATE ALIAS TEST PASSED")
+              print("DATE FORMAT TEST PASSED")
+              print("DATE CONFLICT TEST PASSED")
+              print("CAPITAL PROTECTION TEST PASSED")
+
+          run_effect_v192_self_tests()
+          ''')
+
+          tree = ast.parse(code)
+
+          calls = [
+              node for node in tree.body
+              if isinstance(node, ast.Expr)
+              and isinstance(node.value, ast.Call)
+              and isinstance(node.value.func, ast.Name)
+              and node.value.func.id ==
+                  "run_effect_self_tests"
+          ]
+
+          if len(calls) != 1:
+              raise SystemExit(
+                  "SELF_TEST_INSERTION_FAILED"
+              )
+
+          lines = code.splitlines()
+
+          position = calls[0].end_lineno
+
+          lines[position:position] = (
+              "\n" + tests + "\n"
+          ).splitlines()
+
+          code = "\n".join(lines)
+
+          code = code.replace(
+              "CAPITAL-INTELLIGENCE-V1.9.1",
+              "CAPITAL-INTELLIGENCE-V1.9.2"
+          )
+
+          code = code.replace(
+              "CAPITAL INTELLIGENCE V1.9.1",
+              "CAPITAL INTELLIGENCE V1.9.2"
+          )
+
+          code = code.replace(
+              "capital-intelligence-v191.json",
+              "capital-intelligence-v192.json"
+          )
+
+          compile(
+              code,
+              "capital-engine-v192.py",
+              "exec"
+          )
+
+          Path(
+              "capital-engine-v192.py"
+          ).write_text(
+              code,
+              encoding="utf-8"
+          )
+
+          print("V1.9.2 ENGINE BUILD PASSED")
+          print("V1.9.1 SOURCE PRESERVED")
+          print("EFFECT DATE INTELLIGENCE ENABLED")
+          print("STRICT DATE CONFLICT PROTECTION")
+          print("CAPITAL VERIFICATION NOT RELAXED")
+          PY
+
+      - name: Capital Intelligence V1.9.2
+        run: python3 -u capital-engine-v192.py
+
+      - name: Compact Diagnostic Report
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from collections import Counter
+
+          path = Path(
+              "capital-intelligence-v192.json"
+          )
+
+          if not path.is_file():
+              raise SystemExit(
+                  "V192_REPORT_NOT_FOUND"
+              )
+
+          data = json.loads(
+              path.read_text(encoding="utf-8")
+          )
+
+          summary = data["summary"]
+          results = data["results"]
+
+          errors = []
+          coverage = []
+          candidates = []
+          effects = []
+          date_fields = Counter()
+
+          for result in results:
+              symbol = result.get("symbol")
+
+              for error in result.get(
+                  "document_errors", []
+              ):
+                  errors.append({
+                      "symbol": symbol,
+                      **error
+                  })
+
+              for document in result.get(
+                  "documents", []
+              ):
+                  effect = document.get(
+                      "registration_effectiveness"
+                  )
+
+                  if not isinstance(effect, dict):
+                      continue
+
+                  effects.append({
+                      "symbol": symbol,
+                      "accession": document.get(
+                          "accession"
+                      ),
+                      "source_url": document.get(
+                          "source_url"
+                      ),
+                      **effect
+                  })
+
+                  for field in effect.get(
+                      "effective_date_fields", []
+                  ):
+                      date_fields[field] += 1
+
+              filing = result.get(
+                  "filing_coverage", {}
+              )
+
+              if not result.get(
+                  "primary_document_coverage_ok"
+              ):
+                  coverage.append({
+                      "symbol": symbol,
+                      "status": result.get("status"),
+                      "relevant": filing.get(
+                          "total_relevant"
+                      ),
+                      "downloaded": len(
+                          result.get("documents", [])
+                      ),
+                      "limit_reached": filing.get(
+                          "document_limit_reached"
+                      ),
+                      "historical_errors": filing.get(
+                          "historical_errors", []
+                      )
+                  })
+
+              cap = result.get("market_cap", {})
+
+              value = cap.get(
+                  "calculated_market_cap"
+              )
+
+              if (
+                  cap.get("preliminary_agreement")
+                  and isinstance(value, (int, float))
+                  and not isinstance(value, bool)
+                  and 0 < value < 5000000
+              ):
+                  candidates.append({
+                      "symbol": symbol,
+                      "market_cap": value,
+                      "status": result.get("status"),
+                      "verified": False
+                  })
+
+          candidates.sort(
+              key=lambda item: item["market_cap"]
+          )
+
+          categories = Counter(
+              item.get("error", "UNKNOWN")
+              for item in errors
+          )
+
+          report = {
+              "version":
+                  "CAPITAL-INTELLIGENCE-V1.9.2",
+              "symbols_tested": len(results),
+              "statistics": summary.get("statistics"),
+              "previous_document_errors": 27,
+              "current_document_errors": len(errors),
+              "error_categories": dict(categories),
+              "document_errors": errors,
+              "coverage_issues_count": len(coverage),
+              "coverage_issues": coverage,
+              "effect_documents_parsed": len(effects),
+              "effect_date_fields": dict(date_fields),
+              "effect_documents": effects,
+              "preliminary_candidates": candidates,
+              "source_errors": summary.get(
+                  "source_errors", []
+              ),
+              "market_cap_limit_usd": 5000000,
+              "test_passed": summary.get("test_passed"),
+              "final_verified_matches": summary.get(
+                  "final_verified_matches"
+              )
+          }
+
+          Path(
+              "capital-diagnostic-v192.json"
+          ).write_text(
+              json.dumps(report, indent=2),
+              encoding="utf-8"
+          )
+
+          compact = {
+              key: value
+              for key, value in report.items()
+              if key != "effect_documents"
+          }
+
+          output = json.dumps(
+              compact, indent=2
+          )
+
+          print("=" * 60)
+          print("FINAL V1.9.2 COMPACT DIAGNOSTIC")
+          print("=" * 60)
+          print(output)
+          print("=" * 60)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as file:
+              file.write(
+                  "## Capital Intelligence V1.9.2\n"
+                  "```json\n" + output + "\n```\n"
+              )
+          PY
+
+      - name: Upload Capital Intelligence V1.9.2 Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v192-report
+          path: |
+            capital-intelligence-v192.json
+            capital-diagnostic-v192.json
+            capital-engine-v192.py
+          if-no-files-found: warn
+          retention-days: 90
