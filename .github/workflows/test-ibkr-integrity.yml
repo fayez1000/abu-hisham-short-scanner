@@ -1,0 +1,880 @@
+name: Abu Hisham IBKR Data Integrity V1.4.4
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ibkr-integrity-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests beautifulsoup4
+
+      - name: IBKR Data Integrity Verification
+        run: |
+          python3 - <<'PY'
+          import requests
+          import json
+          import re
+          import math
+          import hashlib
+
+          from collections import Counter
+          from bs4 import BeautifulSoup
+          from urllib.parse import urljoin, urlparse
+          from datetime import datetime, timezone
+
+          VERSION = "IBKR-INTEGRITY-V1.4.4"
+
+          PAGE = (
+              "https://www.interactivebrokers.com/"
+              "en/shortstock/shortstock_files.php"
+          )
+
+          MAX_FILE_BYTES = 30000000
+          MAX_AGE_DAYS = 3
+
+          SYMBOLS = [
+              "AAPL", "MSFT",
+              "KAPA", "DRMA", "NXAT",
+              "GMEX", "NXL", "UK",
+              "ELPW", "DBGI", "TRNR",
+              "TGHL", "ZCMD", "GNLN",
+              "BRNX", "CHGA", "PASW",
+              "CETX", "CENN", "MYSZ",
+              "AUUD", "JTAI", "WLGSF"
+          ]
+
+          REQUIRED_FIELDS = {
+              "SYM",
+              "CUR",
+              "NAME",
+              "CON",
+              "ISIN",
+              "REBATERATE",
+              "FEERATE",
+              "AVAILABLE",
+              "FIGI"
+          }
+
+          summary = {
+              "version": VERSION,
+              "checked_at": datetime.now(
+                  timezone.utc
+              ).isoformat(),
+              "source": "Interactive Brokers",
+              "protocol": "HTTPS",
+              "self_tests_passed": False,
+              "page_accessible": False,
+              "download_link_found": False,
+              "download_success": False,
+              "bof_found": False,
+              "eof_found": False,
+              "header_verified": False,
+              "row_count_verified": False,
+              "parser_verified": False,
+              "source_verified": False,
+              "freshness_verified": False,
+              "freshness_scope": "DATE_ONLY",
+              "missing_is_not_zero": True,
+              "expected_rows": None,
+              "actual_rows": 0,
+              "valid_rows": 0,
+              "invalid_rows": 0,
+              "usd_rows": 0,
+              "unique_symbols": 0,
+              "explicit_zero_count": 0,
+              "available_count": 0,
+              "missing_value_count": 0,
+              "bounded_value_count": 0,
+              "test_completed": False,
+              "test_passed": False,
+              "error": None
+          }
+
+          session = requests.Session()
+
+          session.headers.update({
+              "User-Agent":
+                  "AbuHishamShortScanner/1.4.4",
+              "Accept": "*/*"
+          })
+
+          def official_https(url):
+              parsed = urlparse(url)
+              host = parsed.hostname or ""
+
+              return (
+                  parsed.scheme == "https"
+                  and (
+                      host == "interactivebrokers.com"
+                      or host.endswith(
+                          ".interactivebrokers.com"
+                      )
+                  )
+              )
+
+          def parse_number(value):
+              if value is None:
+                  return None
+
+              value = str(value).strip()
+
+              if not value:
+                  return None
+
+              if value.startswith((">", "<")):
+                  return None
+
+              try:
+                  number = float(
+                      value.replace(",", "")
+                  )
+
+                  if not math.isfinite(number):
+                      return None
+
+                  return number
+
+              except (ValueError, TypeError):
+                  return None
+
+          def parse_availability(value):
+              raw = (
+                  str(value).strip()
+                  if value is not None
+                  else ""
+              )
+
+              if not raw:
+                  return None, "MISSING"
+
+              if raw.startswith((">", "<")):
+                  bound = parse_number(raw[1:])
+
+                  if (
+                      bound is not None
+                      and bound >= 0
+                      and bound.is_integer()
+                  ):
+                      return None, "BOUNDED_VALUE"
+
+                  return None, "INVALID_VALUE"
+
+              number = parse_number(raw)
+
+              if number is None:
+                  return None, "INVALID_VALUE"
+
+              if number < 0:
+                  return None, "INVALID_VALUE"
+
+              if not number.is_integer():
+                  return None, "INVALID_VALUE"
+
+              number = int(number)
+
+              if number == 0:
+                  return 0, "EXPLICIT_ZERO"
+
+              return number, "AVAILABLE"
+
+          def split_data_row(line, expected):
+              values = line.split("|")
+
+              if len(values) == expected:
+                  return values, "EXACT"
+
+              if (
+                  len(values) == expected + 1
+                  and values[-1] == ""
+              ):
+                  return values[:-1], (
+                      "TERMINAL_DELIMITER"
+                  )
+
+              return None, "FIELD_COUNT_MISMATCH"
+
+          def run_self_tests():
+              assert split_data_row(
+                  "A|B|C", 3
+              )[0] == ["A", "B", "C"]
+
+              assert split_data_row(
+                  "A|B|", 3
+              )[0] == ["A", "B", ""]
+
+              assert split_data_row(
+                  "A|B||", 3
+              )[0] == ["A", "B", ""]
+
+              assert split_data_row(
+                  "A|B|C|", 3
+              )[0] == ["A", "B", "C"]
+
+              assert split_data_row(
+                  "A|B", 3
+              )[0] is None
+
+              assert split_data_row(
+                  "A|B|C|D", 3
+              )[0] is None
+
+              assert parse_availability(
+                  "0"
+              ) == (0, "EXPLICIT_ZERO")
+
+              assert parse_availability(
+                  ""
+              ) == (None, "MISSING")
+
+              assert parse_availability(
+                  None
+              ) == (None, "MISSING")
+
+              assert parse_availability(
+                  ">10000000"
+              ) == (None, "BOUNDED_VALUE")
+
+              assert parse_availability(
+                  "1500"
+              ) == (1500, "AVAILABLE")
+
+              assert parse_availability(
+                  "-1"
+              ) == (None, "INVALID_VALUE")
+
+              assert parse_availability(
+                  "1.5"
+              ) == (None, "INVALID_VALUE")
+
+              assert parse_availability(
+                  "NaN"
+              ) == (None, "INVALID_VALUE")
+
+              print("SELF TESTS: PASS")
+
+          def discover_links():
+              response = session.get(
+                  PAGE,
+                  timeout=(15, 30)
+              )
+
+              response.raise_for_status()
+
+              if not official_https(response.url):
+                  raise ValueError(
+                      "Unexpected page destination"
+                  )
+
+              summary["page_accessible"] = True
+
+              soup = BeautifulSoup(
+                  response.text,
+                  "html.parser"
+              )
+
+              candidates = []
+
+              for row in soup.find_all("tr"):
+                  row_text = row.get_text(
+                      " ", strip=True
+                  )
+
+                  if not re.search(
+                      r"\busa\.txt\b",
+                      row_text,
+                      re.IGNORECASE
+                  ):
+                      continue
+
+                  summary["official_file_row"] = (
+                      row_text
+                  )
+
+                  for link in row.find_all(
+                      "a", href=True
+                  ):
+                      url = urljoin(
+                          response.url,
+                          link["href"]
+                      )
+
+                      if url not in candidates:
+                          candidates.append(url)
+
+              for link in soup.find_all(
+                  "a", href=True
+              ):
+                  if "usa.txt" in link["href"].lower():
+                      url = urljoin(
+                          response.url,
+                          link["href"]
+                      )
+
+                      if url not in candidates:
+                          candidates.append(url)
+
+              summary["discovered_links"] = candidates
+
+              valid = [
+                  url for url in candidates
+                  if official_https(url)
+              ]
+
+              if not valid:
+                  raise ValueError(
+                      "Official HTTPS link not found"
+                  )
+
+              summary["download_link_found"] = True
+
+              return valid
+
+          def download_file(links):
+              attempts = []
+
+              for url in links:
+                  attempt = {"url": url}
+
+                  try:
+                      with session.get(
+                          url,
+                          timeout=(15, 45),
+                          stream=True
+                      ) as response:
+
+                          response.raise_for_status()
+
+                          if not official_https(
+                              response.url
+                          ):
+                              raise ValueError(
+                                  "Unexpected redirect"
+                              )
+
+                          data = bytearray()
+
+                          for chunk in response.iter_content(
+                              chunk_size=65536
+                          ):
+                              data.extend(chunk)
+
+                              if len(data) > MAX_FILE_BYTES:
+                                  raise ValueError(
+                                      "File too large"
+                                  )
+
+                          content = data.decode(
+                              "utf-8-sig",
+                              errors="strict"
+                          )
+
+                          lines = [
+                              line for line
+                              in content.splitlines()
+                              if line.strip()
+                          ]
+
+                          if not lines:
+                              raise ValueError(
+                                  "Empty file"
+                              )
+
+                          if not lines[0].startswith(
+                              "#BOF|"
+                          ):
+                              raise ValueError(
+                                  "Missing BOF"
+                              )
+
+                          if not lines[-1].startswith(
+                              "#EOF|"
+                          ):
+                              raise ValueError(
+                                  "Missing EOF"
+                              )
+
+                          attempt["status"] = "PASS"
+                          attempt["http_status"] = (
+                              response.status_code
+                          )
+                          attempts.append(attempt)
+
+                          summary["download_attempts"] = (
+                              attempts
+                          )
+
+                          summary["download_url"] = (
+                              response.url
+                          )
+
+                          summary["file_bytes"] = (
+                              len(data)
+                          )
+
+                          summary["sha256"] = (
+                              hashlib.sha256(
+                                  data
+                              ).hexdigest()
+                          )
+
+                          summary["download_success"] = (
+                              True
+                          )
+
+                          return content
+
+                  except Exception as error:
+                      attempt["status"] = "FAIL"
+                      attempt["error"] = str(error)
+                      attempts.append(attempt)
+
+              summary["download_attempts"] = attempts
+
+              raise ValueError(
+                  "All downloads failed"
+              )
+
+          def verify_timestamp(raw):
+              summary["file_timestamp_raw"] = raw
+
+              parts = raw.split("|")
+
+              if len(parts) < 3:
+                  raise ValueError(
+                      "Invalid BOF timestamp"
+                  )
+
+              file_date = datetime.strptime(
+                  parts[1],
+                  "%Y.%m.%d"
+              ).date()
+
+              file_time = parts[2]
+
+              datetime.strptime(
+                  file_time,
+                  "%H:%M:%S"
+              )
+
+              today = datetime.now(
+                  timezone.utc
+              ).date()
+
+              age_days = (
+                  today - file_date
+              ).days
+
+              summary["file_date"] = (
+                  file_date.isoformat()
+              )
+
+              summary["file_time_raw"] = file_time
+
+              summary["file_timezone_verified"] = (
+                  False
+              )
+
+              summary["file_age_days"] = age_days
+
+              summary["max_age_days"] = (
+                  MAX_AGE_DAYS
+              )
+
+              summary["freshness_verified"] = (
+                  0 <= age_days <= MAX_AGE_DAYS
+              )
+
+          def parse_file(content):
+              header = None
+              records = {}
+              invalid_samples = []
+              empty_fields = Counter()
+              row_formats = Counter()
+              field_counts = Counter()
+              availability_status = Counter()
+
+              actual_rows = 0
+              valid_rows = 0
+              invalid_rows = 0
+              usd_rows = 0
+
+              bof_count = 0
+              eof_count = 0
+              header_count = 0
+
+              for line_number, line in enumerate(
+                  content.splitlines(), 1
+              ):
+                  if not line.strip():
+                      continue
+
+                  if line.startswith("#BOF|"):
+                      bof_count += 1
+                      summary["bof_found"] = True
+
+                      verify_timestamp(line)
+                      continue
+
+                  if line.startswith("#EOF|"):
+                      eof_count += 1
+                      summary["eof_found"] = True
+                      summary["eof_raw"] = line
+
+                      match = re.fullmatch(
+                          r"#EOF\|(\d+)\|?",
+                          line
+                      )
+
+                      if not match:
+                          raise ValueError(
+                              "Invalid EOF counter"
+                          )
+
+                      summary["expected_rows"] = int(
+                          match.group(1)
+                      )
+
+                      continue
+
+                  if line.startswith("#SYM|"):
+                      header_count += 1
+
+                      header = [
+                          item.strip().upper()
+                          for item in line.lstrip(
+                              "#"
+                          ).split("|")
+                      ]
+
+                      if header[-1] == "":
+                          header = header[:-1]
+
+                      summary["file_header"] = header
+
+                      summary["header_verified"] = (
+                          REQUIRED_FIELDS.issubset(
+                              set(header)
+                          )
+                          and len(header)
+                          == len(set(header))
+                      )
+
+                      continue
+
+                  if line.startswith("#"):
+                      continue
+
+                  actual_rows += 1
+
+                  field_counts[
+                      len(line.split("|"))
+                  ] += 1
+
+                  if not header:
+                      invalid_rows += 1
+
+                      if len(invalid_samples) < 20:
+                          invalid_samples.append({
+                              "line": line_number,
+                              "reason": "HEADER_MISSING",
+                              "raw": line[:500]
+                          })
+
+                      continue
+
+                  values, row_format = split_data_row(
+                      line,
+                      len(header)
+                  )
+
+                  row_formats[row_format] += 1
+
+                  if values is None:
+                      invalid_rows += 1
+
+                      if len(invalid_samples) < 20:
+                          invalid_samples.append({
+                              "line": line_number,
+                              "reason": row_format,
+                              "expected_fields":
+                                  len(header),
+                              "actual_fields":
+                                  len(line.split("|")),
+                              "raw": line[:500]
+                          })
+
+                      continue
+
+                  row = dict(zip(header, values))
+
+                  symbol = row.get(
+                      "SYM", ""
+                  ).strip()
+
+                  currency = row.get(
+                      "CUR", ""
+                  ).strip()
+
+                  if not symbol or not currency:
+                      invalid_rows += 1
+
+                      if len(invalid_samples) < 20:
+                          invalid_samples.append({
+                              "line": line_number,
+                              "reason":
+                                  "MISSING_IDENTITY",
+                              "raw": line[:500]
+                          })
+
+                      continue
+
+                  valid_rows += 1
+
+                  for field, value in row.items():
+                      if not value.strip():
+                          empty_fields[field] += 1
+
+                  if currency != "USD":
+                      continue
+
+                  usd_rows += 1
+
+                  available_raw = row.get(
+                      "AVAILABLE"
+                  )
+
+                  available, status = (
+                      parse_availability(
+                          available_raw
+                      )
+                  )
+
+                  availability_status[status] += 1
+
+                  fee_raw = row.get("FEERATE")
+
+                  fee = parse_number(fee_raw)
+
+                  record = {
+                      "symbol": symbol,
+                      "currency": currency,
+                      "name": row.get("NAME"),
+                      "contract_id": row.get("CON"),
+                      "isin": row.get("ISIN"),
+                      "figi": row.get("FIGI"),
+                      "available_raw": available_raw,
+                      "available": available,
+                      "availability_status": status,
+                      "cost_to_borrow_raw": fee_raw,
+                      "cost_to_borrow": fee,
+                      "cost_to_borrow_verified":
+                          fee is not None
+                  }
+
+                  records.setdefault(
+                      symbol, []
+                  ).append(record)
+
+              summary.update({
+                  "actual_rows": actual_rows,
+                  "valid_rows": valid_rows,
+                  "invalid_rows": invalid_rows,
+                  "usd_rows": usd_rows,
+                  "unique_symbols": len(records),
+                  "bof_count": bof_count,
+                  "eof_count": eof_count,
+                  "header_count": header_count,
+                  "row_formats": dict(row_formats),
+                  "field_count_distribution":
+                      dict(field_counts),
+                  "empty_field_counts":
+                      dict(empty_fields),
+                  "availability_statistics":
+                      dict(availability_status),
+                  "invalid_row_samples":
+                      invalid_samples,
+                  "explicit_zero_count":
+                      availability_status[
+                          "EXPLICIT_ZERO"
+                      ],
+                  "available_count":
+                      availability_status[
+                          "AVAILABLE"
+                      ],
+                  "missing_value_count":
+                      availability_status[
+                          "MISSING"
+                      ],
+                  "bounded_value_count":
+                      availability_status[
+                          "BOUNDED_VALUE"
+                      ],
+                  "invalid_availability_count":
+                      availability_status[
+                          "INVALID_VALUE"
+                      ]
+              })
+
+              summary["row_count_verified"] = (
+                  actual_rows
+                  == summary["expected_rows"]
+                  and valid_rows == actual_rows
+              )
+
+              summary["parser_verified"] = (
+                  invalid_rows == 0
+                  and actual_rows > 0
+                  and summary["header_verified"]
+                  and summary["row_count_verified"]
+                  and bof_count == 1
+                  and eof_count == 1
+                  and header_count == 1
+              )
+
+              if not summary["parser_verified"]:
+                  raise ValueError(
+                      "Data integrity verification failed"
+                  )
+
+              if not records:
+                  raise ValueError(
+                      "No valid USD records"
+                  )
+
+              summary["source_verified"] = True
+
+              return records
+
+          def verify_symbols(records):
+              results = []
+              stats = Counter()
+
+              for symbol in SYMBOLS:
+                  matches = records.get(
+                      symbol, []
+                  )
+
+                  result = {
+                      "symbol": symbol,
+                      "status": "NOT_IN_FILE",
+                      "available": None,
+                      "cost_to_borrow": None,
+                      "identity_verified": False,
+                      "freshness_verified":
+                          summary["freshness_verified"]
+                  }
+
+                  if len(matches) > 1:
+                      result["status"] = (
+                          "AMBIGUOUS_SYMBOL"
+                      )
+
+                      result["match_count"] = (
+                          len(matches)
+                      )
+
+                      result["matches"] = matches
+
+                  elif len(matches) == 1:
+                      result.update(matches[0])
+
+                      result["status"] = (
+                          result["availability_status"]
+                      )
+
+                  stats[result["status"]] += 1
+
+                  results.append(result)
+
+              summary["sample_statistics"] = (
+                  dict(stats)
+              )
+
+              summary["sample_symbols_tested"] = (
+                  len(results)
+              )
+
+              return results
+
+          print("=" * 65)
+          print("ABU HISHAM SHORT SCANNER")
+          print(VERSION)
+          print("=" * 65)
+
+          try:
+              print("STEP 1: SELF TESTS")
+
+              run_self_tests()
+
+              summary["self_tests_passed"] = True
+
+              print("STEP 2: DISCOVER OFFICIAL LINK")
+
+              links = discover_links()
+
+              print("STEP 3: DOWNLOAD FILE")
+
+              content = download_file(links)
+
+              print("STEP 4: VERIFY DATA INTEGRITY")
+
+              records = parse_file(content)
+
+              print("STEP 5: VERIFY SAMPLE SYMBOLS")
+
+              results = verify_symbols(records)
+
+              print("=" * 65)
+              print("SAMPLE SYMBOL RESULTS")
+              print(json.dumps(results, indent=2))
+
+              summary["test_passed"] = all([
+                  summary["self_tests_passed"],
+                  summary["page_accessible"],
+                  summary["download_success"],
+                  summary["header_verified"],
+                  summary["row_count_verified"],
+                  summary["parser_verified"],
+                  summary["source_verified"],
+                  summary["freshness_verified"]
+              ])
+
+              if not summary["freshness_verified"]:
+                  summary["error"] = (
+                      "File date outside freshness limit"
+                  )
+
+          except Exception as error:
+              summary["error"] = (
+                  type(error).__name__
+                  + ": "
+                  + str(error)
+              )
+
+          finally:
+              summary["test_completed"] = True
+
+              print("=" * 65)
+              print("FINAL INTEGRITY SUMMARY")
+              print(json.dumps(summary, indent=2))
+              print("=" * 65)
+
+          if not summary["test_passed"]:
+              raise SystemExit(
+                  "FAILED: IBKR integrity verification"
+              )
+
+          print("IBKR DATA INTEGRITY TEST PASSED")
+          PY
