@@ -1,0 +1,395 @@
+name: Abu Hisham IBKR Connection Diagnostic V1.4.2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ibkr-diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: IBKR Connection Diagnostic
+        run: |
+          python3 -u - <<'PY'
+          import socket
+          import ftplib
+          import time
+          import json
+          import csv
+          import io
+
+          from datetime import datetime, timezone
+
+          VERSION = "IBKR-DIAGNOSTIC-V1.4.2"
+
+          HOST = "ftp3.interactivebrokers.com"
+          PORT = 21
+          USER = "shortstock"
+          PASSWORD = ""
+          FILENAME = "usa.txt"
+
+          results = []
+
+          print("=" * 65)
+          print("ABU HISHAM SHORT SCANNER")
+          print(VERSION)
+          print("=" * 65)
+
+          def run_test(name, function):
+              started = time.monotonic()
+
+              print("\nSTART:", name, flush=True)
+
+              try:
+                  details = function()
+
+                  result = {
+                      "test": name,
+                      "status": "PASS",
+                      "duration_seconds": round(
+                          time.monotonic() - started, 2
+                      ),
+                      "details": details
+                  }
+
+              except Exception as error:
+                  result = {
+                      "test": name,
+                      "status": "FAIL",
+                      "duration_seconds": round(
+                          time.monotonic() - started, 2
+                      ),
+                      "error": (
+                          type(error).__name__
+                          + ": "
+                          + str(error)
+                      )
+                  }
+
+              results.append(result)
+
+              print(
+                  json.dumps(result, indent=2),
+                  flush=True
+              )
+
+              return result
+
+          def test_dns():
+              addresses = socket.getaddrinfo(
+                  HOST,
+                  PORT,
+                  family=socket.AF_INET,
+                  type=socket.SOCK_STREAM
+              )
+
+              ips = sorted({
+                  item[4][0]
+                  for item in addresses
+              })
+
+              if not ips:
+                  raise ValueError("No IPv4 addresses")
+
+              return {
+                  "host": HOST,
+                  "addresses": ips
+              }
+
+          def test_tcp():
+              with socket.create_connection(
+                  (HOST, PORT),
+                  timeout=15
+              ) as connection:
+                  return {
+                      "port": PORT,
+                      "connected": True,
+                      "remote_address": (
+                          connection.getpeername()[0]
+                      )
+                  }
+
+          def test_ftp_connect():
+              with ftplib.FTP(timeout=20) as ftp:
+                  welcome = ftp.connect(
+                      HOST,
+                      PORT,
+                      timeout=20
+                  )
+
+                  return {
+                      "welcome": welcome
+                  }
+
+          def test_ftp_login():
+              with ftplib.FTP(timeout=20) as ftp:
+                  ftp.connect(HOST, PORT)
+
+                  response = ftp.login(
+                      USER,
+                      PASSWORD
+                  )
+
+                  return {
+                      "login_response": response,
+                      "working_directory": ftp.pwd()
+                  }
+
+          def open_ftp(passive):
+              ftp = ftplib.FTP(timeout=30)
+
+              try:
+                  ftp.connect(HOST, PORT)
+                  ftp.login(USER, PASSWORD)
+                  ftp.set_pasv(passive)
+                  return ftp
+
+              except Exception:
+                  ftp.close()
+                  raise
+
+          def test_directory(passive):
+              with open_ftp(passive) as ftp:
+                  files = ftp.nlst()
+
+                  return {
+                      "mode": (
+                          "PASSIVE"
+                          if passive else "ACTIVE"
+                      ),
+                      "file_count": len(files),
+                      "usa_file_found": any(
+                          item.rsplit("/", 1)[-1]
+                          == FILENAME
+                          for item in files
+                      ),
+                      "sample_files": files[:10]
+                  }
+
+          def test_download(passive):
+              lines = []
+
+              with open_ftp(passive) as ftp:
+                  response = ftp.retrlines(
+                      "RETR " + FILENAME,
+                      lines.append
+                  )
+
+              bof = [
+                  line for line in lines
+                  if line.startswith("#BOF")
+              ]
+
+              eof = [
+                  line for line in lines
+                  if line.startswith("#EOF")
+              ]
+
+              headers = [
+                  line for line in lines
+                  if line.startswith("#SYM")
+              ]
+
+              data_rows = [
+                  line for line in lines
+                  if line.strip()
+                  and not line.startswith("#")
+              ]
+
+              if len(bof) != 1:
+                  raise ValueError(
+                      "Invalid or missing BOF"
+                  )
+
+              if len(eof) != 1:
+                  raise ValueError(
+                      "Invalid or missing EOF"
+                  )
+
+              if not lines[0].startswith("#BOF"):
+                  raise ValueError(
+                      "BOF is not the first line"
+                  )
+
+              if not lines[-1].startswith("#EOF"):
+                  raise ValueError(
+                      "EOF is not the last line"
+                  )
+
+              if len(headers) != 1:
+                  raise ValueError(
+                      "Invalid or missing header"
+                  )
+
+              fields = [
+                  field.strip().upper()
+                  for field in headers[0]
+                  .lstrip("#").split("|")
+              ]
+
+              if "SYM" not in fields:
+                  raise ValueError(
+                      "Symbol field missing"
+                  )
+
+              if "AVAILABLE" not in fields:
+                  raise ValueError(
+                      "Availability field missing"
+                  )
+
+              if not data_rows:
+                  raise ValueError(
+                      "No data rows received"
+                  )
+
+              return {
+                  "mode": (
+                      "PASSIVE"
+                      if passive else "ACTIVE"
+                  ),
+                  "transfer_response": response,
+                  "total_lines": len(lines),
+                  "data_rows": len(data_rows),
+                  "bof_found": True,
+                  "eof_found": True,
+                  "source_timestamp": bof[0],
+                  "header": headers[0],
+                  "availability_field_found": True,
+                  "sample_rows": data_rows[:3]
+              }
+
+          dns = run_test(
+              "DNS_RESOLUTION",
+              test_dns
+          )
+
+          tcp = run_test(
+              "TCP_PORT_21",
+              test_tcp
+          )
+
+          connect = run_test(
+              "FTP_CONNECTION",
+              test_ftp_connect
+          )
+
+          login = run_test(
+              "FTP_LOGIN",
+              test_ftp_login
+          )
+
+          passive_directory = run_test(
+              "PASSIVE_DIRECTORY",
+              lambda: test_directory(True)
+          )
+
+          passive_download = run_test(
+              "PASSIVE_DOWNLOAD",
+              lambda: test_download(True)
+          )
+
+          active_directory = run_test(
+              "ACTIVE_DIRECTORY",
+              lambda: test_directory(False)
+          )
+
+          active_download = run_test(
+              "ACTIVE_DOWNLOAD",
+              lambda: test_download(False)
+          )
+
+          passive_ok = (
+              passive_download["status"] == "PASS"
+          )
+
+          active_ok = (
+              active_download["status"] == "PASS"
+          )
+
+          if passive_ok:
+              recommended_mode = "PASSIVE"
+
+          elif active_ok:
+              recommended_mode = "ACTIVE"
+
+          else:
+              recommended_mode = None
+
+          if dns["status"] == "FAIL":
+              diagnosis = "DNS_FAILURE"
+
+          elif tcp["status"] == "FAIL":
+              diagnosis = "TCP_CONNECTION_FAILURE"
+
+          elif connect["status"] == "FAIL":
+              diagnosis = "FTP_CONNECTION_FAILURE"
+
+          elif login["status"] == "FAIL":
+              diagnosis = "FTP_LOGIN_OR_CONTROL_FAILURE"
+
+          elif passive_ok and active_ok:
+              diagnosis = "BOTH_MODES_WORKING"
+
+          elif passive_ok:
+              diagnosis = "PASSIVE_MODE_WORKING"
+
+          elif active_ok:
+              diagnosis = "ACTIVE_MODE_WORKING"
+
+          else:
+              diagnosis = "DATA_TRANSFER_OR_FILE_FAILURE"
+
+          summary = {
+              "version": VERSION,
+              "checked_at": datetime.now(
+                  timezone.utc
+              ).isoformat(),
+              "source": "Interactive Brokers",
+              "host": HOST,
+              "port": PORT,
+              "total_tests": len(results),
+              "passed_tests": sum(
+                  item["status"] == "PASS"
+                  for item in results
+              ),
+              "failed_tests": sum(
+                  item["status"] == "FAIL"
+                  for item in results
+              ),
+              "passive_download_success": passive_ok,
+              "active_download_success": active_ok,
+              "recommended_mode": recommended_mode,
+              "diagnosis": diagnosis,
+              "ibkr_source_verified": (
+                  passive_ok or active_ok
+              ),
+              "missing_is_not_zero": True,
+              "test_completed": True,
+              "test_passed": (
+                  passive_ok or active_ok
+              ),
+              "tests": results
+          }
+
+          print("\n" + "=" * 65)
+          print("FINAL DIAGNOSTIC SUMMARY")
+          print(json.dumps(summary, indent=2))
+          print("=" * 65)
+
+          if not summary["test_passed"]:
+              raise SystemExit(
+                  "DIAGNOSTIC COMPLETED: "
+                  "IBKR DOWNLOAD FAILED"
+              )
+
+          print("IBKR DIAGNOSTIC TEST PASSED")
+          PY
