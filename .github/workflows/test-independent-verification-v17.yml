@@ -1,0 +1,1470 @@
+
+name: Abu Hisham Independent Verification V1.7
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  independent-verification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests yfinance beautifulsoup4
+
+      - name: Independent Verification V1.7
+        run: |
+          python3 -u - <<'PY'
+          import os
+          import requests
+          import yfinance as yf
+          import json
+          import csv
+          import io
+          import re
+          import math
+          import time
+          import hashlib
+
+          from collections import Counter
+          from datetime import datetime, timezone
+          from urllib.parse import urljoin, urlparse
+          from bs4 import BeautifulSoup
+
+          VERSION = "INDEPENDENT-VERIFICATION-V1.7"
+
+          MAX_MARKET_CAP = 5000000
+          MAX_SHARES_AGE_DAYS = 90
+          MAX_PRICE_AGE_DAYS = 5
+          MAX_CAP_DIFFERENCE_PCT = 10
+          MAX_IBKR_AGE_DAYS = 3
+          MAX_FILE_BYTES = 30000000
+
+          SYMBOLS = [
+              "AAPL", "MSFT",
+              "KAPA", "DRMA", "NXAT",
+              "GMEX", "NXL", "UK",
+              "ELPW", "DBGI", "TRNR",
+              "TGHL", "ZCMD", "GNLN",
+              "BRNX", "CHGA", "PASW",
+              "CETX", "CENN", "MYSZ",
+              "AUUD", "JTAI", "WLGSF"
+          ]
+
+          TODAY = datetime.now(timezone.utc).date()
+
+          CONTACT = os.environ.get(
+              "SEC_CONTACT_EMAIL", ""
+          ).strip()
+
+          if not CONTACT or "@" not in CONTACT:
+              raise SystemExit(
+                  "SEC_CONTACT_EMAIL is missing or invalid"
+              )
+
+          SEC_HEADERS = {
+              "User-Agent":
+                  f"AbuHisham Research {CONTACT}",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip, deflate"
+          }
+
+          session = requests.Session()
+
+          EXCHANGES = {
+              "NMS": "NASDAQ",
+              "NGM": "NASDAQ",
+              "NCM": "NASDAQ",
+              "NYQ": "NYSE",
+              "ASE": "NYSEAMERICAN"
+          }
+
+          DIRECTORY_BASE = (
+              "https://www.nasdaqtrader.com/"
+              "dynamic/SymDir/"
+          )
+
+          IBKR_PAGE = (
+              "https://www.interactivebrokers.com/"
+              "en/shortstock/shortstock_files.php"
+          )
+
+          stats = Counter()
+          results = []
+          source_errors = {}
+          ibkr_meta = {}
+
+          def valid_positive(value):
+              return (
+                  isinstance(value, (int, float))
+                  and not isinstance(value, bool)
+                  and math.isfinite(value)
+                  and value > 0
+              )
+
+          def sec_get(url):
+              for attempt in range(3):
+                  time.sleep(0.5)
+
+                  response = session.get(
+                      url,
+                      headers=SEC_HEADERS,
+                      timeout=(15, 40)
+                  )
+
+                  if response.status_code == 403:
+                      raise ValueError(
+                          "SEC_ACCESS_DENIED_403"
+                      )
+
+                  if response.status_code in (
+                      429, 500, 502, 503, 504
+                  ):
+                      if attempt < 2:
+                          time.sleep(10 * (attempt + 1))
+                          continue
+
+                  response.raise_for_status()
+
+                  if not response.content:
+                      raise ValueError(
+                          "SEC_EMPTY_RESPONSE"
+                      )
+
+                  return response.json()
+
+              raise ValueError("SEC_REQUEST_FAILED")
+
+          def normalize_exchange(value):
+              value = re.sub(
+                  r"[^A-Z]",
+                  "",
+                  str(value or "").upper()
+              )
+
+              if value.startswith("NASDAQ"):
+                  return "NASDAQ"
+
+              if value in (
+                  "NYSEAMERICAN",
+                  "NYSEMKT",
+                  "AMEX"
+              ):
+                  return "NYSEAMERICAN"
+
+              if value == "NYSE":
+                  return "NYSE"
+
+              return None
+
+          def classify_security(name):
+              name = str(name or "").lower()
+
+              if re.search(
+                  r"\b(warrants?|rights?|units?|"
+                  r"preferred|debentures?|notes?|"
+                  r"etf|etn|depositary|depository)\b",
+                  name
+              ):
+                  return "EXCLUDED_SECURITY"
+
+              if re.search(
+                  r"\b(common stock|common shares|"
+                  r"ordinary shares)\b",
+                  name
+              ):
+                  return "COMMON_CANDIDATE"
+
+              return "UNVERIFIED"
+
+          def load_directory():
+              universe = {}
+
+              files = [
+                  ("nasdaqlisted.txt", "Symbol"),
+                  ("otherlisted.txt", "ACT Symbol")
+              ]
+
+              for filename, symbol_field in files:
+                  response = session.get(
+                      DIRECTORY_BASE + filename,
+                      timeout=30
+                  )
+
+                  response.raise_for_status()
+
+                  if "File Creation Time:" not in response.text:
+                      raise ValueError(
+                          "Directory footer missing"
+                      )
+
+                  rows = csv.DictReader(
+                      io.StringIO(response.text),
+                      delimiter="|"
+                  )
+
+                  for row in rows:
+                      symbol = row.get(
+                          symbol_field, ""
+                      ).strip()
+
+                      if not symbol:
+                          continue
+
+                      if symbol.startswith("File Creation"):
+                          continue
+
+                      if row.get("Test Issue") != "N":
+                          continue
+
+                      if row.get("ETF") != "N":
+                          continue
+
+                      if filename == "nasdaqlisted.txt":
+                          exchange = "NASDAQ"
+                      else:
+                          exchange = {
+                              "N": "NYSE",
+                              "A": "NYSEAMERICAN"
+                          }.get(row.get("Exchange"))
+
+                      if not exchange:
+                          continue
+
+                      name = row.get(
+                          "Security Name", ""
+                      )
+
+                      universe[symbol] = {
+                          "exchange": exchange,
+                          "name": name,
+                          "security_type":
+                              classify_security(name)
+                      }
+
+              if not universe:
+                  raise ValueError(
+                      "Empty exchange directory"
+                  )
+
+              return universe
+
+          def load_sec_directory():
+              url = (
+                  "https://www.sec.gov/files/"
+                  "company_tickers_exchange.json"
+              )
+
+              data = sec_get(url)
+              fields = data["fields"]
+              records = {}
+
+              for values in data["data"]:
+                  row = dict(zip(fields, values))
+
+                  ticker = str(
+                      row.get("ticker") or ""
+                  ).upper()
+
+                  if not ticker:
+                      continue
+
+                  records.setdefault(
+                      ticker, []
+                  ).append({
+                      "cik": str(
+                          row["cik"]
+                      ).zfill(10),
+                      "name": row.get("name"),
+                      "exchange": normalize_exchange(
+                          row.get("exchange")
+                      )
+                  })
+
+              if not records:
+                  raise ValueError(
+                      "Empty SEC directory"
+                  )
+
+              return records
+
+          def get_sec_identity(cik, symbol):
+              url = (
+                  "https://data.sec.gov/submissions/"
+                  f"CIK{cik}.json"
+              )
+
+              data = sec_get(url)
+
+              tickers = [
+                  str(x).upper()
+                  for x in data.get("tickers", [])
+              ]
+
+              exchanges = data.get("exchanges", [])
+
+              pairs = []
+
+              if len(tickers) == len(exchanges):
+                  pairs = list(zip(tickers, exchanges))
+
+              matched_exchanges = [
+                  normalize_exchange(exchange)
+                  for ticker, exchange in pairs
+                  if ticker == symbol
+              ]
+
+              return {
+                  "source_url": url,
+                  "name": data.get("name"),
+                  "ticker_verified":
+                      symbol in tickers,
+                  "tickers": tickers,
+                  "matched_exchanges":
+                      matched_exchanges,
+                  "recent_filings": data.get(
+                      "filings", {}
+                  ).get("recent", {}),
+                  "older_filing_files": data.get(
+                      "filings", {}
+                  ).get("files", [])
+              }
+
+          def get_sec_shares(cik):
+              url = (
+                  "https://data.sec.gov/api/xbrl/"
+                  f"companyfacts/CIK{cik}.json"
+              )
+
+              data = sec_get(url)
+
+              entries = data.get(
+                  "facts", {}
+              ).get(
+                  "dei", {}
+              ).get(
+                  "EntityCommonStockSharesOutstanding",
+                  {}
+              ).get(
+                  "units", {}
+              ).get("shares", [])
+
+              allowed_forms = {
+                  "10-K", "10-Q",
+                  "10-K/A", "10-Q/A",
+                  "20-F", "20-F/A",
+                  "40-F", "40-F/A",
+                  "6-K", "8-K"
+              }
+
+              valid = []
+
+              for item in entries:
+                  value = item.get("val")
+
+                  if not valid_positive(value):
+                      continue
+
+                  if not float(value).is_integer():
+                      continue
+
+                  if item.get("form") not in allowed_forms:
+                      continue
+
+                  if item.get("start"):
+                      continue
+
+                  try:
+                      end = datetime.strptime(
+                          item["end"], "%Y-%m-%d"
+                      ).date()
+
+                      filed = datetime.strptime(
+                          item["filed"], "%Y-%m-%d"
+                      ).date()
+
+                  except (ValueError, KeyError):
+                      continue
+
+                  if not end <= filed <= TODAY:
+                      continue
+
+                  valid.append(item)
+
+              if not valid:
+                  return {
+                      "status": "SHARES_NOT_FOUND",
+                      "source_url": url
+                  }
+
+              valid.sort(
+                  key=lambda x: (
+                      x["end"], x["filed"]
+                  ),
+                  reverse=True
+              )
+
+              latest = valid[0]
+
+              distinct_values = {
+                  item["val"]
+                  for item in valid
+                  if item["end"] == latest["end"]
+              }
+
+              shares_date = datetime.strptime(
+                  latest["end"], "%Y-%m-%d"
+              ).date()
+
+              age = (TODAY - shares_date).days
+
+              status = "SHARES_REPORTED"
+
+              if len(distinct_values) > 1:
+                  status = "SHARES_CONFLICT"
+
+              elif age > MAX_SHARES_AGE_DAYS:
+                  status = "SHARES_STALE"
+
+              return {
+                  "status": status,
+                  "shares": latest["val"],
+                  "shares_date": latest["end"],
+                  "filed_date": latest["filed"],
+                  "age_days": age,
+                  "form": latest.get("form"),
+                  "accession": latest.get("accn"),
+                  "source_url": url,
+                  "distinct_same_date_values":
+                      sorted(distinct_values)
+              }
+
+          def capital_review(identity, shares_date):
+              recent = identity["recent_filings"]
+
+              dates = recent.get("filingDate", [])
+              forms = recent.get("form", [])
+              accessions = recent.get(
+                  "accessionNumber", []
+              )
+              documents = recent.get(
+                  "primaryDocument", []
+              )
+
+              relevant_forms = {
+                  "8-K", "8-K/A",
+                  "6-K", "6-K/A",
+                  "10-Q", "10-Q/A",
+                  "10-K", "10-K/A",
+                  "20-F", "20-F/A",
+                  "40-F", "40-F/A",
+                  "S-1", "S-1/A",
+                  "S-3", "S-3/A",
+                  "F-1", "F-1/A",
+                  "F-3", "F-3/A",
+                  "EFFECT", "POS AM",
+                  "DEF 14A", "PRE 14A",
+                  "S-4", "F-4",
+                  "S-8", "1-A", "1-U"
+              }
+
+              complete = (
+                  len(dates)
+                  == len(forms)
+                  == len(accessions)
+                  == len(documents)
+              )
+
+              coverage_ok = (
+                  complete
+                  and bool(dates)
+                  and min(dates) <= shares_date
+              )
+
+              flags = []
+
+              for date, form, accession, document in zip(
+                  dates, forms, accessions, documents
+              ):
+                  if date < shares_date:
+                      continue
+
+                  if (
+                      form in relevant_forms
+                      or form.startswith("424")
+                  ):
+                      flags.append({
+                          "date": date,
+                          "form": form,
+                          "accession": accession,
+                          "primary_document": document,
+                          "document_reviewed": False
+                      })
+
+              return {
+                  "review_required":
+                      bool(flags) or not coverage_ok,
+                  "coverage_ok": coverage_ok,
+                  "flagged_filings": flags,
+                  "flagged_count": len(flags),
+                  "reverse_split_status":
+                      "NOT_DOCUMENT_VERIFIED",
+                  "share_issuance_status":
+                      "NOT_DOCUMENT_VERIFIED",
+                  "document_contents_verified": False
+              }
+
+          def official_ibkr(url):
+              parsed = urlparse(url)
+              host = parsed.hostname or ""
+
+              return (
+                  parsed.scheme == "https"
+                  and (
+                      host == "interactivebrokers.com"
+                      or host.endswith(
+                          ".interactivebrokers.com"
+                      )
+                  )
+              )
+
+          def parse_number(value):
+              if value is None:
+                  return None
+
+              raw = str(value).strip()
+
+              if not raw or raw.startswith((">", "<")):
+                  return None
+
+              try:
+                  number = float(raw.replace(",", ""))
+
+                  return (
+                      number
+                      if math.isfinite(number)
+                      else None
+                  )
+
+              except (ValueError, TypeError):
+                  return None
+
+          def parse_availability(value):
+              raw = str(
+                  value if value is not None else ""
+              ).strip()
+
+              if not raw:
+                  return None, "MISSING"
+
+              if raw.startswith((">", "<")):
+                  bound = parse_number(raw[1:])
+
+                  if (
+                      bound is not None
+                      and bound >= 0
+                      and bound.is_integer()
+                  ):
+                      return None, "BOUNDED_VALUE"
+
+                  return None, "INVALID_VALUE"
+
+              number = parse_number(raw)
+
+              if (
+                  number is None
+                  or number < 0
+                  or not number.is_integer()
+              ):
+                  return None, "INVALID_VALUE"
+
+              if number == 0:
+                  return 0, "EXPLICIT_ZERO"
+
+              return int(number), "AVAILABLE"
+
+          def split_data_row(line, expected):
+              values = line.split("|")
+
+              if len(values) == expected:
+                  return values
+
+              if (
+                  len(values) == expected + 1
+                  and values[-1] == ""
+              ):
+                  return values[:-1]
+
+              return None
+
+          def load_ibkr():
+              response = session.get(
+                  IBKR_PAGE,
+                  timeout=(15, 30)
+              )
+
+              response.raise_for_status()
+
+              if not official_ibkr(response.url):
+                  raise ValueError(
+                      "IBKR_PAGE_DESTINATION_INVALID"
+                  )
+
+              soup = BeautifulSoup(
+                  response.text, "html.parser"
+              )
+
+              links = []
+
+              for link in soup.find_all("a", href=True):
+                  if "usa.txt" not in link["href"].lower():
+                      continue
+
+                  url = urljoin(
+                      response.url, link["href"]
+                  )
+
+                  if official_ibkr(url) and url not in links:
+                      links.append(url)
+
+              if not links:
+                  raise ValueError(
+                      "IBKR_OFFICIAL_LINK_MISSING"
+                  )
+
+              content = None
+              attempts = []
+
+              for url in links:
+                  try:
+                      with session.get(
+                          url,
+                          timeout=(15, 45),
+                          stream=True
+                      ) as response:
+
+                          response.raise_for_status()
+
+                          if not official_ibkr(response.url):
+                              raise ValueError(
+                                  "IBKR_REDIRECT_INVALID"
+                              )
+
+                          raw = bytearray()
+
+                          for chunk in response.iter_content(
+                              chunk_size=65536
+                          ):
+                              raw.extend(chunk)
+
+                              if len(raw) > MAX_FILE_BYTES:
+                                  raise ValueError(
+                                      "IBKR_FILE_TOO_LARGE"
+                                  )
+
+                          candidate = raw.decode(
+                              "utf-8-sig",
+                              errors="strict"
+                          )
+
+                          lines = [
+                              line for line
+                              in candidate.splitlines()
+                              if line.strip()
+                          ]
+
+                          if (
+                              not lines
+                              or not lines[0].startswith("#BOF|")
+                              or not lines[-1].startswith("#EOF|")
+                          ):
+                              raise ValueError(
+                                  "IBKR_FILE_STRUCTURE_INVALID"
+                              )
+
+                          content = candidate
+
+                          ibkr_meta.update({
+                              "download_url": response.url,
+                              "file_bytes": len(raw),
+                              "sha256": hashlib.sha256(
+                                  raw
+                              ).hexdigest()
+                          })
+
+                          attempts.append({
+                              "url": url,
+                              "status": "PASS"
+                          })
+
+                          break
+
+                  except Exception as error:
+                      attempts.append({
+                          "url": url,
+                          "status": "FAIL",
+                          "error_type":
+                              type(error).__name__
+                      })
+
+              ibkr_meta["download_attempts"] = attempts
+
+              if content is None:
+                  raise ValueError(
+                      "IBKR_DOWNLOAD_FAILED"
+                  )
+
+              lines = [
+                  line for line in content.splitlines()
+                  if line.strip()
+              ]
+
+              bof = [
+                  line for line in lines
+                  if line.startswith("#BOF|")
+              ]
+
+              eof = [
+                  line for line in lines
+                  if line.startswith("#EOF|")
+              ]
+
+              headers = [
+                  line for line in lines
+                  if line.startswith("#SYM|")
+              ]
+
+              if not (
+                  len(bof) == len(eof) == len(headers) == 1
+              ):
+                  raise ValueError(
+                      "IBKR_MARKER_COUNT_INVALID"
+                  )
+
+              timestamp = bof[0].split("|")
+
+              file_date = datetime.strptime(
+                  timestamp[1], "%Y.%m.%d"
+              ).date()
+
+              datetime.strptime(
+                  timestamp[2], "%H:%M:%S"
+              )
+
+              age = (TODAY - file_date).days
+
+              fresh = 0 <= age <= MAX_IBKR_AGE_DAYS
+
+              match = re.fullmatch(
+                  r"#EOF\|(\d+)\|?",
+                  eof[0]
+              )
+
+              if not match:
+                  raise ValueError(
+                      "IBKR_EOF_INVALID"
+                  )
+
+              expected_rows = int(match.group(1))
+
+              header = headers[0].lstrip("#").split("|")
+
+              if header[-1] == "":
+                  header = header[:-1]
+
+              required = {
+                  "SYM", "CUR", "NAME",
+                  "CON", "ISIN", "REBATERATE",
+                  "FEERATE", "AVAILABLE", "FIGI"
+              }
+
+              if (
+                  not required.issubset(set(header))
+                  or len(header) != len(set(header))
+              ):
+                  raise ValueError(
+                      "IBKR_HEADER_INVALID"
+                  )
+
+              records = {}
+              actual_rows = 0
+              invalid_rows = 0
+              usd_rows = 0
+              availability_stats = Counter()
+              header_seen = False
+
+              for line in lines:
+                  if line.startswith("#SYM|"):
+                      header_seen = True
+                      continue
+
+                  if line.startswith("#"):
+                      continue
+
+                  actual_rows += 1
+
+                  values = split_data_row(
+                      line, len(header)
+                  )
+
+                  if not header_seen or values is None:
+                      invalid_rows += 1
+                      continue
+
+                  row = dict(zip(header, values))
+
+                  symbol = row["SYM"].strip()
+                  currency = row["CUR"].strip()
+
+                  if not symbol or not currency:
+                      invalid_rows += 1
+                      continue
+
+                  if currency != "USD":
+                      continue
+
+                  usd_rows += 1
+
+                  available, status = parse_availability(
+                      row["AVAILABLE"]
+                  )
+
+                  availability_stats[status] += 1
+
+                  records.setdefault(
+                      symbol, []
+                  ).append({
+                      "symbol": symbol,
+                      "name": row["NAME"],
+                      "currency": currency,
+                      "contract_id": row["CON"],
+                      "isin": row["ISIN"],
+                      "figi": row["FIGI"],
+                      "available": available,
+                      "available_raw": row["AVAILABLE"],
+                      "availability_status": status,
+                      "cost_to_borrow": parse_number(
+                          row["FEERATE"]
+                      ),
+                      "cost_to_borrow_raw":
+                          row["FEERATE"]
+                  })
+
+              parser_verified = (
+                  actual_rows == expected_rows
+                  and actual_rows > 0
+                  and invalid_rows == 0
+                  and availability_stats[
+                      "INVALID_VALUE"
+                  ] == 0
+                  and bool(records)
+              )
+
+              ibkr_meta.update({
+                  "file_date": file_date.isoformat(),
+                  "file_time_raw": timestamp[2],
+                  "timezone_verified": False,
+                  "freshness_scope": "DATE_ONLY",
+                  "file_age_days": age,
+                  "freshness_verified": fresh,
+                  "expected_rows": expected_rows,
+                  "actual_rows": actual_rows,
+                  "invalid_rows": invalid_rows,
+                  "usd_rows": usd_rows,
+                  "unique_symbols": len(records),
+                  "parser_verified": parser_verified,
+                  "availability_statistics":
+                      dict(availability_stats),
+                  "explicit_zero_count":
+                      availability_stats["EXPLICIT_ZERO"]
+              })
+
+              if not parser_verified:
+                  raise ValueError(
+                      "IBKR_INTEGRITY_FAILED"
+                  )
+
+              if not fresh:
+                  raise ValueError(
+                      "IBKR_FILE_STALE"
+                  )
+
+              return records
+
+          def get_ibkr_result(records, symbol):
+              if records is None:
+                  return {
+                      "status": "SOURCE_UNAVAILABLE",
+                      "available": None,
+                      "identity_verified": False
+                  }
+
+              matches = records.get(symbol, [])
+
+              if not matches:
+                  return {
+                      "status": "NOT_IN_FILE",
+                      "available": None,
+                      "identity_verified": False
+                  }
+
+              if len(matches) != 1:
+                  return {
+                      "status": "AMBIGUOUS_SYMBOL",
+                      "available": None,
+                      "match_count": len(matches),
+                      "identity_verified": False
+                  }
+
+              record = dict(matches[0])
+
+              record["status"] = record[
+                  "availability_status"
+              ]
+
+              record["identity_verified"] = False
+
+              record["match_scope"] = (
+                  "SYMBOL_AND_CURRENCY_ONLY"
+              )
+
+              return record
+
+          def compare_caps(yahoo_cap, calculated_cap):
+              if not valid_positive(yahoo_cap):
+                  return None
+
+              if not valid_positive(calculated_cap):
+                  return None
+
+              return round(
+                  abs(calculated_cap - yahoo_cap)
+                  / yahoo_cap * 100,
+                  4
+              )
+
+          def self_tests():
+              assert classify_security(
+                  "Example Common Stock"
+              ) == "COMMON_CANDIDATE"
+
+              assert classify_security(
+                  "Example Warrants"
+              ) == "EXCLUDED_SECURITY"
+
+              assert classify_security(
+                  "Example Preferred Stock"
+              ) == "EXCLUDED_SECURITY"
+
+              assert normalize_exchange(
+                  "Nasdaq"
+              ) == "NASDAQ"
+
+              assert normalize_exchange(
+                  "NYSE American"
+              ) == "NYSEAMERICAN"
+
+              assert compare_caps(100, 110) == 10
+              assert compare_caps(None, 100) is None
+
+              assert not valid_positive(0)
+              assert not valid_positive(True)
+              assert not valid_positive(float("nan"))
+
+              assert parse_availability("0") == (
+                  0, "EXPLICIT_ZERO"
+              )
+
+              assert parse_availability("") == (
+                  None, "MISSING"
+              )
+
+              assert parse_availability(None) == (
+                  None, "MISSING"
+              )
+
+              assert parse_availability(">10000000") == (
+                  None, "BOUNDED_VALUE"
+              )
+
+              assert parse_availability("1500") == (
+                  1500, "AVAILABLE"
+              )
+
+              assert parse_availability("-1") == (
+                  None, "INVALID_VALUE"
+              )
+
+              assert parse_availability("1.5") == (
+                  None, "INVALID_VALUE"
+              )
+
+              assert split_data_row(
+                  "A|B||", 3
+              ) == ["A", "B", ""]
+
+              assert get_ibkr_result(
+                  {}, "TEST"
+              )["available"] is None
+
+              assert get_ibkr_result(
+                  {}, "TEST"
+              )["status"] == "NOT_IN_FILE"
+
+              assert not 5000000 < MAX_MARKET_CAP
+
+              print("SELF TESTS: PASS")
+
+          print("=" * 65)
+          print("ABU HISHAM SHORT SCANNER")
+          print(VERSION)
+          print("=" * 65)
+
+          self_tests()
+
+          universe = {}
+          sec_directory = {}
+          ibkr_records = None
+
+          loaders = [
+              ("NASDAQ_TRADER", load_directory),
+              ("SEC_EDGAR", load_sec_directory),
+              ("IBKR", load_ibkr)
+          ]
+
+          for source, loader in loaders:
+              try:
+                  loaded = loader()
+
+                  if source == "NASDAQ_TRADER":
+                      universe = loaded
+
+                  elif source == "SEC_EDGAR":
+                      sec_directory = loaded
+
+                  elif source == "IBKR":
+                      ibkr_records = loaded
+
+                  print(source, "PASS:", len(loaded))
+
+              except Exception as error:
+                  source_errors[source] = (
+                      type(error).__name__
+                      + ": "
+                      + str(error)[:300]
+                  )
+
+                  print(source, "FAILED")
+
+          for symbol in SYMBOLS:
+              stats["tested"] += 1
+
+              ibkr = get_ibkr_result(
+                  ibkr_records, symbol
+              )
+
+              stats[
+                  "ibkr_" + ibkr["status"].lower()
+              ] += 1
+
+              result = {
+                  "symbol": symbol,
+                  "identity_verified": False,
+                  "exchange_verified": False,
+                  "common_stock_verified": False,
+                  "market_cap_independently_verified":
+                      False,
+                  "market_cap_preliminary_agreement":
+                      False,
+                  "short_availability":
+                      ibkr["available"],
+                  "short_availability_status":
+                      ibkr["status"],
+                  "short_availability_verified": False,
+                  "ibkr": ibkr,
+                  "final_verified": False,
+                  "status": "UNVERIFIED"
+              }
+
+              try:
+                  if not universe or not sec_directory:
+                      result["status"] = (
+                          "CORE_SOURCE_UNAVAILABLE"
+                      )
+                      continue
+
+                  directory = universe.get(symbol)
+
+                  result["directory"] = directory
+
+                  if not directory:
+                      result["status"] = "DIRECTORY_MISSING"
+                      continue
+
+                  ticker = yf.Ticker(symbol)
+                  info = ticker.get_info()
+
+                  if not info:
+                      raise ValueError(
+                          "Empty Yahoo response"
+                      )
+
+                  stats["yahoo_received"] += 1
+
+                  price = info.get("regularMarketPrice")
+                  yahoo_cap = info.get("marketCap")
+                  currency = info.get("currency")
+
+                  yahoo_exchange = EXCHANGES.get(
+                      info.get("exchange")
+                  )
+
+                  price_timestamp = info.get(
+                      "regularMarketTime"
+                  )
+
+                  price_date = None
+                  price_age = None
+
+                  if valid_positive(price_timestamp):
+                      price_date = datetime.fromtimestamp(
+                          price_timestamp,
+                          timezone.utc
+                      ).date()
+
+                      price_age = (
+                          TODAY - price_date
+                      ).days
+
+                  price_fresh = (
+                      price_age is not None
+                      and 0 <= price_age
+                      <= MAX_PRICE_AGE_DAYS
+                  )
+
+                  yahoo_cap_pass = (
+                      currency == "USD"
+                      and valid_positive(yahoo_cap)
+                      and yahoo_cap < MAX_MARKET_CAP
+                  )
+
+                  common_candidate = (
+                      directory["security_type"]
+                      == "COMMON_CANDIDATE"
+                      and info.get("quoteType") == "EQUITY"
+                  )
+
+                  result.update({
+                      "name": info.get("shortName"),
+                      "price": price,
+                      "currency": currency,
+                      "price_date":
+                          price_date.isoformat()
+                          if price_date else None,
+                      "price_age_days": price_age,
+                      "price_fresh": price_fresh,
+                      "yahoo_market_cap": yahoo_cap,
+                      "yahoo_market_cap_pass":
+                          yahoo_cap_pass,
+                      "yahoo_exchange": yahoo_exchange,
+                      "common_candidate":
+                          common_candidate
+                  })
+
+                  if yahoo_cap_pass:
+                      stats["yahoo_cap_pass"] += 1
+
+                  matches = sec_directory.get(
+                      symbol, []
+                  )
+
+                  result["sec_matches"] = matches
+
+                  if len(matches) != 1:
+                      result["status"] = (
+                          "SEC_IDENTITY_MISSING"
+                          if not matches
+                          else "SEC_IDENTITY_AMBIGUOUS"
+                      )
+                      continue
+
+                  sec_record = matches[0]
+                  cik = sec_record["cik"]
+
+                  identity = get_sec_identity(
+                      cik, symbol
+                  )
+
+                  identity_verified = (
+                      identity["ticker_verified"]
+                  )
+
+                  exchange_verified = (
+                      identity_verified
+                      and directory["exchange"]
+                      == yahoo_exchange
+                      == sec_record["exchange"]
+                      and directory["exchange"]
+                      in identity["matched_exchanges"]
+                  )
+
+                  result.update({
+                      "cik": cik,
+                      "sec_name": identity["name"],
+                      "sec_exchange":
+                          sec_record["exchange"],
+                      "sec_tickers":
+                          identity["tickers"],
+                      "sec_identity_url":
+                          identity["source_url"],
+                      "identity_verified":
+                          identity_verified,
+                      "exchange_verified":
+                          exchange_verified
+                  })
+
+                  if identity_verified:
+                      stats["identity_verified"] += 1
+
+                  if exchange_verified:
+                      stats["exchange_verified"] += 1
+
+                  preliminary = (
+                      yahoo_cap_pass
+                      and common_candidate
+                      and exchange_verified
+                  )
+
+                  result["preliminary_candidate"] = (
+                      preliminary
+                  )
+
+                  if not preliminary:
+                      result["status"] = (
+                          "PRELIMINARY_FILTER_FAILED"
+                      )
+                      continue
+
+                  stats["preliminary_candidates"] += 1
+
+                  stats[
+                      "candidate_ibkr_"
+                      + ibkr["status"].lower()
+                  ] += 1
+
+                  shares = get_sec_shares(cik)
+
+                  result["sec_shares"] = shares
+
+                  if shares["status"] != "SHARES_REPORTED":
+                      result["status"] = shares["status"]
+                      continue
+
+                  stats["sec_shares_received"] += 1
+
+                  if (
+                      not valid_positive(price)
+                      or currency != "USD"
+                      or not price_fresh
+                  ):
+                      result["status"] = "PRICE_UNVERIFIED"
+                      continue
+
+                  if shares["shares_date"] > price_date.isoformat():
+                      result["status"] = (
+                          "SHARES_PRICE_DATE_MISMATCH"
+                      )
+                      continue
+
+                  calculated_cap = round(
+                      price * shares["shares"], 2
+                  )
+
+                  stats["cap_calculations"] += 1
+
+                  difference = compare_caps(
+                      yahoo_cap, calculated_cap
+                  )
+
+                  calculated_pass = (
+                      calculated_cap < MAX_MARKET_CAP
+                  )
+
+                  agreement = (
+                      difference is not None
+                      and difference
+                      <= MAX_CAP_DIFFERENCE_PCT
+                      and calculated_pass
+                      and yahoo_cap_pass
+                  )
+
+                  review = capital_review(
+                      identity,
+                      shares["shares_date"]
+                  )
+
+                  multiple_tickers = (
+                      len(identity["tickers"]) != 1
+                  )
+
+                  result.update({
+                      "calculated_market_cap":
+                          calculated_cap,
+                      "calculated_market_cap_pass":
+                          calculated_pass,
+                      "market_cap_difference_pct":
+                          difference,
+                      "market_cap_preliminary_agreement":
+                          agreement,
+                      "capital_review": review,
+                      "multiple_tickers_review":
+                          multiple_tickers
+                  })
+
+                  if agreement:
+                      stats["cap_agreement"] += 1
+                  else:
+                      stats["cap_disagreement"] += 1
+
+                  if not calculated_pass:
+                      result["status"] = (
+                          "CALCULATED_CAP_ABOVE_LIMIT"
+                      )
+
+                  elif not agreement:
+                      result["status"] = (
+                          "MARKET_CAP_DISAGREEMENT"
+                      )
+
+                  elif multiple_tickers:
+                      result["status"] = (
+                          "SHARE_CLASS_REVIEW_REQUIRED"
+                      )
+
+                  elif review["review_required"]:
+                      result["status"] = (
+                          "CAPITAL_EVENTS_REVIEW_REQUIRED"
+                      )
+
+                  else:
+                      result["status"] = (
+                          "CAP_AGREEMENT_PENDING_DOCUMENTS"
+                      )
+
+              except Exception as error:
+                  result["status"] = "SOURCE_ERROR"
+
+                  result["error"] = (
+                      type(error).__name__
+                      + ": "
+                      + str(error)[:300]
+                  )
+
+                  stats["errors"] += 1
+
+              finally:
+                  results.append(result)
+
+                  stats[result["status"]] += 1
+
+                  print(
+                      symbol,
+                      "STATUS:", result["status"],
+                      "CIK:", result.get("cik"),
+                      "YAHOO CAP:",
+                          result.get("yahoo_market_cap"),
+                      "CALCULATED CAP:",
+                          result.get("calculated_market_cap"),
+                      "IBKR:",
+                          result["short_availability_status"],
+                      "AVAILABLE:",
+                          result["short_availability"]
+                  )
+
+                  time.sleep(1)
+
+          test_passed = (
+              not source_errors
+              and len(results) == len(SYMBOLS)
+              and stats["errors"] == 0
+              and stats["identity_verified"] > 0
+              and stats["exchange_verified"] > 0
+              and stats["sec_shares_received"] > 0
+              and stats["cap_calculations"] > 0
+              and ibkr_records is not None
+          )
+
+          summary = {
+              "version": VERSION,
+              "checked_at": datetime.now(
+                  timezone.utc
+              ).isoformat(),
+              "sources": [
+                  "Nasdaq Trader",
+                  "Yahoo Finance",
+                  "SEC EDGAR",
+                  "Interactive Brokers"
+              ],
+              "sec_contact_configured": True,
+              "self_tests_passed": True,
+              "directory_rows": len(universe),
+              "sec_directory_symbols":
+                  len(sec_directory),
+              "sec_directory_verified":
+                  bool(sec_directory),
+              "market_cap_limit_usd":
+                  MAX_MARKET_CAP,
+              "max_shares_age_days":
+                  MAX_SHARES_AGE_DAYS,
+              "max_price_age_days":
+                  MAX_PRICE_AGE_DAYS,
+              "max_cap_difference_pct":
+                  MAX_CAP_DIFFERENCE_PCT,
+              "ibkr_retested": True,
+              "ibkr_source_verified":
+                  ibkr_records is not None,
+              "ibkr_integrity": ibkr_meta,
+              "statistics": dict(stats),
+              "source_errors": source_errors,
+              "common_stock_verified": False,
+              "market_cap_independently_verified": False,
+              "independent_cap_calculation_attempted":
+                  stats["cap_calculations"] > 0,
+              "capital_document_review_completed": False,
+              "reverse_split_document_verified": False,
+              "share_issuance_document_verified": False,
+              "ibkr_security_identity_verified": False,
+              "missing_is_not_zero": True,
+              "final_verified_matches": 0,
+              "test_completed": True,
+              "test_passed": test_passed
+          }
+
+          print("=" * 65)
+          print("DETAILED INDEPENDENT RESULTS")
+          print(json.dumps(results, indent=2, default=str))
+
+          print("=" * 65)
+          print("FINAL INDEPENDENT VERIFICATION SUMMARY")
+          print(json.dumps(summary, indent=2, default=str))
+          print("=" * 65)
+
+          if not test_passed:
+              raise SystemExit(
+                  "FAILED: Independent verification V1.7"
+              )
+
+          print("INDEPENDENT VERIFICATION V1.7 PASSED")
+          PY
