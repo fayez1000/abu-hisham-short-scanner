@@ -1,0 +1,536 @@
+
+name: Abu Hisham IBKR HTTPS V1.4.3
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ibkr-https-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests beautifulsoup4
+
+      - name: IBKR HTTPS Verification
+        run: |
+          python3 - <<'PY'
+          import requests
+          import json
+          import re
+          import math
+          import hashlib
+
+          from bs4 import BeautifulSoup
+          from urllib.parse import urljoin, urlparse
+          from datetime import datetime, timezone
+
+          VERSION = "IBKR-HTTPS-V1.4.3"
+
+          PAGE = (
+              "https://www.interactivebrokers.com/"
+              "en/shortstock/shortstock_files.php"
+          )
+
+          SYMBOLS = [
+              "AAPL", "MSFT",
+              "KAPA", "DRMA", "NXAT",
+              "GMEX", "NXL", "UK",
+              "ELPW", "DBGI", "TRNR",
+              "TGHL", "ZCMD", "GNLN",
+              "BRNX", "CHGA", "PASW",
+              "CETX", "CENN", "MYSZ",
+              "AUUD", "JTAI", "WLGSF"
+          ]
+
+          summary = {
+              "version": VERSION,
+              "checked_at": datetime.now(
+                  timezone.utc
+              ).isoformat(),
+              "source": "Interactive Brokers",
+              "protocol": "HTTPS",
+              "page_accessible": False,
+              "download_link_found": False,
+              "download_success": False,
+              "bof_found": False,
+              "eof_found": False,
+              "header_verified": False,
+              "source_verified": False,
+              "freshness_verified": False,
+              "missing_is_not_zero": True,
+              "total_rows": 0,
+              "unique_symbols": 0,
+              "explicit_zero_count": 0,
+              "test_completed": False,
+              "test_passed": False,
+              "error": None
+          }
+
+          session = requests.Session()
+
+          session.headers.update({
+              "User-Agent": (
+                  "AbuHishamShortScanner/1.4.3"
+              ),
+              "Accept": "*/*"
+          })
+
+          def official_https(url):
+              parsed = urlparse(url)
+              host = parsed.hostname or ""
+
+              return (
+                  parsed.scheme == "https"
+                  and (
+                      host == "interactivebrokers.com"
+                      or host.endswith(
+                          ".interactivebrokers.com"
+                      )
+                  )
+              )
+
+          def parse_number(value):
+              try:
+                  value = str(value).strip()
+
+                  if not value:
+                      return None
+
+                  if value.startswith((">", "<")):
+                      return None
+
+                  number = float(
+                      value.replace(",", "")
+                  )
+
+                  if not math.isfinite(number):
+                      return None
+
+                  return number
+
+              except (ValueError, TypeError):
+                  return None
+
+          print("=" * 65)
+          print("ABU HISHAM SHORT SCANNER")
+          print(VERSION)
+          print("=" * 65)
+
+          try:
+              print("STEP 1: OPEN OFFICIAL PAGE")
+
+              response = session.get(
+                  PAGE,
+                  timeout=(15, 30)
+              )
+
+              response.raise_for_status()
+
+              if not official_https(response.url):
+                  raise ValueError(
+                      "Unexpected page destination"
+                  )
+
+              summary["page_accessible"] = True
+              summary["page_http_status"] = (
+                  response.status_code
+              )
+
+              soup = BeautifulSoup(
+                  response.text,
+                  "html.parser"
+              )
+
+              candidates = []
+
+              print("STEP 2: FIND USA FILE")
+
+              for row in soup.find_all("tr"):
+                  row_text = row.get_text(
+                      " ", strip=True
+                  )
+
+                  if not re.search(
+                      r"\busa\.txt\b",
+                      row_text,
+                      re.IGNORECASE
+                  ):
+                      continue
+
+                  summary["official_file_row"] = (
+                      row_text
+                  )
+
+                  for link in row.find_all(
+                      "a", href=True
+                  ):
+                      url = urljoin(
+                          response.url,
+                          link["href"]
+                      )
+
+                      if url not in candidates:
+                          candidates.append(url)
+
+              for link in soup.find_all(
+                  "a", href=True
+              ):
+                  href = link["href"]
+
+                  if "usa.txt" in href.lower():
+                      url = urljoin(
+                          response.url, href
+                      )
+
+                      if url not in candidates:
+                          candidates.append(url)
+
+              summary["discovered_links"] = candidates
+
+              print(
+                  "DISCOVERED LINKS:",
+                  json.dumps(candidates, indent=2)
+              )
+
+              valid_links = [
+                  url for url in candidates
+                  if official_https(url)
+              ]
+
+              if not valid_links:
+                  raise ValueError(
+                      "No official HTTPS download "
+                      "link found for usa.txt"
+                  )
+
+              summary["download_link_found"] = True
+
+              print("STEP 3: DOWNLOAD FILE")
+
+              content = None
+              attempts = []
+
+              for url in valid_links:
+                  attempt = {"url": url}
+
+                  try:
+                      with session.get(
+                          url,
+                          timeout=(15, 45),
+                          stream=True
+                      ) as download:
+
+                          attempt["http_status"] = (
+                              download.status_code
+                          )
+
+                          attempt["final_url"] = (
+                              download.url
+                          )
+
+                          attempt["content_type"] = (
+                              download.headers.get(
+                                  "Content-Type"
+                              )
+                          )
+
+                          download.raise_for_status()
+
+                          if not official_https(
+                              download.url
+                          ):
+                              raise ValueError(
+                                  "Unexpected redirect"
+                              )
+
+                          data = bytearray()
+
+                          for chunk in download.iter_content(
+                              chunk_size=65536
+                          ):
+                              data.extend(chunk)
+
+                              if len(data) > 30000000:
+                                  raise ValueError(
+                                      "File too large"
+                                  )
+
+                          text = data.decode(
+                              "utf-8-sig",
+                              errors="strict"
+                          )
+
+                          attempt["bytes"] = len(data)
+
+                          if not text.lstrip().startswith(
+                              "#BOF"
+                          ):
+                              raise ValueError(
+                                  "Missing BOF marker"
+                              )
+
+                          if not text.rstrip().splitlines()[-1].startswith(
+                              "#EOF"
+                          ):
+                              raise ValueError(
+                                  "Missing final EOF marker"
+                              )
+
+                          content = text
+
+                          summary["download_url"] = (
+                              download.url
+                          )
+
+                          summary["file_bytes"] = (
+                              len(data)
+                          )
+
+                          summary["sha256"] = (
+                              hashlib.sha256(
+                                  data
+                              ).hexdigest()
+                          )
+
+                          attempt["status"] = "PASS"
+                          attempts.append(attempt)
+
+                          break
+
+                  except Exception as error:
+                      attempt["status"] = "FAIL"
+                      attempt["error"] = str(error)
+                      attempts.append(attempt)
+
+              summary["download_attempts"] = attempts
+
+              if content is None:
+                  raise ValueError(
+                      "All HTTPS downloads failed"
+                  )
+
+              summary["download_success"] = True
+
+              print("STEP 4: VERIFY FILE STRUCTURE")
+
+              lines = content.splitlines()
+
+              header = None
+              records = {}
+              total_rows = 0
+              invalid_rows = 0
+
+              for line in lines:
+                  line = line.strip()
+
+                  if not line:
+                      continue
+
+                  if line.startswith("#BOF"):
+                      summary["bof_found"] = True
+                      summary["file_timestamp_raw"] = (
+                          line
+                      )
+                      continue
+
+                  if line.startswith("#EOF"):
+                      summary["eof_found"] = True
+                      summary["eof_raw"] = line
+                      continue
+
+                  if line.startswith("#SYM"):
+                      header = [
+                          item.strip().upper()
+                          for item in line.lstrip(
+                              "#"
+                          ).rstrip("|").split("|")
+                      ]
+
+                      summary["file_header"] = header
+                      continue
+
+                  if line.startswith("#"):
+                      continue
+
+                  if not header:
+                      invalid_rows += 1
+                      continue
+
+                  values = line.rstrip("|").split("|")
+
+                  if len(values) != len(header):
+                      invalid_rows += 1
+                      continue
+
+                  row = dict(zip(header, values))
+
+                  symbol = row.get(
+                      "SYM", ""
+                  ).strip()
+
+                  currency = row.get(
+                      "CUR",
+                      row.get("CURRENCY", "")
+                  ).strip()
+
+                  if not symbol:
+                      invalid_rows += 1
+                      continue
+
+                  total_rows += 1
+
+                  if currency != "USD":
+                      continue
+
+                  available_raw = row.get("AVAILABLE")
+
+                  fee_raw = row.get(
+                      "FEERATE",
+                      row.get("FEE RATE")
+                  )
+
+                  available = parse_number(
+                      available_raw
+                  )
+
+                  fee = parse_number(fee_raw)
+
+                  if available is not None:
+                      if (
+                          available < 0
+                          or not available.is_integer()
+                      ):
+                          available = None
+
+                  record = {
+                      "symbol": symbol,
+                      "currency": currency,
+                      "isin": row.get("ISIN"),
+                      "available_raw": available_raw,
+                      "available": available,
+                      "cost_to_borrow_raw": fee_raw,
+                      "cost_to_borrow": fee
+                  }
+
+                  records.setdefault(
+                      symbol, []
+                  ).append(record)
+
+              summary["total_rows"] = total_rows
+              summary["invalid_rows"] = invalid_rows
+              summary["unique_symbols"] = len(records)
+
+              required_fields = {
+                  "SYM", "AVAILABLE"
+              }
+
+              fields = set(header or [])
+
+              summary["header_verified"] = (
+                  required_fields.issubset(fields)
+                  and bool(
+                      fields & {"CUR", "CURRENCY"}
+                  )
+                  and bool(
+                      fields & {"FEERATE", "FEE RATE"}
+                  )
+              )
+
+              if not summary["header_verified"]:
+                  raise ValueError(
+                      "Required fields missing"
+                  )
+
+              if invalid_rows:
+                  raise ValueError(
+                      "Malformed data rows detected"
+                  )
+
+              if not records:
+                  raise ValueError(
+                      "No valid USD records"
+                  )
+
+              summary["source_verified"] = True
+
+              print("STEP 5: CHECK SAMPLE SYMBOLS")
+
+              results = []
+
+              for symbol in SYMBOLS:
+                  matches = records.get(symbol, [])
+
+                  result = {
+                      "symbol": symbol,
+                      "status": "NOT_IN_FILE",
+                      "available": None,
+                      "cost_to_borrow": None
+                  }
+
+                  if len(matches) > 1:
+                      result["status"] = (
+                          "AMBIGUOUS_SYMBOL"
+                      )
+
+                  elif len(matches) == 1:
+                      result.update(matches[0])
+
+                      available = result["available"]
+
+                      if available is None:
+                          result["status"] = (
+                              "VALUE_UNVERIFIED"
+                          )
+
+                      elif available == 0:
+                          result["status"] = (
+                              "EXPLICIT_ZERO"
+                          )
+
+                          summary[
+                              "explicit_zero_count"
+                          ] += 1
+
+                      else:
+                          result["status"] = "AVAILABLE"
+
+                  results.append(result)
+
+              print("=" * 65)
+              print("SAMPLE SYMBOL RESULTS")
+              print(json.dumps(results, indent=2))
+
+              summary["test_passed"] = True
+
+          except Exception as error:
+              summary["error"] = (
+                  type(error).__name__
+                  + ": "
+                  + str(error)
+              )
+
+          finally:
+              summary["test_completed"] = True
+
+              print("=" * 65)
+              print("FINAL HTTPS SUMMARY")
+              print(json.dumps(summary, indent=2))
+              print("=" * 65)
+
+          if not summary["test_passed"]:
+              raise SystemExit(
+                  "FAILED: IBKR HTTPS verification"
+              )
+
+          print("HTTPS SOURCE TEST PASSED")
+          PY
