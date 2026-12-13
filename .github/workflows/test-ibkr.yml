@@ -1,0 +1,202 @@
+name: Abu Hisham IBKR Data Test V1.0
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-ibkr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Download IBKR data
+        run: |
+          curl --fail --show-error --silent \
+            --connect-timeout 30 \
+            --max-time 180 \
+            --retry 2 \
+            --user "shortstock:" \
+            "ftp://ftp2.interactivebrokers.com/usa.txt" \
+            --output usa.txt
+
+          echo "Download completed"
+          ls -lh usa.txt
+
+      - name: Analyze IBKR data
+        run: |
+          python3 - <<'PY'
+          import re
+          import math
+          import json
+
+          stats = {
+              "total_rows": 0,
+              "usd_rows": 0,
+              "zero_available": 0,
+              "near_zero_available": 0,
+              "missing_available": 0,
+              "missing_ctb": 0,
+              "above_limit": 0,
+              "invalid_rows": 0
+          }
+
+          matches = []
+          source_date = None
+          source_time = None
+          columns = None
+          eof_found = False
+
+          with open(
+              "usa.txt",
+              encoding="utf-8-sig",
+              errors="replace"
+          ) as file:
+
+              for line in file:
+                  line = line.strip()
+
+                  if not line:
+                      continue
+
+                  if line.startswith("#BOF|"):
+                      parts = line.split("|")
+                      source_date = parts[1]
+                      source_time = parts[2]
+                      continue
+
+                  if line.startswith("#SYM|"):
+                      columns = line[1:].rstrip("|").split("|")
+
+                      required = {
+                          "SYM", "CUR", "NAME",
+                          "FEERATE", "AVAILABLE"
+                      }
+
+                      if not required.issubset(columns):
+                          raise ValueError(
+                              "Required columns missing"
+                          )
+
+                      continue
+
+                  if line.startswith("#EOF"):
+                      eof_found = True
+                      continue
+
+                  if line.startswith("#"):
+                      continue
+
+                  if columns is None:
+                      raise ValueError(
+                          "Invalid IBKR file format"
+                      )
+
+                  values = line.split("|")
+
+                  if values[-1] == "":
+                      values.pop()
+
+                  if len(values) != len(columns):
+                      stats["invalid_rows"] += 1
+                      continue
+
+                  row = dict(zip(columns, values))
+
+                  stats["total_rows"] += 1
+
+                  if row["CUR"] != "USD":
+                      continue
+
+                  stats["usd_rows"] += 1
+
+                  raw = row["AVAILABLE"].strip()
+
+                  if re.fullmatch(r">\d+", raw):
+                      if int(raw[1:]) >= 499:
+                          stats["above_limit"] += 1
+                      else:
+                          stats["missing_available"] += 1
+                      continue
+
+                  if not re.fullmatch(r"\d+", raw):
+                      stats["missing_available"] += 1
+                      continue
+
+                  available = int(raw)
+
+                  try:
+                      ctb = float(row["FEERATE"])
+                      if not math.isfinite(ctb):
+                          ctb = None
+                  except ValueError:
+                      ctb = None
+
+                  if ctb is None:
+                      stats["missing_ctb"] += 1
+
+                  if available == 0:
+                      stats["zero_available"] += 1
+
+                  elif available < 500:
+                      stats["near_zero_available"] += 1
+
+                  else:
+                      stats["above_limit"] += 1
+                      continue
+
+                  matches.append({
+                      "symbol": row["SYM"],
+                      "name": row["NAME"],
+                      "currency": row["CUR"],
+                      "available": available,
+                      "ctb": ctb
+                  })
+
+          if not columns or not source_date:
+              raise ValueError("Missing IBKR header")
+
+          if stats["total_rows"] == 0:
+              raise ValueError("No valid data rows")
+
+          matches.sort(
+              key=lambda x: (
+                  x["available"],
+                  x["ctb"] is None,
+                  -(x["ctb"] or 0)
+              )
+          )
+
+          report = {
+              "version": "IBKR-TEST-V1.0",
+              "source": "Interactive Brokers",
+              "source_date": source_date,
+              "source_time": source_time,
+              "eof_found": eof_found,
+              "statistics": stats,
+              "total_matches": len(matches),
+              "exchange_verified": False,
+              "market_cap_verified": False,
+              "equity_type_verified": False
+          }
+
+          print("=" * 50)
+          print("ABU HISHAM SHORT SCANNER")
+          print("=" * 50)
+          print(json.dumps(report, indent=2))
+
+          if stats["zero_available"] == 0:
+              print(
+                  "WARNING: No explicit zero rows found."
+              )
+              print(
+                  "Missing symbols must not be treated as zero."
+              )
+
+          if not eof_found:
+              print("WARNING: EOF marker not found.")
+
+          print("IBKR DATA TEST COMPLETED")
+          PY
