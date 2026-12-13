@@ -1,0 +1,944 @@
+name: Abu Hisham Independent Verification V1.6
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  independent-verification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests yfinance
+
+      - name: Independent Verification V1.6
+        run: |
+          python3 - <<'PY'
+          import requests
+          import yfinance as yf
+          import json
+          import csv
+          import io
+          import re
+          import math
+          import time
+
+          from collections import Counter
+          from datetime import datetime, timezone
+
+          VERSION = "INDEPENDENT-VERIFICATION-V1.6"
+
+          MAX_MARKET_CAP = 5000000
+          MAX_SHARES_AGE_DAYS = 90
+          MAX_PRICE_AGE_DAYS = 5
+          MAX_CAP_DIFFERENCE_PCT = 10
+
+          SYMBOLS = [
+              "AAPL", "MSFT",
+              "KAPA", "DRMA", "NXAT",
+              "GMEX", "NXL", "UK",
+              "ELPW", "DBGI", "TRNR",
+              "TGHL", "ZCMD", "GNLN",
+              "BRNX", "CHGA", "PASW",
+              "CETX", "CENN", "MYSZ",
+              "AUUD", "JTAI", "WLGSF"
+          ]
+
+          TODAY = datetime.now(timezone.utc).date()
+
+          SEC_HEADERS = {
+              "User-Agent":
+                  "AbuHisham Research contact: "
+                  "https://github.com/fayez1000",
+              "Accept": "application/json"
+          }
+
+          session = requests.Session()
+
+          EXCHANGES = {
+              "NMS": "NASDAQ",
+              "NGM": "NASDAQ",
+              "NCM": "NASDAQ",
+              "NYQ": "NYSE",
+              "ASE": "NYSEAMERICAN"
+          }
+
+          DIRECTORY_BASE = (
+              "https://www.nasdaqtrader.com/"
+              "dynamic/SymDir/"
+          )
+
+          stats = Counter()
+          results = []
+
+          def valid_positive(value):
+              return (
+                  isinstance(value, (int, float))
+                  and not isinstance(value, bool)
+                  and math.isfinite(value)
+                  and value > 0
+              )
+
+          def sec_get(url):
+              time.sleep(0.3)
+
+              response = session.get(
+                  url,
+                  headers=SEC_HEADERS,
+                  timeout=(15, 40)
+              )
+
+              response.raise_for_status()
+              return response.json()
+
+          def normalize_exchange(value):
+              value = re.sub(
+                  r"[^A-Z]",
+                  "",
+                  str(value or "").upper()
+              )
+
+              if value.startswith("NASDAQ"):
+                  return "NASDAQ"
+
+              if value in (
+                  "NYSEAMERICAN",
+                  "NYSEMKT",
+                  "AMEX"
+              ):
+                  return "NYSEAMERICAN"
+
+              if value == "NYSE":
+                  return "NYSE"
+
+              return None
+
+          def classify_security(name):
+              name = str(name or "").lower()
+
+              if re.search(
+                  r"\b(warrants?|rights?|units?|"
+                  r"preferred|debentures?|notes?|"
+                  r"etf|etn|depositary|depository)\b",
+                  name
+              ):
+                  return "EXCLUDED_SECURITY"
+
+              if re.search(
+                  r"\b(common stock|common shares|"
+                  r"ordinary shares)\b",
+                  name
+              ):
+                  return "COMMON_CANDIDATE"
+
+              return "UNVERIFIED"
+
+          def load_directory():
+              universe = {}
+
+              files = [
+                  ("nasdaqlisted.txt", "Symbol"),
+                  ("otherlisted.txt", "ACT Symbol")
+              ]
+
+              for filename, symbol_field in files:
+
+                  response = session.get(
+                      DIRECTORY_BASE + filename,
+                      timeout=30
+                  )
+
+                  response.raise_for_status()
+
+                  if "File Creation Time:" not in response.text:
+                      raise ValueError(
+                          "Directory footer missing"
+                      )
+
+                  rows = csv.DictReader(
+                      io.StringIO(response.text),
+                      delimiter="|"
+                  )
+
+                  for row in rows:
+
+                      symbol = row.get(
+                          symbol_field, ""
+                      ).strip()
+
+                      if not symbol:
+                          continue
+
+                      if symbol.startswith("File Creation"):
+                          continue
+
+                      if row.get("Test Issue") != "N":
+                          continue
+
+                      if row.get("ETF") != "N":
+                          continue
+
+                      if filename == "nasdaqlisted.txt":
+                          exchange = "NASDAQ"
+
+                      else:
+                          exchange = {
+                              "N": "NYSE",
+                              "A": "NYSEAMERICAN"
+                          }.get(row.get("Exchange"))
+
+                      if not exchange:
+                          continue
+
+                      name = row.get(
+                          "Security Name", ""
+                      )
+
+                      universe[symbol] = {
+                          "exchange": exchange,
+                          "name": name,
+                          "security_type":
+                              classify_security(name)
+                      }
+
+              if not universe:
+                  raise ValueError(
+                      "Empty exchange directory"
+                  )
+
+              return universe
+
+          def load_sec_directory():
+
+              url = (
+                  "https://www.sec.gov/files/"
+                  "company_tickers_exchange.json"
+              )
+
+              data = sec_get(url)
+
+              fields = data["fields"]
+              records = {}
+
+              for values in data["data"]:
+
+                  row = dict(zip(fields, values))
+
+                  ticker = str(
+                      row.get("ticker", "")
+                  ).upper()
+
+                  if not ticker:
+                      continue
+
+                  records.setdefault(
+                      ticker, []
+                  ).append({
+                      "cik": str(
+                          row["cik"]
+                      ).zfill(10),
+                      "name": row.get("name"),
+                      "exchange": normalize_exchange(
+                          row.get("exchange")
+                      )
+                  })
+
+              if not records:
+                  raise ValueError(
+                      "Empty SEC directory"
+                  )
+
+              return records
+
+          def get_sec_shares(cik):
+
+              url = (
+                  "https://data.sec.gov/api/xbrl/"
+                  f"companyfacts/CIK{cik}.json"
+              )
+
+              data = sec_get(url)
+
+              facts = data.get("facts", {})
+
+              concept = facts.get(
+                  "dei", {}
+              ).get(
+                  "EntityCommonStockSharesOutstanding",
+                  {}
+              )
+
+              entries = concept.get(
+                  "units", {}
+              ).get("shares", [])
+
+              allowed_forms = {
+                  "10-K", "10-Q",
+                  "10-K/A", "10-Q/A",
+                  "20-F", "20-F/A",
+                  "40-F", "40-F/A",
+                  "6-K", "8-K"
+              }
+
+              valid = []
+
+              for item in entries:
+
+                  if not valid_positive(
+                      item.get("val")
+                  ):
+                      continue
+
+                  if item.get("form") not in allowed_forms:
+                      continue
+
+                  if item.get("start"):
+                      continue
+
+                  try:
+                      end = datetime.strptime(
+                          item["end"],
+                          "%Y-%m-%d"
+                      ).date()
+
+                      filed = datetime.strptime(
+                          item["filed"],
+                          "%Y-%m-%d"
+                      ).date()
+
+                  except (ValueError, KeyError):
+                      continue
+
+                  if not end <= filed <= TODAY:
+                      continue
+
+                  valid.append(item)
+
+              if not valid:
+                  return {
+                      "status": "SHARES_NOT_FOUND",
+                      "source_url": url
+                  }
+
+              valid.sort(
+                  key=lambda x: (
+                      x["end"],
+                      x["filed"]
+                  ),
+                  reverse=True
+              )
+
+              latest = valid[0]
+
+              same_date = [
+                  item for item in valid
+                  if item["end"] == latest["end"]
+              ]
+
+              distinct_values = {
+                  item["val"]
+                  for item in same_date
+              }
+
+              shares_date = datetime.strptime(
+                  latest["end"],
+                  "%Y-%m-%d"
+              ).date()
+
+              age = (
+                  TODAY - shares_date
+              ).days
+
+              status = "SHARES_REPORTED"
+
+              if len(distinct_values) > 1:
+                  status = "SHARES_CONFLICT"
+
+              elif age > MAX_SHARES_AGE_DAYS:
+                  status = "SHARES_STALE"
+
+              return {
+                  "status": status,
+                  "shares": latest["val"],
+                  "shares_date": latest["end"],
+                  "filed_date": latest["filed"],
+                  "age_days": age,
+                  "form": latest.get("form"),
+                  "accession": latest.get("accn"),
+                  "source_url": url,
+                  "distinct_same_date_values":
+                      sorted(distinct_values)
+              }
+
+          def get_sec_identity(cik, symbol):
+
+              url = (
+                  "https://data.sec.gov/submissions/"
+                  f"CIK{cik}.json"
+              )
+
+              data = sec_get(url)
+
+              tickers = [
+                  str(x).upper()
+                  for x in data.get("tickers", [])
+              ]
+
+              exchanges = data.get("exchanges", [])
+
+              pairs = []
+
+              if len(tickers) == len(exchanges):
+                  pairs = list(zip(
+                      tickers,
+                      exchanges
+                  ))
+
+              matched_exchanges = [
+                  normalize_exchange(exchange)
+                  for ticker, exchange in pairs
+                  if ticker == symbol
+              ]
+
+              recent = data.get(
+                  "filings", {}
+              ).get("recent", {})
+
+              return {
+                  "source_url": url,
+                  "name": data.get("name"),
+                  "ticker_verified":
+                      symbol in tickers,
+                  "tickers": tickers,
+                  "matched_exchanges":
+                      matched_exchanges,
+                  "recent_filings": recent,
+                  "older_filing_files":
+                      data.get(
+                          "filings", {}
+                      ).get("files", [])
+              }
+
+          def capital_review(identity, shares_date):
+
+              recent = identity["recent_filings"]
+
+              dates = recent.get("filingDate", [])
+              forms = recent.get("form", [])
+              accessions = recent.get(
+                  "accessionNumber", []
+              )
+
+              relevant_forms = {
+                  "8-K", "8-K/A",
+                  "6-K", "6-K/A",
+                  "10-Q", "10-Q/A",
+                  "10-K", "10-K/A",
+                  "20-F", "20-F/A",
+                  "40-F", "40-F/A",
+                  "S-1", "S-1/A",
+                  "S-3", "S-3/A",
+                  "F-1", "F-1/A",
+                  "F-3", "F-3/A",
+                  "EFFECT",
+                  "POS AM",
+                  "DEF 14A",
+                  "PRE 14A"
+              }
+
+              flags = []
+
+              complete = (
+                  len(dates)
+                  == len(forms)
+                  == len(accessions)
+              )
+
+              coverage_ok = (
+                  complete
+                  and bool(dates)
+                  and min(dates) <= shares_date
+              )
+
+              for date, form, accession in zip(
+                  dates, forms, accessions
+              ):
+
+                  if date < shares_date:
+                      continue
+
+                  if (
+                      form in relevant_forms
+                      or form.startswith("424")
+                  ):
+                      flags.append({
+                          "date": date,
+                          "form": form,
+                          "accession": accession
+                      })
+
+              return {
+                  "review_required":
+                      bool(flags) or not coverage_ok,
+                  "coverage_ok": coverage_ok,
+                  "flagged_filings": flags,
+                  "document_contents_verified": False
+              }
+
+          def compare_caps(yahoo_cap, calculated_cap):
+
+              if not valid_positive(yahoo_cap):
+                  return None
+
+              if not valid_positive(calculated_cap):
+                  return None
+
+              return round(
+                  abs(calculated_cap - yahoo_cap)
+                  / yahoo_cap * 100,
+                  4
+              )
+
+          def self_tests():
+
+              assert classify_security(
+                  "Example Common Stock"
+              ) == "COMMON_CANDIDATE"
+
+              assert classify_security(
+                  "Example Warrants"
+              ) == "EXCLUDED_SECURITY"
+
+              assert classify_security(
+                  "Example Preferred Stock"
+              ) == "EXCLUDED_SECURITY"
+
+              assert normalize_exchange(
+                  "Nasdaq"
+              ) == "NASDAQ"
+
+              assert normalize_exchange(
+                  "NYSE American"
+              ) == "NYSEAMERICAN"
+
+              assert compare_caps(
+                  100, 110
+              ) == 10
+
+              assert compare_caps(
+                  None, 100
+              ) is None
+
+              assert not valid_positive(0)
+              assert not valid_positive(True)
+              assert not valid_positive(float("nan"))
+
+              print("SELF TESTS: PASS")
+
+          print("=" * 65)
+          print("ABU HISHAM SHORT SCANNER")
+          print(VERSION)
+          print("=" * 65)
+
+          self_tests()
+
+          universe = load_directory()
+          sec_directory = load_sec_directory()
+
+          print("NASDAQ TRADER ROWS:", len(universe))
+          print("SEC DIRECTORY SYMBOLS:", len(sec_directory))
+
+          for symbol in SYMBOLS:
+
+              stats["tested"] += 1
+
+              result = {
+                  "symbol": symbol,
+                  "identity_verified": False,
+                  "exchange_verified": False,
+                  "common_stock_verified": False,
+                  "market_cap_independently_verified": False,
+                  "market_cap_preliminary_agreement": False,
+                  "short_availability": None,
+                  "short_availability_status":
+                      "NOT_TESTED_IN_V1.6",
+                  "final_verified": False,
+                  "status": "UNVERIFIED"
+              }
+
+              try:
+
+                  directory = universe.get(symbol)
+
+                  result["directory"] = directory
+
+                  if not directory:
+                      result["status"] = (
+                          "DIRECTORY_MISSING"
+                      )
+
+                      stats["directory_missing"] += 1
+                      continue
+
+                  ticker = yf.Ticker(symbol)
+                  info = ticker.get_info()
+
+                  if not info:
+                      raise ValueError(
+                          "Empty Yahoo response"
+                      )
+
+                  stats["yahoo_received"] += 1
+
+                  price = info.get(
+                      "regularMarketPrice"
+                  )
+
+                  yahoo_cap = info.get("marketCap")
+                  currency = info.get("currency")
+
+                  yahoo_exchange = EXCHANGES.get(
+                      info.get("exchange")
+                  )
+
+                  price_timestamp = info.get(
+                      "regularMarketTime"
+                  )
+
+                  price_date = None
+                  price_age = None
+
+                  if valid_positive(price_timestamp):
+
+                      price_date = datetime.fromtimestamp(
+                          price_timestamp,
+                          timezone.utc
+                      ).date()
+
+                      price_age = (
+                          TODAY - price_date
+                      ).days
+
+                  price_fresh = (
+                      price_age is not None
+                      and 0 <= price_age
+                      <= MAX_PRICE_AGE_DAYS
+                  )
+
+                  yahoo_cap_pass = (
+                      currency == "USD"
+                      and valid_positive(yahoo_cap)
+                      and yahoo_cap < MAX_MARKET_CAP
+                  )
+
+                  common_candidate = (
+                      directory["security_type"]
+                      == "COMMON_CANDIDATE"
+                      and info.get("quoteType")
+                      == "EQUITY"
+                  )
+
+                  result.update({
+                      "name": info.get("shortName"),
+                      "price": price,
+                      "currency": currency,
+                      "price_date":
+                          price_date.isoformat()
+                          if price_date else None,
+                      "price_age_days": price_age,
+                      "price_fresh": price_fresh,
+                      "yahoo_market_cap": yahoo_cap,
+                      "yahoo_market_cap_pass":
+                          yahoo_cap_pass,
+                      "yahoo_exchange": yahoo_exchange,
+                      "common_candidate":
+                          common_candidate
+                  })
+
+                  if yahoo_cap_pass:
+                      stats["yahoo_cap_pass"] += 1
+
+                  matches = sec_directory.get(
+                      symbol, []
+                  )
+
+                  result["sec_matches"] = matches
+
+                  if len(matches) != 1:
+
+                      result["status"] = (
+                          "SEC_IDENTITY_MISSING"
+                          if not matches
+                          else "SEC_IDENTITY_AMBIGUOUS"
+                      )
+
+                      stats[result["status"]] += 1
+                      continue
+
+                  sec_record = matches[0]
+                  cik = sec_record["cik"]
+
+                  identity = get_sec_identity(
+                      cik, symbol
+                  )
+
+                  identity_verified = (
+                      identity["ticker_verified"]
+                  )
+
+                  exchange_verified = (
+                      identity_verified
+                      and directory["exchange"]
+                      == yahoo_exchange
+                      == sec_record["exchange"]
+                      and directory["exchange"]
+                      in identity["matched_exchanges"]
+                  )
+
+                  result.update({
+                      "cik": cik,
+                      "sec_name": identity["name"],
+                      "sec_exchange":
+                          sec_record["exchange"],
+                      "sec_tickers":
+                          identity["tickers"],
+                      "sec_identity_url":
+                          identity["source_url"],
+                      "identity_verified":
+                          identity_verified,
+                      "exchange_verified":
+                          exchange_verified
+                  })
+
+                  if identity_verified:
+                      stats["identity_verified"] += 1
+
+                  if exchange_verified:
+                      stats["exchange_verified"] += 1
+
+                  preliminary = (
+                      yahoo_cap_pass
+                      and common_candidate
+                      and exchange_verified
+                  )
+
+                  result["preliminary_candidate"] = (
+                      preliminary
+                  )
+
+                  if preliminary:
+                      stats["preliminary_candidates"] += 1
+
+                  if not preliminary:
+
+                      result["status"] = (
+                          "PRELIMINARY_FILTER_FAILED"
+                      )
+
+                      continue
+
+                  shares = get_sec_shares(cik)
+
+                  result["sec_shares"] = shares
+
+                  if shares["status"] != "SHARES_REPORTED":
+
+                      result["status"] = shares["status"]
+                      stats[shares["status"]] += 1
+                      continue
+
+                  stats["sec_shares_received"] += 1
+
+                  if (
+                      not valid_positive(price)
+                      or currency != "USD"
+                      or not price_fresh
+                  ):
+
+                      result["status"] = (
+                          "PRICE_UNVERIFIED"
+                      )
+
+                      stats["price_unverified"] += 1
+                      continue
+
+                  calculated_cap = round(
+                      price * shares["shares"],
+                      2
+                  )
+
+                  difference = compare_caps(
+                      yahoo_cap,
+                      calculated_cap
+                  )
+
+                  calculated_pass = (
+                      calculated_cap < MAX_MARKET_CAP
+                  )
+
+                  agreement = (
+                      difference is not None
+                      and difference
+                      <= MAX_CAP_DIFFERENCE_PCT
+                      and calculated_pass
+                      and yahoo_cap_pass
+                  )
+
+                  review = capital_review(
+                      identity,
+                      shares["shares_date"]
+                  )
+
+                  multiple_tickers = (
+                      len(identity["tickers"]) != 1
+                  )
+
+                  result.update({
+                      "calculated_market_cap":
+                          calculated_cap,
+                      "calculated_market_cap_pass":
+                          calculated_pass,
+                      "market_cap_difference_pct":
+                          difference,
+                      "market_cap_preliminary_agreement":
+                          agreement,
+                      "capital_review": review,
+                      "multiple_tickers_review":
+                          multiple_tickers
+                  })
+
+                  if agreement:
+                      stats["cap_agreement"] += 1
+
+                  else:
+                      stats["cap_disagreement"] += 1
+
+                  if not calculated_pass:
+
+                      result["status"] = (
+                          "CALCULATED_CAP_ABOVE_LIMIT"
+                      )
+
+                  elif not agreement:
+
+                      result["status"] = (
+                          "MARKET_CAP_DISAGREEMENT"
+                      )
+
+                  elif multiple_tickers:
+
+                      result["status"] = (
+                          "SHARE_CLASS_REVIEW_REQUIRED"
+                      )
+
+                  elif review["review_required"]:
+
+                      result["status"] = (
+                          "CAPITAL_EVENTS_REVIEW_REQUIRED"
+                      )
+
+                  else:
+
+                      result["status"] = (
+                          "CAP_AGREEMENT_PENDING_DOCUMENTS"
+                      )
+
+                  stats[result["status"]] += 1
+
+              except Exception as error:
+
+                  result["status"] = "SOURCE_ERROR"
+
+                  result["error"] = (
+                      type(error).__name__
+                      + ": "
+                      + str(error)[:300]
+                  )
+
+                  stats["errors"] += 1
+
+              finally:
+
+                  results.append(result)
+
+                  print(
+                      symbol,
+                      "STATUS:", result["status"],
+                      "CIK:", result.get("cik"),
+                      "YAHOO CAP:",
+                          result.get("yahoo_market_cap"),
+                      "CALCULATED CAP:",
+                          result.get("calculated_market_cap"),
+                      "DIFFERENCE:",
+                          result.get("market_cap_difference_pct")
+                  )
+
+                  time.sleep(1)
+
+          test_passed = (
+              len(results) == len(SYMBOLS)
+              and stats["errors"] == 0
+              and stats["identity_verified"] > 0
+              and stats["exchange_verified"] > 0
+              and stats["sec_shares_received"] > 0
+          )
+
+          summary = {
+              "version": VERSION,
+              "checked_at": datetime.now(
+                  timezone.utc
+              ).isoformat(),
+              "sources": [
+                  "Nasdaq Trader",
+                  "Yahoo Finance",
+                  "SEC EDGAR"
+              ],
+              "directory_rows": len(universe),
+              "sec_directory_symbols":
+                  len(sec_directory),
+              "market_cap_limit_usd":
+                  MAX_MARKET_CAP,
+              "max_shares_age_days":
+                  MAX_SHARES_AGE_DAYS,
+              "max_price_age_days":
+                  MAX_PRICE_AGE_DAYS,
+              "max_cap_difference_pct":
+                  MAX_CAP_DIFFERENCE_PCT,
+              "statistics": dict(stats),
+              "common_stock_verified": False,
+              "market_cap_independently_verified": False,
+              "independent_cap_calculation_attempted":
+                  stats["sec_shares_received"] > 0,
+              "capital_document_review_completed": False,
+              "ibkr_retested": False,
+              "missing_is_not_zero": True,
+              "final_verified_matches": 0,
+              "test_completed": True,
+              "test_passed": test_passed
+          }
+
+          print("=" * 65)
+          print("DETAILED INDEPENDENT RESULTS")
+          print(json.dumps(results, indent=2))
+
+          print("=" * 65)
+          print("FINAL INDEPENDENT VERIFICATION SUMMARY")
+          print(json.dumps(summary, indent=2))
+          print("=" * 65)
+
+          if not test_passed:
+              raise SystemExit(
+                  "FAILED: Independent verification test"
+              )
+
+          print("INDEPENDENT VERIFICATION V1.6 PASSED")
+          PY
