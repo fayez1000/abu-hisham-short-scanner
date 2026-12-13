@@ -1,0 +1,198 @@
+name: Abu Hisham Market Cap Test V1.3
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-market-cap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install yfinance
+
+      - name: Analyze Market Cap
+        run: |
+          python3 - <<'PY'
+          import yfinance as yf
+          import json
+          import time
+          import math
+          from datetime import datetime, timezone
+
+          VERSION = "MARKET-CAP-TEST-V1.3"
+          MAX_MARKET_CAP = 5000000
+
+          symbols = [
+              "AAPL", "MSFT",
+              "KAPA", "DRMA", "NXAT",
+              "GMEX", "NXL", "UK",
+              "ELPW", "DBGI", "TRNR",
+              "TGHL", "ZCMD", "GNLN",
+              "BRNX", "CHGA", "PASW",
+              "CETX", "CENN", "MYSZ",
+              "AUUD", "JTAI", "WLGSF"
+          ]
+
+          exchanges = {
+              "NMS": "NASDAQ",
+              "NGM": "NASDAQ",
+              "NCM": "NASDAQ",
+              "NYQ": "NYSE",
+              "ASE": "NYSEAMERICAN"
+          }
+
+          results = []
+
+          stats = {
+              "tested": 0,
+              "data_received": 0,
+              "market_cap_below_5m": 0,
+              "market_cap_above_or_equal_5m": 0,
+              "missing_market_cap": 0,
+              "eligible_exchange": 0,
+              "equity_candidates": 0,
+              "preliminary_matches": 0,
+              "errors": 0
+          }
+
+          print("=" * 65)
+          print("ABU HISHAM SHORT SCANNER")
+          print(VERSION)
+          print("=" * 65)
+
+          for symbol in symbols:
+
+              stats["tested"] += 1
+
+              try:
+                  ticker = yf.Ticker(symbol)
+                  info = ticker.get_info()
+
+                  if not info:
+                      raise ValueError("Empty provider response")
+
+                  cap = info.get("marketCap")
+                  price = info.get("regularMarketPrice")
+                  currency = info.get("currency")
+                  quote_type = info.get("quoteType")
+                  exchange_code = info.get("exchange")
+                  exchange = exchanges.get(exchange_code)
+
+                  valid_cap = (
+                      isinstance(cap, (int, float))
+                      and not isinstance(cap, bool)
+                      and math.isfinite(cap)
+                      and cap > 0
+                      and currency == "USD"
+                  )
+
+                  cap_pass = (
+                      valid_cap and cap < MAX_MARKET_CAP
+                  )
+
+                  exchange_pass = exchange is not None
+                  equity_candidate = quote_type == "EQUITY"
+
+                  stats["data_received"] += 1
+
+                  if not valid_cap:
+                      stats["missing_market_cap"] += 1
+                  elif cap_pass:
+                      stats["market_cap_below_5m"] += 1
+                  else:
+                      stats["market_cap_above_or_equal_5m"] += 1
+
+                  if exchange_pass:
+                      stats["eligible_exchange"] += 1
+
+                  if equity_candidate:
+                      stats["equity_candidates"] += 1
+
+                  preliminary_match = (
+                      cap_pass
+                      and exchange_pass
+                      and equity_candidate
+                  )
+
+                  if preliminary_match:
+                      stats["preliminary_matches"] += 1
+
+                  result = {
+                      "symbol": symbol,
+                      "name": info.get("shortName"),
+                      "price": price,
+                      "currency": currency,
+                      "market_cap": cap,
+                      "market_cap_valid": valid_cap,
+                      "market_cap_pass": cap_pass,
+                      "exchange_code": exchange_code,
+                      "exchange": exchange,
+                      "exchange_pass": exchange_pass,
+                      "quote_type": quote_type,
+                      "equity_candidate": equity_candidate,
+                      "common_stock_verified": False,
+                      "preliminary_match": preliminary_match
+                  }
+
+                  results.append(result)
+
+                  print(
+                      symbol,
+                      "CAP:", cap,
+                      "EXCHANGE:", exchange,
+                      "TYPE:", quote_type,
+                      "MATCH:", preliminary_match
+                  )
+
+              except Exception as error:
+
+                  stats["errors"] += 1
+
+                  results.append({
+                      "symbol": symbol,
+                      "status": "PROVIDER_ERROR",
+                      "error": str(error)[:300],
+                      "preliminary_match": False
+                  })
+
+                  print(symbol, "ERROR:", str(error)[:300])
+
+              time.sleep(2)
+
+          summary = {
+              "version": VERSION,
+              "source": "Yahoo Finance via yfinance",
+              "checked_at": datetime.now(timezone.utc).isoformat(),
+              "market_cap_limit_usd": MAX_MARKET_CAP,
+              "statistics": stats,
+              "common_stock_verified": False,
+              "missing_data_is_not_zero": True,
+              "provider_test_passed": stats["data_received"] > 0,
+              "test_completed": True
+          }
+
+          print("=" * 65)
+          print("DETAILED RESULTS")
+          print(json.dumps(results, indent=2, default=str))
+
+          print("=" * 65)
+          print("FINAL SUMMARY")
+          print(json.dumps(summary, indent=2))
+
+          print("=" * 65)
+
+          if stats["data_received"] == 0:
+              raise SystemExit("FAILED: No provider data received")
+
+          print("MARKET CAP TEST COMPLETED")
+          PY
