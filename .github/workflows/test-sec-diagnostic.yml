@@ -1,0 +1,409 @@
+
+name: Abu Hisham SEC Diagnostic V1.6.1
+
+on:
+  workflow_dispatch:
+    inputs:
+      contact_email:
+        description: "Real contact email for SEC User-Agent"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sec-diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: SEC Connection Diagnostic
+        env:
+          SEC_CONTACT_EMAIL: ${{ inputs.contact_email }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import json
+          import time
+          import requests
+
+          from datetime import datetime, timezone
+          from urllib.parse import urlparse
+
+          VERSION = "SEC-DIAGNOSTIC-V1.6.1"
+
+          EMAIL = os.environ.get(
+              "SEC_CONTACT_EMAIL", ""
+          ).strip()
+
+          if not re.fullmatch(
+              r"[^@\s]+@[^@\s]+\.[^@\s]+",
+              EMAIL
+          ):
+              raise SystemExit(
+                  "Valid SEC contact email required"
+              )
+
+          session = requests.Session()
+
+          session.headers.update({
+              "User-Agent":
+                  f"Abu Hisham Short Scanner {EMAIL}",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip, deflate"
+          })
+
+          TESTS = [
+              {
+                  "name": "SEC_COMPANY_TICKERS",
+                  "url":
+                      "https://www.sec.gov/files/"
+                      "company_tickers.json",
+                  "kind": "tickers"
+              },
+              {
+                  "name": "SEC_EXCHANGE_DIRECTORY",
+                  "url":
+                      "https://www.sec.gov/files/"
+                      "company_tickers_exchange.json",
+                  "kind": "exchange"
+              },
+              {
+                  "name": "SEC_SUBMISSIONS",
+                  "url":
+                      "https://data.sec.gov/submissions/"
+                      "CIK0000320193.json",
+                  "kind": "submissions"
+              },
+              {
+                  "name": "SEC_COMPANY_FACTS",
+                  "url":
+                      "https://data.sec.gov/api/xbrl/"
+                      "companyfacts/CIK0000320193.json",
+                  "kind": "facts"
+              }
+          ]
+
+          summary = {
+              "version": VERSION,
+              "checked_at": datetime.now(
+                  timezone.utc
+              ).isoformat(),
+              "source": "SEC EDGAR",
+              "contact_configured": True,
+              "total_tests": len(TESTS),
+              "passed_tests": 0,
+              "failed_tests": 0,
+              "skipped_tests": 0,
+              "sec_directory_verified": False,
+              "sec_exchange_verified": False,
+              "sec_submissions_verified": False,
+              "sec_company_facts_verified": False,
+              "shares_outstanding_verified": False,
+              "market_cap_independently_verified": False,
+              "missing_is_not_zero": True,
+              "test_completed": False,
+              "test_passed": False,
+              "results": []
+          }
+
+          blocked_hosts = set()
+
+          def validate_payload(kind, data):
+
+              if not isinstance(data, dict):
+                  raise ValueError(
+                      "Unexpected JSON format"
+                  )
+
+              if kind == "tickers":
+                  rows = list(data.values())
+
+                  valid = [
+                      row for row in rows
+                      if isinstance(row, dict)
+                      and "cik_str" in row
+                      and "ticker" in row
+                      and "title" in row
+                  ]
+
+                  if not valid:
+                      raise ValueError(
+                          "No valid ticker records"
+                      )
+
+                  summary[
+                      "sec_directory_verified"
+                  ] = True
+
+                  return {
+                      "valid_records": len(valid)
+                  }
+
+              if kind == "exchange":
+                  fields = data.get("fields", [])
+                  rows = data.get("data", [])
+
+                  required = {
+                      "cik",
+                      "name",
+                      "ticker",
+                      "exchange"
+                  }
+
+                  if not required.issubset(
+                      set(fields)
+                  ) or not rows:
+                      raise ValueError(
+                          "Invalid exchange directory"
+                      )
+
+                  summary[
+                      "sec_exchange_verified"
+                  ] = True
+
+                  return {
+                      "fields": fields,
+                      "records": len(rows)
+                  }
+
+              if kind == "submissions":
+                  if int(data.get("cik", 0)) != 320193:
+                      raise ValueError(
+                          "Unexpected company identity"
+                      )
+
+                  if not data.get("filings"):
+                      raise ValueError(
+                          "Missing filings"
+                      )
+
+                  summary[
+                      "sec_submissions_verified"
+                  ] = True
+
+                  return {
+                      "company": data.get("name"),
+                      "cik": data.get("cik"),
+                      "tickers": data.get("tickers"),
+                      "exchanges": data.get("exchanges")
+                  }
+
+              if kind == "facts":
+                  if int(data.get("cik", 0)) != 320193:
+                      raise ValueError(
+                          "Unexpected company identity"
+                      )
+
+                  facts = data.get("facts", {})
+
+                  if not facts:
+                      raise ValueError(
+                          "Missing company facts"
+                      )
+
+                  summary[
+                      "sec_company_facts_verified"
+                  ] = True
+
+                  shares = (
+                      facts.get("dei", {})
+                      .get(
+                          "EntityCommonStockSharesOutstanding",
+                          {}
+                      )
+                      .get("units", {})
+                      .get("shares", [])
+                  )
+
+                  valid = [
+                      item for item in shares
+                      if isinstance(
+                          item.get("val"), int
+                      )
+                      and item["val"] > 0
+                      and item.get("end")
+                      and item.get("filed")
+                  ]
+
+                  latest = None
+
+                  if valid:
+                      latest = max(
+                          valid,
+                          key=lambda item: (
+                              item["end"],
+                              item["filed"]
+                          )
+                      )
+
+                      summary[
+                          "shares_outstanding_verified"
+                      ] = True
+
+                  return {
+                      "company": data.get(
+                          "entityName"
+                      ),
+                      "shares_records": len(valid),
+                      "latest_shares_record": latest,
+                      "sample_only": True
+                  }
+
+              raise ValueError("Unknown test type")
+
+          print("=" * 65)
+          print("ABU HISHAM SHORT SCANNER")
+          print(VERSION)
+          print("=" * 65)
+
+          for test in TESTS:
+
+              host = urlparse(
+                  test["url"]
+              ).hostname
+
+              result = {
+                  "test": test["name"],
+                  "url": test["url"],
+                  "status": "FAIL",
+                  "http_status": None
+              }
+
+              print("\nSTART:", test["name"])
+
+              if host in blocked_hosts:
+                  result["status"] = "SKIPPED"
+                  result["reason"] = (
+                      "Previous access restriction "
+                      "on the same host"
+                  )
+
+                  summary["skipped_tests"] += 1
+                  summary["results"].append(result)
+
+                  print(json.dumps(result, indent=2))
+                  continue
+
+              start = time.monotonic()
+
+              try:
+                  with session.get(
+                      test["url"],
+                      timeout=(15, 30),
+                      allow_redirects=False
+                  ) as response:
+
+                      result["http_status"] = (
+                          response.status_code
+                      )
+
+                      result["content_type"] = (
+                          response.headers.get(
+                              "Content-Type"
+                          )
+                      )
+
+                      if response.status_code in (
+                          403, 429
+                      ):
+                          blocked_hosts.add(host)
+
+                          result["diagnosis"] = (
+                              "ACCESS_RESTRICTED"
+                          )
+
+                          raise ValueError(
+                              "SEC access restricted"
+                          )
+
+                      if response.status_code != 200:
+                          raise ValueError(
+                              "Unexpected HTTP status"
+                          )
+
+                      data = response.json()
+
+                      result["details"] = (
+                          validate_payload(
+                              test["kind"],
+                              data
+                          )
+                      )
+
+                      result["status"] = "PASS"
+
+              except Exception as error:
+                  result["error_type"] = (
+                      type(error).__name__
+                  )
+
+                  if "diagnosis" not in result:
+                      result["diagnosis"] = (
+                          "REQUEST_OR_VALIDATION_FAILED"
+                      )
+
+              finally:
+                  result["duration_seconds"] = round(
+                      time.monotonic() - start,
+                      2
+                  )
+
+                  if result["status"] == "PASS":
+                      summary["passed_tests"] += 1
+                  else:
+                      summary["failed_tests"] += 1
+
+                  summary["results"].append(result)
+
+                  print(json.dumps(result, indent=2))
+
+                  time.sleep(2)
+
+          summary["test_completed"] = True
+
+          summary["test_passed"] = all([
+              summary["sec_directory_verified"],
+              summary["sec_exchange_verified"],
+              summary["sec_submissions_verified"],
+              summary["sec_company_facts_verified"],
+              summary["shares_outstanding_verified"]
+          ])
+
+          if summary["test_passed"]:
+              summary["diagnosis"] = (
+                  "SEC_ACCESS_VERIFIED"
+              )
+
+          elif summary["passed_tests"] > 0:
+              summary["diagnosis"] = (
+                  "PARTIAL_SEC_ACCESS"
+              )
+
+          else:
+              summary["diagnosis"] = (
+                  "SEC_ACCESS_NOT_VERIFIED"
+              )
+
+          print("=" * 65)
+          print("FINAL SEC DIAGNOSTIC SUMMARY")
+          print(json.dumps(summary, indent=2))
+          print("=" * 65)
+
+          if not summary["test_passed"]:
+              raise SystemExit(
+                  "SEC DIAGNOSTIC NOT FULLY PASSED"
+              )
+
+          print("SEC DIAGNOSTIC V1.6.1 PASSED")
+          PY
