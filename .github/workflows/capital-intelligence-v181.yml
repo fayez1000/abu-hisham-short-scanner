@@ -1,0 +1,160 @@
+name: Abu Hisham Capital Intelligence V1.8.1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  capital-diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Download V1.8 Report
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v18-report
+          github-token: ${{ github.token }}
+          run-id: 49159263622
+          path: reports
+
+      - name: Capital Intelligence V1.8.1 Diagnostic
+        run: |
+          python3 -u - <<'PY'
+          import json
+          from pathlib import Path
+          from collections import Counter
+
+          VERSION = "CAPITAL-INTELLIGENCE-V1.8.1"
+
+          path = Path(
+              "reports/capital-intelligence-v18.json"
+          )
+
+          if not path.is_file():
+              raise SystemExit("REPORT_NOT_FOUND")
+
+          data = json.loads(
+              path.read_text(encoding="utf-8")
+          )
+
+          results = data["results"]
+          summary = data["summary"]
+
+          errors = []
+          categories = Counter()
+          coverage = []
+          candidates = []
+
+          for result in results:
+              symbol = result.get("symbol")
+
+              for error in result.get(
+                  "document_errors", []
+              ):
+                  item = {
+                      "symbol": symbol,
+                      **error
+                  }
+
+                  errors.append(item)
+
+                  message = str(
+                      error.get("error", "")
+                  )
+
+                  categories[message] += 1
+
+              filing = result.get(
+                  "filing_coverage", {}
+              )
+
+              if (
+                  filing.get("document_limit_reached")
+                  or not result.get(
+                      "primary_document_coverage_ok"
+                  )
+              ):
+                  coverage.append({
+                      "symbol": symbol,
+                      "status": result.get("status"),
+                      "relevant_filings": filing.get(
+                          "total_relevant"
+                      ),
+                      "downloaded": len(
+                          result.get("documents", [])
+                      ),
+                      "limit_reached": filing.get(
+                          "document_limit_reached"
+                      )
+                  })
+
+              cap = result.get("market_cap", {})
+
+              if cap.get("preliminary_agreement"):
+                  candidates.append({
+                      "symbol": symbol,
+                      "calculated_market_cap": cap.get(
+                          "calculated_market_cap"
+                      ),
+                      "status": result.get("status"),
+                      "verified": False
+                  })
+
+          report = {
+              "version": VERSION,
+              "mode": "DIAGNOSTIC_ONLY",
+              "original_version": summary.get(
+                  "version"
+              ),
+              "original_test_passed": summary.get(
+                  "test_passed"
+              ),
+              "symbols_tested": len(results),
+              "document_error_count": len(errors),
+              "document_errors": errors,
+              "error_categories": dict(categories),
+              "coverage_issues": coverage,
+              "preliminary_candidates": candidates,
+              "market_cap_limit_usd": 5000000,
+              "verification_performed": False,
+              "final_verified_matches": 0
+          }
+
+          Path("capital-diagnostic-v181.json").write_text(
+              json.dumps(report, indent=2),
+              encoding="utf-8"
+          )
+
+          print("=" * 60)
+          print("ABU HISHAM CAPITAL INTELLIGENCE V1.8.1")
+          print("=" * 60)
+
+          print(json.dumps(report, indent=2))
+
+          expected = summary.get(
+              "statistics", {}
+          ).get("document_errors")
+
+          if expected is None or expected != len(errors):
+              raise SystemExit(
+                  "ERROR_COUNT_MISMATCH"
+              )
+
+          print("=" * 60)
+          print("DIAGNOSTIC EXTRACTION PASSED")
+          print("ORIGINAL VERIFICATION NOT CHANGED")
+          print("=" * 60)
+
+          PY
+
+      - name: Upload Diagnostic Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-diagnostic-v181
+          path: capital-diagnostic-v181.json
+          retention-days: 90
