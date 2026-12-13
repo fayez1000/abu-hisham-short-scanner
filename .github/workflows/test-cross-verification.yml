@@ -1,5 +1,5 @@
 
-name: Abu Hisham Cross Verification V1.4
+name: Abu Hisham Cross Verification V1.4.1
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ permissions:
 jobs:
   cross-verification:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     steps:
       - name: Setup Python
@@ -25,7 +25,7 @@ jobs:
 
       - name: Cross Verification
         run: |
-          python3 - <<'PY'
+          python3 -u - <<'PY'
           import csv
           import io
           import json
@@ -38,8 +38,13 @@ jobs:
 
           from datetime import datetime, timezone
 
-          VERSION = "CROSS-VERIFICATION-V1.4"
+          VERSION = "CROSS-VERIFICATION-V1.4.1"
           MAX_MARKET_CAP = 5000000
+
+          IBKR_HOST = "ftp3.interactivebrokers.com"
+          IBKR_TIMEOUT = 90
+          IBKR_MAX_ATTEMPTS = 3
+          IBKR_RETRY_DELAYS = [10, 20]
 
           SYMBOLS = [
               "AAPL", "MSFT",
@@ -78,6 +83,7 @@ jobs:
               response.raise_for_status()
 
               content = response.text
+
               if "File Creation Time:" not in content:
                   raise ValueError(
                       "Directory footer missing"
@@ -108,6 +114,24 @@ jobs:
                   return "COMMON_CANDIDATE"
 
               return "UNVERIFIED"
+
+          def parse_number(value):
+              try:
+                  value = str(value).strip()
+
+                  if value.startswith(">"):
+                      return None
+
+                  value = value.replace(",", "")
+                  number = float(value)
+
+                  if not math.isfinite(number):
+                      return None
+
+                  return number
+
+              except (ValueError, TypeError):
+                  return None
 
           universe = {}
 
@@ -171,58 +195,81 @@ jobs:
 
           print("DIRECTORY ROWS:", len(universe))
 
+          # ==========================================
+          # IBKR CONNECTION AND RETRY ENGINE
+          # ==========================================
+
           ibkr = {}
           ibkr_loaded = False
           ibkr_error = None
           ibkr_timestamp = None
+          ibkr_bof = False
           ibkr_eof = False
+          ibkr_attempts = []
+          ibkr_total_rows = 0
 
-          def parse_number(value):
-              try:
-                  value = str(value).strip()
-
-                  if value.startswith(">"):
-                      return None
-
-                  value = value.replace(",", "")
-                  number = float(value)
-
-                  if not math.isfinite(number):
-                      return None
-
-                  return number
-
-              except (ValueError, TypeError):
-                  return None
-
-          try:
+          def download_ibkr():
               lines = []
 
               with ftplib.FTP(
-                  "ftp3.interactivebrokers.com",
-                  timeout=30
+                  IBKR_HOST,
+                  timeout=IBKR_TIMEOUT
               ) as ftp:
+
                   ftp.login(
                       user="shortstock",
                       passwd=""
                   )
+
+                  ftp.set_pasv(True)
+
                   ftp.retrlines(
                       "RETR usa.txt",
                       lines.append
                   )
 
+              return lines
+
+          def parse_ibkr(lines):
+              records = {}
+              timestamp = None
+              bof_found = False
+              eof_found = False
               header = None
+              total_rows = 0
 
               for line in lines:
+
+                  line = line.strip()
+
+                  if not line:
+                      continue
+
+                  if eof_found:
+                      raise ValueError(
+                          "Unexpected data after IBKR EOF"
+                      )
+
                   if line.startswith("#BOF"):
-                      ibkr_timestamp = line
+                      if bof_found:
+                          raise ValueError(
+                              "Duplicate IBKR BOF"
+                          )
+
+                      bof_found = True
+                      timestamp = line
                       continue
 
                   if line.startswith("#EOF"):
-                      ibkr_eof = True
+                      eof_found = True
                       continue
 
                   if line.startswith("#SYM"):
+                      if not bof_found:
+                          raise ValueError(
+                              "IBKR header before BOF"
+                          )
+
                       header = [
                           x.strip().upper()
                           for x in line.lstrip(
@@ -231,16 +278,32 @@ jobs:
                       ]
                       continue
 
-                  if line.startswith("#") or not header:
+                  if line.startswith("#"):
                       continue
 
-                  values = line.split("|")
-                  row = dict(zip(header, values))
+                  if not header or not bof_found:
+                      raise ValueError(
+                          "IBKR data before header"
+                      )
 
-                  symbol = row.get("SYM", "").strip()
+                  values = line.split("|")
+
+                  if len(values) != len(header):
+                      raise ValueError(
+                          "IBKR malformed data row"
+                      )
+
+                  row = dict(zip(header, values))
+                  total_rows += 1
+
+                  symbol = row.get(
+                      "SYM", ""
+                  ).strip().upper()
+
                   currency = row.get(
-                      "CUR", row.get("CURRENCY", "")
-                  ).strip()
+                      "CUR",
+                      row.get("CURRENCY", "")
+                  ).strip().upper()
 
                   if not symbol or currency != "USD":
                       continue
@@ -265,29 +328,158 @@ jobs:
                       "cost_to_borrow_raw": fee_raw
                   }
 
-                  ibkr.setdefault(
+                  records.setdefault(
                       symbol, []
                   ).append(record)
 
-              if not ibkr_eof:
-                  raise ValueError("IBKR EOF missing")
+              if not bof_found:
+                  raise ValueError(
+                      "IBKR BOF missing"
+                  )
 
-              if not ibkr:
-                  raise ValueError("IBKR rows missing")
+              if not eof_found:
+                  raise ValueError(
+                      "IBKR EOF missing"
+                  )
 
-              if not header or "AVAILABLE" not in header:
+              if not header:
+                  raise ValueError(
+                      "IBKR header missing"
+                  )
+
+              if "SYM" not in header:
+                  raise ValueError(
+                      "IBKR symbol field missing"
+                  )
+
+              if "AVAILABLE" not in header:
                   raise ValueError(
                       "IBKR availability field missing"
                   )
 
-              ibkr_loaded = True
+              if (
+                  "CUR" not in header
+                  and "CURRENCY" not in header
+              ):
+                  raise ValueError(
+                      "IBKR currency field missing"
+                  )
 
-          except Exception as error:
-              ibkr_error = str(error)
-              print("IBKR ERROR:", ibkr_error)
+              if not records:
+                  raise ValueError(
+                      "IBKR USD rows missing"
+                  )
 
+              return {
+                  "records": records,
+                  "timestamp": timestamp,
+                  "bof_found": bof_found,
+                  "eof_found": eof_found,
+                  "total_rows": total_rows
+              }
+
+          for attempt in range(
+              1, IBKR_MAX_ATTEMPTS + 1
+          ):
+
+              started = time.monotonic()
+
+              print("=" * 65)
+              print(
+                  "IBKR ATTEMPT:",
+                  attempt,
+                  "/",
+                  IBKR_MAX_ATTEMPTS
+              )
+
+              print(
+                  "IBKR TIMEOUT:",
+                  IBKR_TIMEOUT
+              )
+
+              try:
+                  lines = download_ibkr()
+
+                  print(
+                      "IBKR DOWNLOADED LINES:",
+                      len(lines)
+                  )
+
+                  parsed = parse_ibkr(lines)
+
+                  ibkr = parsed["records"]
+                  ibkr_timestamp = parsed["timestamp"]
+                  ibkr_bof = parsed["bof_found"]
+                  ibkr_eof = parsed["eof_found"]
+                  ibkr_total_rows = parsed["total_rows"]
+
+                  ibkr_loaded = True
+                  ibkr_error = None
+
+                  ibkr_attempts.append({
+                      "attempt": attempt,
+                      "status": "SUCCESS",
+                      "duration_seconds": round(
+                          time.monotonic() - started, 2
+                      ),
+                      "rows": ibkr_total_rows
+                  })
+
+                  print("IBKR DOWNLOAD SUCCESS")
+                  break
+
+              except Exception as error:
+
+                  ibkr = {}
+                  ibkr_loaded = False
+                  ibkr_timestamp = None
+                  ibkr_bof = False
+                  ibkr_eof = False
+                  ibkr_total_rows = 0
+
+                  ibkr_error = (
+                      type(error).__name__
+                      + ": "
+                      + str(error)
+                  )
+
+                  ibkr_attempts.append({
+                      "attempt": attempt,
+                      "status": "FAILED",
+                      "duration_seconds": round(
+                          time.monotonic() - started, 2
+                      ),
+                      "error": ibkr_error
+                  })
+
+                  print("IBKR ERROR:", ibkr_error)
+
+                  if attempt < IBKR_MAX_ATTEMPTS:
+
+                      delay = IBKR_RETRY_DELAYS[
+                          attempt - 1
+                      ]
+
+                      print(
+                          "RETRY IN",
+                          delay,
+                          "SECONDS"
+                      )
+
+                      time.sleep(delay)
+
+          print("=" * 65)
           print("IBKR LOADED:", ibkr_loaded)
+          print("IBKR BOF:", ibkr_bof)
+          print("IBKR EOF:", ibkr_eof)
           print("IBKR SYMBOLS:", len(ibkr))
+          print("IBKR TOTAL ROWS:", ibkr_total_rows)
+          print("IBKR TIMESTAMP:", ibkr_timestamp)
+          print("=" * 65)
+
+          # ==========================================
+          # CROSS VERIFICATION
+          # ==========================================
 
           stats = {
               "tested": 0,
@@ -303,6 +495,7 @@ jobs:
               "ibkr_ambiguous": 0,
               "explicit_zero": 0,
               "preliminary_candidates": 0,
+              "preliminary_with_explicit_zero": 0,
               "errors": 0
           }
 
@@ -328,6 +521,7 @@ jobs:
                   "short_availability": None,
                   "cost_to_borrow": None,
                   "preliminary_candidate": False,
+                  "preliminary_with_explicit_zero": False,
                   "final_verified": False
               }
 
@@ -397,6 +591,7 @@ jobs:
                       ),
                       "currency": currency,
                       "market_cap": cap,
+                      "market_cap_valid": valid_cap,
                       "market_cap_pass": cap_pass,
                       "yahoo_exchange": yahoo_exchange,
                       "exchange_status": exchange_status,
@@ -407,23 +602,30 @@ jobs:
                   records = ibkr.get(symbol, [])
 
                   if not ibkr_loaded:
+
                       result["ibkr_status"] = (
                           "SOURCE_UNAVAILABLE"
                       )
+
                       stats["ibkr_unavailable"] += 1
 
                   elif not records:
+
                       result["ibkr_status"] = "NOT_IN_FILE"
                       stats["ibkr_missing"] += 1
 
                   elif len(records) != 1:
+
                       result["ibkr_status"] = (
                           "AMBIGUOUS_SYMBOL"
                       )
+
                       stats["ibkr_ambiguous"] += 1
 
                   else:
+
                       stats["ibkr_present"] += 1
+
                       record = records[0]
                       available = record["available"]
 
@@ -439,23 +641,32 @@ jobs:
                           record["cost_to_borrow"]
                       )
 
+                      result["cost_to_borrow_raw"] = (
+                          record["cost_to_borrow_raw"]
+                      )
+
                       if available == 0:
+
                           result["ibkr_status"] = (
                               "EXPLICIT_ZERO"
                           )
+
                           stats["explicit_zero"] += 1
 
                       elif available is None:
+
                           result["ibkr_status"] = (
                               "VALUE_UNVERIFIED"
                           )
 
                       elif available > 0:
+
                           result["ibkr_status"] = (
                               "AVAILABLE"
                           )
 
                       else:
+
                           result["ibkr_status"] = (
                               "INVALID_VALUE"
                           )
@@ -471,9 +682,24 @@ jobs:
                   )
 
                   if preliminary:
+
                       stats["preliminary_candidates"] += 1
 
+                      if (
+                          result.get("ibkr_status")
+                          == "EXPLICIT_ZERO"
+                      ):
+
+                          result[
+                              "preliminary_with_explicit_zero"
+                          ] = True
+
+                          stats[
+                              "preliminary_with_explicit_zero"
+                          ] += 1
+
               except Exception as error:
+
                   stats["errors"] += 1
                   result["error"] = str(error)[:300]
 
@@ -485,11 +711,24 @@ jobs:
                   "EXCHANGE:", result.get("exchange_status"),
                   "TYPE:", result.get("directory_equity_type"),
                   "IBKR:", result.get("ibkr_status"),
+                  "AVAILABLE:", result.get("short_availability"),
                   "CANDIDATE:",
                   result["preliminary_candidate"]
               )
 
               time.sleep(2)
+
+          # ==========================================
+          # FINAL SUMMARY
+          # ==========================================
+
+          test_passed = (
+              ibkr_loaded
+              and ibkr_bof
+              and ibkr_eof
+              and stats["yahoo_received"] == len(SYMBOLS)
+              and stats["exchange_agreement"] > 0
+          )
 
           summary = {
               "version": VERSION,
@@ -504,14 +743,22 @@ jobs:
               "market_cap_limit_usd": MAX_MARKET_CAP,
               "directory_rows": len(universe),
               "ibkr_loaded": ibkr_loaded,
+              "ibkr_bof_found": ibkr_bof,
               "ibkr_eof_found": ibkr_eof,
               "ibkr_timestamp": ibkr_timestamp,
               "ibkr_error": ibkr_error,
+              "ibkr_timeout_seconds": IBKR_TIMEOUT,
+              "ibkr_max_attempts": IBKR_MAX_ATTEMPTS,
+              "ibkr_attempts_used": len(ibkr_attempts),
+              "ibkr_attempt_details": ibkr_attempts,
+              "ibkr_total_rows": ibkr_total_rows,
+              "ibkr_unique_symbols": len(ibkr),
               "statistics": stats,
               "missing_is_not_zero": True,
               "common_stock_verified": False,
               "market_cap_independently_verified": False,
               "final_verified_matches": 0,
+              "test_passed": test_passed,
               "test_completed": True
           }
 
@@ -526,19 +773,22 @@ jobs:
           print("=" * 65)
 
           if not ibkr_loaded:
+
               raise SystemExit(
-                  "FAILED: IBKR source unavailable"
+                  "FAILED: IBKR unavailable after retries"
               )
 
           if stats["yahoo_received"] != len(SYMBOLS):
+
               raise SystemExit(
                   "FAILED: Incomplete Yahoo data"
               )
 
           if stats["exchange_agreement"] == 0:
+
               raise SystemExit(
                   "FAILED: No exchange agreement"
               )
 
-          print("CROSS VERIFICATION TEST COMPLETED")
+          print("CROSS VERIFICATION V1.4.1 TEST COMPLETED")
           PY
