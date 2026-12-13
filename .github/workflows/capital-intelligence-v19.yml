@@ -1,0 +1,535 @@
+name: Abu Hisham Capital Intelligence V1.9
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: abu-hisham-capital-v19
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests yfinance beautifulsoup4 lxml pyyaml
+
+      - name: Build Capital Intelligence V1.9
+        run: |
+          python3 - <<'PY'
+          import yaml
+          import ast
+          import textwrap
+          from pathlib import Path
+
+          source = Path(
+              ".github/workflows/capital-intelligence-v18.yml"
+          )
+
+          if not source.is_file():
+              raise SystemExit("V18_SOURCE_NOT_FOUND")
+
+          workflow = yaml.safe_load(
+              source.read_text(encoding="utf-8")
+          )
+
+          steps = workflow["jobs"][
+              "capital-intelligence"
+          ]["steps"]
+
+          matches = [
+              step["run"]
+              for step in steps
+              if step.get("name") ==
+              "Capital Intelligence V1.8"
+          ]
+
+          if len(matches) != 1:
+              raise SystemExit("V18_ENGINE_NOT_FOUND")
+
+          lines = matches[0].splitlines()
+
+          start = next(
+              i for i, line in enumerate(lines)
+              if "<<'PY'" in line
+          )
+
+          end = max(
+              i for i, line in enumerate(lines)
+              if line.strip() == "PY"
+          )
+
+          code = "\n".join(lines[start + 1:end])
+
+          code = textwrap.dedent(code)
+
+          tree = ast.parse(code)
+
+          replacements = {
+              "VERSION": '"CAPITAL-INTELLIGENCE-V1.9"',
+              "MAX_DOCUMENTS": "100"
+          }
+
+          source_lines = code.splitlines()
+
+          changes = []
+
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name):
+                          if target.id in replacements:
+                              changes.append((
+                                  node.lineno - 1,
+                                  node.end_lineno,
+                                  target.id + " = " +
+                                  replacements[target.id]
+                              ))
+
+          if len(changes) != 2:
+              raise SystemExit("CONFIG_PATCH_FAILED")
+
+          for start, end, value in sorted(
+              changes, reverse=True
+          ):
+              source_lines[start:end] = [value]
+
+          code = "\n".join(source_lines)
+
+          def replace_function(code, name, replacement):
+              tree = ast.parse(code)
+
+              matches = [
+                  node for node in tree.body
+                  if isinstance(node, ast.FunctionDef)
+                  and node.name == name
+              ]
+
+              if len(matches) != 1:
+                  raise SystemExit(
+                      "FUNCTION_PATCH_FAILED: " + name
+                  )
+
+              node = matches[0]
+
+              lines = code.splitlines()
+
+              lines[
+                  node.lineno - 1:node.end_lineno
+              ] = textwrap.dedent(
+                  replacement
+              ).strip().splitlines()
+
+              return "\n".join(lines)
+
+          code = replace_function(
+              code,
+              "filing_url",
+              '''
+          def filing_url(cik, filing):
+              accession = str(
+                  filing["accession"]
+              ).replace("-", "")
+
+              document = str(
+                  filing.get("primary_document") or ""
+              ).strip()
+
+              if not re.fullmatch(r"\\d{18}", accession):
+                  raise ValueError("INVALID_ACCESSION")
+
+              if not re.fullmatch(r"\\d+", str(cik)):
+                  raise ValueError("INVALID_CIK")
+
+              base = (
+                  "https://www.sec.gov/Archives/"
+                  f"edgar/data/{int(cik)}/{accession}/"
+              )
+
+              parts = document.split("/")
+
+              safe = (
+                  bool(document)
+                  and all(
+                      re.fullmatch(
+                          r"[A-Za-z0-9_.-]+", part
+                      )
+                      and part not in (".", "..")
+                      for part in parts
+                  )
+              )
+
+              if not safe:
+                  raise ValueError(
+                      "INVALID_DOCUMENT_NAME: " +
+                      repr(document)[:150]
+                  )
+
+              if (
+                  filing.get("form") == "EFFECT"
+                  and len(parts) > 1
+                  and parts[0].lower().startswith("xsl")
+                  and parts[-1].lower().endswith(".xml")
+              ):
+                  index = sec_request(
+                      base + "index.json"
+                  )
+
+                  names = {
+                      item.get("name")
+                      for item in index.get(
+                          "directory", {}
+                      ).get("item", [])
+                  }
+
+                  if parts[-1] not in names:
+                      raise ValueError(
+                          "EFFECT_XML_NOT_IN_INDEX"
+                      )
+
+                  document = parts[-1]
+
+              url = base + quote(
+                  document, safe="/"
+              )
+
+              if not official_sec(url):
+                  raise ValueError(
+                      "INVALID_SEC_DOCUMENT_URL"
+                  )
+
+              return url
+          '''
+          )
+
+          code = replace_function(
+              code,
+              "collect_filings",
+              '''
+          def collect_filings(identity, shares):
+              shares_date = parse_date(
+                  shares.get("shares_date")
+              )
+
+              default_cutoff = (
+                  TODAY - timedelta(days=LOOKBACK_DAYS)
+              )
+
+              cutoff = (
+                  min(shares_date, default_cutoff)
+                  if shares_date else default_cutoff
+              )
+
+              blocks = [identity["recent"]]
+
+              history_errors = []
+
+              for item in identity.get(
+                  "older_files", []
+              ):
+                  first = parse_date(
+                      item.get("filingFrom")
+                  )
+
+                  last = parse_date(
+                      item.get("filingTo")
+                  )
+
+                  if not first or not last:
+                      history_errors.append(
+                          "INVALID_HISTORY_DATE"
+                      )
+                      continue
+
+                  if last < cutoff or first > TODAY:
+                      continue
+
+                  name = str(
+                      item.get("name") or ""
+                  )
+
+                  if not re.fullmatch(
+                      r"CIK\\d{10}-submissions-\\d+\\.json",
+                      name
+                  ):
+                      history_errors.append(
+                          "INVALID_HISTORY_FILENAME"
+                      )
+                      continue
+
+                  try:
+                      blocks.append(
+                          sec_request(
+                              "https://data.sec.gov/"
+                              "submissions/" + name
+                          )
+                      )
+
+                  except Exception as error:
+                      history_errors.append(
+                          str(error)[:200]
+                      )
+
+              filings = {}
+              complete = not history_errors
+
+              for block in blocks:
+                  dates = block.get("filingDate", [])
+                  forms = block.get("form", [])
+                  accessions = block.get(
+                      "accessionNumber", []
+                  )
+                  documents = block.get(
+                      "primaryDocument", []
+                  )
+
+                  if not (
+                      len(dates) == len(forms)
+                      == len(accessions)
+                      == len(documents)
+                  ):
+                      complete = False
+
+                  for date, form, accession, document in zip(
+                      dates, forms, accessions, documents
+                  ):
+                      filing_date = parse_date(date)
+
+                      if not filing_date:
+                          complete = False
+                          continue
+
+                      if not cutoff <= filing_date <= TODAY:
+                          continue
+
+                      if (
+                          form not in CAPITAL_FORMS
+                          and not form.startswith("424")
+                      ):
+                          continue
+
+                      record = {
+                          "filing_date": date,
+                          "form": form,
+                          "accession": accession,
+                          "primary_document": document
+                      }
+
+                      if (
+                          accession in filings
+                          and filings[accession] != record
+                      ):
+                          complete = False
+
+                      filings[accession] = record
+
+              ordered = sorted(
+                  filings.values(),
+                  key=lambda item: item["filing_date"],
+                  reverse=True
+              )
+
+              return {
+                  "cutoff": cutoff.isoformat(),
+                  "coverage_ok": bool(complete),
+                  "historical_blocks_loaded":
+                      len(blocks) - 1,
+                  "historical_errors": history_errors,
+                  "total_relevant": len(ordered),
+                  "document_limit_reached":
+                      len(ordered) > MAX_DOCUMENTS,
+                  "filings": ordered[:MAX_DOCUMENTS]
+              }
+          '''
+          )
+
+          old = '''
+          print(json.dumps(
+              results, indent=2, default=str
+          ))
+          '''
+
+          if old.strip() not in code:
+              raise SystemExit("LOG_PATCH_FAILED")
+
+          code = code.replace(
+              old.strip(),
+              'print("Full results saved to JSON artifact")',
+              1
+          )
+
+          code = code.replace(
+              "capital-intelligence-v18.json",
+              "capital-intelligence-v19.json"
+          )
+
+          code = code.replace(
+              "CAPITAL INTELLIGENCE V1.8",
+              "CAPITAL INTELLIGENCE V1.9"
+          )
+
+          compile(
+              code,
+              "capital-engine-v19.py",
+              "exec"
+          )
+
+          Path(
+              "capital-engine-v19.py"
+          ).write_text(
+              code,
+              encoding="utf-8"
+          )
+
+          print("V1.9 ENGINE BUILD PASSED")
+          print("V1.8 SOURCE PRESERVED")
+          print("MAX DOCUMENTS: 100")
+          print("HISTORICAL FILINGS ENABLED")
+          print("EFFECT XML RECOVERY ENABLED")
+          PY
+
+      - name: Capital Intelligence V1.9
+        run: python3 -u capital-engine-v19.py
+
+      - name: Compact Diagnostic Report
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          path = Path(
+              "capital-intelligence-v19.json"
+          )
+
+          if not path.is_file():
+              raise SystemExit("V19_REPORT_NOT_FOUND")
+
+          data = json.loads(
+              path.read_text(encoding="utf-8")
+          )
+
+          summary = data["summary"]
+          results = data["results"]
+
+          errors = []
+          coverage = []
+          candidates = []
+
+          for result in results:
+              symbol = result.get("symbol")
+
+              for error in result.get(
+                  "document_errors", []
+              ):
+                  errors.append({
+                      "symbol": symbol,
+                      **error
+                  })
+
+              filing = result.get(
+                  "filing_coverage", {}
+              )
+
+              if not result.get(
+                  "primary_document_coverage_ok"
+              ):
+                  coverage.append({
+                      "symbol": symbol,
+                      "status": result.get("status"),
+                      "relevant":
+                          filing.get("total_relevant"),
+                      "downloaded": len(
+                          result.get("documents", [])
+                      ),
+                      "limit_reached":
+                          filing.get(
+                              "document_limit_reached"
+                          ),
+                      "historical_errors":
+                          filing.get(
+                              "historical_errors", []
+                          )
+                  })
+
+              cap = result.get("market_cap", {})
+
+              if cap.get("preliminary_agreement"):
+                  candidates.append({
+                      "symbol": symbol,
+                      "market_cap": cap.get(
+                          "calculated_market_cap"
+                      ),
+                      "status": result.get("status"),
+                      "verified": False
+                  })
+
+          report = {
+              "version": "CAPITAL-INTELLIGENCE-V1.9",
+              "symbols_tested": len(results),
+              "statistics": summary.get("statistics"),
+              "document_error_count": len(errors),
+              "document_errors": errors,
+              "coverage_issues": coverage,
+              "preliminary_candidates": candidates,
+              "source_errors": summary.get(
+                  "source_errors", []
+              ),
+              "test_passed": summary.get("test_passed"),
+              "final_verified_matches": 0
+          }
+
+          output = json.dumps(report, indent=2)
+
+          Path(
+              "capital-diagnostic-v19.json"
+          ).write_text(
+              output, encoding="utf-8"
+          )
+
+          print("=" * 60)
+          print("FINAL V1.9 COMPACT DIAGNOSTIC")
+          print("=" * 60)
+          print(output)
+          print("=" * 60)
+
+          with open(
+              __import__("os").environ[
+                  "GITHUB_STEP_SUMMARY"
+              ],
+              "a",
+              encoding="utf-8"
+          ) as file:
+              file.write(
+                  "## Capital Intelligence V1.9\n"
+                  "```json\n" + output + "\n```\n"
+              )
+          PY
+
+      - name: Upload Capital Intelligence V1.9 Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v19-report
+          path: |
+            capital-intelligence-v19.json
+            capital-diagnostic-v19.json
+            capital-engine-v19.py
+          if-no-files-found: warn
+          retention-days: 90
