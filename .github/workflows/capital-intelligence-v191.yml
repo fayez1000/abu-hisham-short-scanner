@@ -1,0 +1,628 @@
+
+name: Abu Hisham Capital Intelligence V1.9.1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: abu-hisham-capital-v191
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests yfinance beautifulsoup4 lxml pyyaml
+
+      - name: Build inherited V1.9 engine
+        run: |
+          python3 - <<'PY'
+          import yaml
+          import subprocess
+          from pathlib import Path
+
+          source = Path(
+              ".github/workflows/capital-intelligence-v19.yml"
+          )
+
+          workflow = yaml.safe_load(
+              source.read_text(encoding="utf-8")
+          )
+
+          steps = workflow["jobs"][
+              "capital-intelligence"
+          ]["steps"]
+
+          matches = [
+              step["run"]
+              for step in steps
+              if step.get("name") ==
+              "Build Capital Intelligence V1.9"
+          ]
+
+          if len(matches) != 1:
+              raise SystemExit("V19_BUILD_NOT_FOUND")
+
+          subprocess.run(
+              ["bash", "-e", "-c", matches[0]],
+              check=True
+          )
+
+          if not Path(
+              "capital-engine-v19.py"
+          ).is_file():
+              raise SystemExit("V19_ENGINE_NOT_FOUND")
+
+          print("V19 INHERITED BUILD PASSED")
+          PY
+
+      - name: Build Capital Intelligence V1.9.1
+        run: |
+          python3 - <<'PY'
+          import ast
+          import textwrap
+          from pathlib import Path
+
+          code = Path(
+              "capital-engine-v19.py"
+          ).read_text(encoding="utf-8")
+
+          tree = ast.parse(code)
+
+          replacements = {
+              "VERSION": '"CAPITAL-INTELLIGENCE-V1.9.1"',
+              "MAX_DOCUMENT_BYTES": "50000000"
+          }
+
+          lines = code.splitlines()
+          changes = []
+
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name):
+                          if target.id in replacements:
+                              changes.append((
+                                  node.lineno - 1,
+                                  node.end_lineno,
+                                  target.id + " = " +
+                                  replacements[target.id]
+                              ))
+
+          if len(changes) != 2:
+              raise SystemExit("CONFIG_PATCH_FAILED")
+
+          for start, end, value in sorted(
+              changes, reverse=True
+          ):
+              lines[start:end] = [value]
+
+          code = "\n".join(lines)
+
+          tree = ast.parse(code)
+
+          matches = [
+              node for node in tree.body
+              if isinstance(node, ast.FunctionDef)
+              and node.name == "review_document"
+          ]
+
+          if len(matches) != 1:
+              raise SystemExit(
+                  "REVIEW_FUNCTION_NOT_FOUND"
+              )
+
+          node = matches[0]
+          lines = code.splitlines()
+
+          original = "\n".join(
+              lines[node.lineno - 1:node.end_lineno]
+          )
+
+          original = original.replace(
+              "def review_document(",
+              "def review_standard_document(",
+              1
+          )
+
+          recovery = textwrap.dedent('''
+          from lxml import etree
+
+          def parse_effect_xml(raw, cik):
+              parser = etree.XMLParser(
+                  resolve_entities=False,
+                  no_network=True,
+                  load_dtd=False,
+                  recover=False,
+                  huge_tree=False
+              )
+
+              try:
+                  root = etree.fromstring(
+                      raw, parser=parser
+                  )
+              except etree.XMLSyntaxError:
+                  raise ValueError(
+                      "EFFECT_INVALID_XML"
+                  )
+
+              if root.getroottree().docinfo.doctype:
+                  raise ValueError(
+                      "EFFECT_UNEXPECTED_DOCTYPE"
+                  )
+
+              root_name = etree.QName(
+                  root
+              ).localname.lower()
+
+              if root_name != "edgarsubmission":
+                  raise ValueError(
+                      "EFFECT_INVALID_ROOT"
+                  )
+
+              fields = {}
+
+              for element in root.iter():
+                  if not isinstance(element.tag, str):
+                      continue
+
+                  name = etree.QName(
+                      element
+                  ).localname.lower()
+
+                  value = (
+                      element.text or ""
+                  ).strip()
+
+                  if value:
+                      fields.setdefault(
+                          name, []
+                      ).append(value)
+
+              def single(name):
+                  values = set(
+                      fields.get(name, [])
+                  )
+
+                  if len(values) != 1:
+                      raise ValueError(
+                          "EFFECT_FIELD_INVALID:" + name
+                      )
+
+                  return next(iter(values))
+
+              submission_type = single(
+                  "submissiontype"
+              ).upper()
+
+              if submission_type != "EFFECT":
+                  raise ValueError(
+                      "EFFECT_TYPE_MISMATCH"
+                  )
+
+              actual_cik = single("cik")
+
+              if not actual_cik.isdigit():
+                  raise ValueError(
+                      "EFFECT_INVALID_CIK"
+                  )
+
+              if int(actual_cik) != int(cik):
+                  raise ValueError(
+                      "EFFECT_CIK_MISMATCH"
+                  )
+
+              effective_date = normalize_date(
+                  single("effectivedate")
+              )
+
+              parsed_date = parse_date(
+                  effective_date
+              )
+
+              if not parsed_date:
+                  raise ValueError(
+                      "EFFECT_INVALID_DATE"
+                  )
+
+              if parsed_date > TODAY:
+                  raise ValueError(
+                      "EFFECT_FUTURE_DATE"
+                  )
+
+              file_number = single(
+                  "filenumber"
+              )
+
+              if not re.fullmatch(
+                  r"[0-9]+-[0-9]+(?:-[0-9]+)?",
+                  file_number
+              ):
+                  raise ValueError(
+                      "EFFECT_INVALID_FILE_NUMBER"
+                  )
+
+              return {
+                  "submission_type": submission_type,
+                  "cik": actual_cik.zfill(10),
+                  "effective_date": effective_date,
+                  "file_number": file_number,
+                  "registration_effectiveness": True,
+                  "identity_verified": True,
+                  "registration_link_verified": False,
+                  "share_issuance_verified": False,
+                  "reverse_split_verified": False,
+                  "shares_outstanding_verified": False,
+                  "capital_adjustment_applied": False
+              }
+
+          def review_effect_document(cik, filing):
+              url = filing_url(cik, filing)
+
+              if url in document_cache:
+                  cached = document_cache[url]
+
+                  if cached.get("accession") != filing["accession"]:
+                      raise ValueError(
+                          "EFFECT_CACHE_MISMATCH"
+                      )
+
+                  return cached
+
+              raw = sec_request(
+                  url, as_json=False
+              )
+
+              effect = parse_effect_xml(
+                  raw, cik
+              )
+
+              report = {
+                  "source_url": url,
+                  "accession": filing["accession"],
+                  "form": filing["form"],
+                  "filing_date": filing["filing_date"],
+                  "downloaded": True,
+                  "text_extracted": True,
+                  "document_bytes": len(raw),
+                  "text_characters": len(
+                      clean_text(
+                          " ".join(
+                              str(value)
+                              for value in effect.values()
+                          )
+                      )
+                  ),
+                  "sha256": hashlib.sha256(
+                      raw
+                  ).hexdigest(),
+                  "document_format": "EFFECT_XML",
+                  "extraction_method":
+                      "STRUCTURED_XML_VALIDATION",
+                  "registration_effectiveness": effect,
+                  "reverse_split_evidence": [],
+                  "share_issuance_evidence": [],
+                  "inline_xbrl_shares": [],
+                  "text_shares_evidence": [],
+                  "semantic_review_completed": False,
+                  "exhibits_reviewed": False
+              }
+
+              document_cache[url] = report
+
+              return report
+
+          def review_document(cik, filing):
+              if filing.get("form") == "EFFECT":
+                  return review_effect_document(
+                      cik, filing
+                  )
+
+              return review_standard_document(
+                  cik, filing
+              )
+
+          def run_effect_self_tests():
+              fixture = (
+                  "<edgarSubmission>"
+                  "<submissionType>EFFECT</submissionType>"
+                  "<cik>0001234567</cik>"
+                  "<effectiveDate>2020-01-01</effectiveDate>"
+                  "<fileNumber>333-123456</fileNumber>"
+                  "</edgarSubmission>"
+              ).encode()
+
+              result = parse_effect_xml(
+                  fixture, "0001234567"
+              )
+
+              assert result[
+                  "registration_effectiveness"
+              ] is True
+
+              assert result[
+                  "share_issuance_verified"
+              ] is False
+
+              assert result[
+                  "capital_adjustment_applied"
+              ] is False
+
+              invalid_cases = [
+                  (
+                      fixture,
+                      "0009999999"
+                  ),
+                  (
+                      b"<html>Access denied</html>",
+                      "0001234567"
+                  ),
+                  (
+                      fixture.replace(
+                          b"EFFECT", b"8-K"
+                      ),
+                      "0001234567"
+                  ),
+                  (
+                      fixture.replace(
+                          b"2020-01-01",
+                          b"invalid-date"
+                      ),
+                      "0001234567"
+                  ),
+                  (
+                      fixture.replace(
+                          b"333-123456",
+                          b"invalid-file"
+                      ),
+                      "0001234567"
+                  )
+              ]
+
+              for raw, cik in invalid_cases:
+                  try:
+                      parse_effect_xml(raw, cik)
+                  except ValueError:
+                      continue
+
+                  raise AssertionError(
+                      "INVALID_EFFECT_ACCEPTED"
+                  )
+
+              print("EFFECT XML SELF TESTS PASSED")
+
+          run_effect_self_tests()
+          ''')
+
+          lines[
+              node.lineno - 1:node.end_lineno
+          ] = (
+              original + "\n\n" + recovery
+          ).splitlines()
+
+          code = "\n".join(lines)
+
+          code = code.replace(
+              "capital-intelligence-v19.json",
+              "capital-intelligence-v191.json"
+          )
+
+          code = code.replace(
+              "CAPITAL INTELLIGENCE V1.9",
+              "CAPITAL INTELLIGENCE V1.9.1"
+          )
+
+          compile(
+              code,
+              "capital-engine-v191.py",
+              "exec"
+          )
+
+          Path(
+              "capital-engine-v191.py"
+          ).write_text(
+              code,
+              encoding="utf-8"
+          )
+
+          print("V1.9.1 ENGINE BUILD PASSED")
+          print("V1.8 AND V1.9 PRESERVED")
+          print("MAX DOCUMENT BYTES: 50000000")
+          print("STRUCTURED EFFECT XML ENABLED")
+          print("CAPITAL VERIFICATION NOT RELAXED")
+          PY
+
+      - name: Capital Intelligence V1.9.1
+        run: python3 -u capital-engine-v191.py
+
+      - name: Compact Diagnostic Report
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          from pathlib import Path
+          from collections import Counter
+
+          path = Path(
+              "capital-intelligence-v191.json"
+          )
+
+          if not path.is_file():
+              raise SystemExit(
+                  "V191_REPORT_NOT_FOUND"
+              )
+
+          data = json.loads(
+              path.read_text(encoding="utf-8")
+          )
+
+          summary = data["summary"]
+          results = data["results"]
+
+          errors = []
+          coverage = []
+          candidates = []
+          effects = []
+
+          for result in results:
+              symbol = result.get("symbol")
+
+              for error in result.get(
+                  "document_errors", []
+              ):
+                  errors.append({
+                      "symbol": symbol,
+                      **error
+                  })
+
+              for document in result.get(
+                  "documents", []
+              ):
+                  effect = document.get(
+                      "registration_effectiveness"
+                  )
+
+                  if effect:
+                      effects.append({
+                          "symbol": symbol,
+                          "accession": document.get(
+                              "accession"
+                          ),
+                          "source_url": document.get(
+                              "source_url"
+                          ),
+                          **effect
+                      })
+
+              filing = result.get(
+                  "filing_coverage", {}
+              )
+
+              if not result.get(
+                  "primary_document_coverage_ok"
+              ):
+                  coverage.append({
+                      "symbol": symbol,
+                      "status": result.get("status"),
+                      "relevant": filing.get(
+                          "total_relevant"
+                      ),
+                      "downloaded": len(
+                          result.get("documents", [])
+                      ),
+                      "limit_reached": filing.get(
+                          "document_limit_reached"
+                      )
+                  })
+
+              cap = result.get("market_cap", {})
+
+              if cap.get("preliminary_agreement"):
+                  candidates.append({
+                      "symbol": symbol,
+                      "market_cap": cap.get(
+                          "calculated_market_cap"
+                      ),
+                      "status": result.get("status"),
+                      "verified": False
+                  })
+
+          categories = Counter(
+              item.get("error", "UNKNOWN")
+              for item in errors
+          )
+
+          report = {
+              "version":
+                  "CAPITAL-INTELLIGENCE-V1.9.1",
+              "symbols_tested": len(results),
+              "statistics": summary.get("statistics"),
+              "document_error_count": len(errors),
+              "error_categories": dict(categories),
+              "document_errors": errors,
+              "coverage_issues": coverage,
+              "effect_documents_parsed": len(effects),
+              "effect_documents": effects,
+              "preliminary_candidates": candidates,
+              "source_errors": summary.get(
+                  "source_errors", []
+              ),
+              "market_cap_limit_usd": 5000000,
+              "test_passed": summary.get("test_passed"),
+              "final_verified_matches": summary.get(
+                  "final_verified_matches"
+              )
+          }
+
+          Path(
+              "capital-diagnostic-v191.json"
+          ).write_text(
+              json.dumps(report, indent=2),
+              encoding="utf-8"
+          )
+
+          compact = {
+              "version": report["version"],
+              "symbols_tested": len(results),
+              "previous_document_errors": 28,
+              "current_document_errors": len(errors),
+              "error_categories": dict(categories),
+              "effect_documents_parsed": len(effects),
+              "coverage_issues_count": len(coverage),
+              "coverage_issues": coverage,
+              "preliminary_candidates": candidates,
+              "test_passed": report["test_passed"],
+              "final_verified_matches":
+                  report["final_verified_matches"]
+          }
+
+          output = json.dumps(
+              compact, indent=2
+          )
+
+          print("=" * 60)
+          print("FINAL V1.9.1 COMPACT DIAGNOSTIC")
+          print("=" * 60)
+          print(output)
+          print("=" * 60)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as file:
+              file.write(
+                  "## Capital Intelligence V1.9.1\n"
+                  "```json\n" + output + "\n```\n"
+              )
+          PY
+
+      - name: Upload Capital Intelligence V1.9.1 Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v191-report
+          path: |
+            capital-intelligence-v191.json
+            capital-diagnostic-v191.json
+            capital-engine-v191.py
+          if-no-files-found: warn
+          retention-days: 90
