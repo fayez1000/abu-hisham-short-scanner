@@ -1,0 +1,1637 @@
+
+name: Abu Hisham Capital Intelligence V1.9.7
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v197
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    env:
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+      SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install requests==2.32.5 beautifulsoup4==4.13.4 lxml==5.4.0
+
+      - name: Discover successful V1.9.6 run
+        id: discover
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RUN_ID=$(gh run list \
+            --repo "$GITHUB_REPOSITORY" \
+            --workflow capital-intelligence-v196.yml \
+            --branch main \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId // empty')
+
+          if ! [[ "$RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "V196_SUCCESSFUL_RUN_NOT_FOUND"
+            exit 1
+          fi
+
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "V196 RUN FOUND: $RUN_ID"
+
+      - name: Download V1.9.6 report
+        uses: actions/download-artifact@v8
+        with:
+          name: capital-intelligence-v196-report
+          run-id: ${{ steps.discover.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: inherited-v196
+
+      - name: Build Capital Intelligence V1.9.7
+        run: |
+          cat > capital-engine-v197.py <<'PY'
+          import os
+          import re
+          import json
+          import time
+          import math
+          import hashlib
+          import requests
+
+          from pathlib import Path
+          from collections import Counter, defaultdict
+          from datetime import datetime, timezone
+          from urllib.parse import urlparse
+          from bs4 import BeautifulSoup
+
+          VERSION = "CAPITAL-INTELLIGENCE-V1.9.7"
+
+          MAX_MARKET_CAP = 5000000
+          MAX_DOCUMENT_BYTES = 50000000
+
+          EXPECTED_SYMBOLS = 18
+          EXPECTED_DOCUMENTS = 428
+          EXPECTED_EFFECTS = 27
+          EXPECTED_CONTEXTS = 4480
+          EXPECTED_SELECTED = 57
+          EXPECTED_PARSER_ONLY = 2
+
+          ROOT = Path("inherited-v196")
+          RAW_DIR = Path("sec-documents-v197")
+
+          RAW_DIR.mkdir(exist_ok=True)
+
+          CONTACT = os.environ.get(
+              "SEC_CONTACT_EMAIL", ""
+          ).strip()
+
+          MODERN_AGENT = os.environ.get(
+              "SEC_USER_AGENT", ""
+          ).strip()
+
+          def require(condition, message):
+              if not condition:
+                  raise ValueError(message)
+
+          require(
+              re.fullmatch(
+                  r"[^@\s]+@[^@\s]+\.[^@\s]+",
+                  CONTACT
+              ) is not None,
+              "SEC_CONTACT_EMAIL_MISSING_OR_INVALID"
+          )
+
+          require(
+              bool(MODERN_AGENT),
+              "SEC_USER_AGENT_MISSING"
+          )
+
+          LEGACY_HEADERS = {
+              "User-Agent":
+                  f"AbuHisham Research {CONTACT}",
+              "Accept-Encoding": "gzip, deflate",
+              "Accept":
+                  "text/html,application/xhtml+xml,"
+                  "application/xml,text/plain"
+          }
+
+          MODERN_HEADERS = {
+              "User-Agent": MODERN_AGENT,
+              "Accept-Encoding": "gzip, deflate",
+              "Accept":
+                  "text/html,application/xhtml+xml,"
+                  "application/xml,text/plain"
+          }
+
+          IDENTITY_HEADERS = {
+              **LEGACY_HEADERS,
+              "Accept-Encoding": "identity"
+          }
+
+          session = requests.Session()
+
+          def sha256_bytes(value):
+              return hashlib.sha256(value).hexdigest()
+
+          def valid_hash(value):
+              return (
+                  isinstance(value, str)
+                  and re.fullmatch(
+                      r"[a-fA-F0-9]{64}",
+                      value
+                  ) is not None
+              )
+
+          def normalize_hash(value):
+              return (
+                  value.lower()
+                  if valid_hash(value)
+                  else None
+              )
+
+          def clean_text(value):
+              return re.sub(
+                  r"\s+",
+                  " ",
+                  str(value or "")
+              ).strip()
+
+          def normalize_evidence(value):
+              return clean_text(value).casefold()
+
+          def load_json(name):
+              matches = list(ROOT.rglob(name))
+
+              require(
+                  len(matches) == 1,
+                  "INPUT_FILE_MISSING_OR_AMBIGUOUS:"
+                  + name
+              )
+
+              return json.loads(
+                  matches[0].read_text(
+                      encoding="utf-8"
+                  )
+              )
+
+          def valid_source(url, accession):
+              try:
+                  parsed = urlparse(url)
+
+                  acc = str(
+                      accession or ""
+                  ).replace("-", "")
+
+                  if not re.fullmatch(
+                      r"\d{18}", acc
+                  ):
+                      return False
+
+                  if (
+                      parsed.scheme != "https"
+                      or parsed.netloc.lower()
+                      != "www.sec.gov"
+                      or parsed.query
+                      or parsed.fragment
+                  ):
+                      return False
+
+                  parts = parsed.path.split("/")
+
+                  return (
+                      len(parts) >= 7
+                      and parts[1:4] ==
+                          ["Archives", "edgar", "data"]
+                      and parts[4].isdigit()
+                      and parts[5] == acc
+                      and all(
+                          re.fullmatch(
+                              r"[A-Za-z0-9_.-]+",
+                              part
+                          )
+                          and part not in (".", "..")
+                          for part in parts[6:]
+                      )
+                  )
+
+              except Exception:
+                  return False
+
+          def legacy_text(raw):
+              soup = BeautifulSoup(raw, "lxml")
+
+              for tag in soup.find_all(
+                  ["script", "style", "noscript"]
+              ):
+                  tag.decompose()
+
+              for tag in list(
+                  soup.find_all(True)
+              ):
+                  name = str(tag.name or "")
+
+                  local = name.split(
+                      ":"
+                  )[-1].lower()
+
+                  if (
+                      local in ("header", "hidden")
+                      and name.startswith("ix:")
+                  ):
+                      tag.decompose()
+
+              return clean_text(
+                  soup.get_text(" ", strip=True)
+              )
+
+          def modern_text(raw):
+              soup = BeautifulSoup(
+                  raw, "html.parser"
+              )
+
+              for tag in soup.find_all(
+                  ["script", "style", "noscript"]
+              ):
+                  tag.decompose()
+
+              return clean_text(
+                  soup.get_text(" ", strip=True)
+              )
+
+          def invalid_response(text):
+              lowered = text.casefold()
+
+              markers = (
+                  "your request originates from an undeclared automated tool",
+                  "request rate threshold exceeded",
+                  "your request has been identified as part of a network of automated tools",
+                  "sec.gov | access denied"
+              )
+
+              return (
+                  len(text) < 200
+                  or lowered.startswith("access denied")
+                  or any(
+                      marker in lowered
+                      for marker in markers
+                  )
+              )
+
+          def response_metadata(response):
+              allowed = (
+                  "Content-Type",
+                  "Content-Length",
+                  "Content-Encoding",
+                  "ETag",
+                  "Last-Modified",
+                  "Date",
+                  "Cache-Control",
+                  "Age",
+                  "Vary"
+              )
+
+              return {
+                  "status_code": response.status_code,
+                  "final_url": response.url,
+                  "headers": {
+                      name: response.headers.get(name)
+                      for name in allowed
+                  },
+                  "body_representation":
+                      "DECODED_HTTP_ENTITY_BYTES",
+                  "downloaded_at": datetime.now(
+                      timezone.utc
+                  ).isoformat()
+              }
+
+          def fetch_document(
+              url, accession, headers, profile
+          ):
+              require(
+                  valid_source(url, accession),
+                  "INVALID_SEC_SOURCE"
+              )
+
+              for attempt in range(3):
+                  time.sleep(0.7)
+
+                  try:
+                      with session.get(
+                          url,
+                          headers=headers,
+                          timeout=(15, 45),
+                          stream=True,
+                          allow_redirects=False
+                      ) as response:
+
+                          if response.status_code == 403:
+                              raise ValueError(
+                                  "SEC_ACCESS_DENIED_403"
+                              )
+
+                          if response.status_code in (
+                              429, 500, 502, 503, 504
+                          ):
+                              if attempt < 2:
+                                  delay = 10 * (
+                                      attempt + 1
+                                  )
+
+                                  retry = response.headers.get(
+                                      "Retry-After", ""
+                                  )
+
+                                  if retry.isdigit():
+                                      delay = max(
+                                          delay, int(retry)
+                                      )
+
+                                  require(
+                                      delay <= 120,
+                                      "SEC_RETRY_DELAY_TOO_LONG"
+                                  )
+
+                                  time.sleep(delay)
+                                  continue
+
+                          require(
+                              response.status_code == 200,
+                              "SEC_HTTP_STATUS:"
+                              + str(response.status_code)
+                          )
+
+                          require(
+                              response.url == url
+                              and valid_source(
+                                  response.url,
+                                  accession
+                              ),
+                              "SEC_RESPONSE_URL_MISMATCH"
+                          )
+
+                          raw = bytearray()
+
+                          for chunk in response.iter_content(
+                              chunk_size=65536
+                          ):
+                              raw.extend(chunk)
+
+                              require(
+                                  len(raw)
+                                  <= MAX_DOCUMENT_BYTES,
+                                  "SEC_DOCUMENT_TOO_LARGE"
+                              )
+
+                          require(
+                              bool(raw),
+                              "SEC_EMPTY_DOCUMENT"
+                          )
+
+                          raw = bytes(raw)
+
+                          text = legacy_text(raw)
+
+                          require(
+                              not invalid_response(text),
+                              "INVALID_SEC_RESPONSE_BODY"
+                          )
+
+                          digest = sha256_bytes(raw)
+
+                          destination = RAW_DIR / (
+                              digest + ".html"
+                          )
+
+                          if destination.exists():
+                              require(
+                                  sha256_bytes(
+                                      destination.read_bytes()
+                                  ) == digest,
+                                  "RAW_STORAGE_COLLISION"
+                              )
+
+                          else:
+                              destination.write_bytes(raw)
+
+                          metadata = response_metadata(
+                              response
+                          )
+
+                          metadata.update({
+                              "profile": profile,
+                              "sha256": digest,
+                              "document_bytes": len(raw),
+                              "raw_file":
+                                  destination.name,
+                              "legacy_text_characters":
+                                  len(text),
+                              "legacy_text_sha256":
+                                  sha256_bytes(
+                                      text.encode("utf-8")
+                                  )
+                          })
+
+                          return raw, metadata
+
+                  except requests.RequestException:
+                      if attempt == 2:
+                          raise
+
+                      time.sleep(
+                          5 * (attempt + 1)
+                      )
+
+              raise ValueError(
+                  "SEC_REQUEST_FAILED"
+              )
+
+          def classify_hash(
+              original, previous, current
+          ):
+              original = normalize_hash(original)
+              previous = normalize_hash(previous)
+              current = normalize_hash(current)
+
+              if not all(
+                  (original, previous, current)
+              ):
+                  return "HASH_INPUT_MISSING"
+
+              if original == previous == current:
+                  return "ALL_VERSIONS_MATCH"
+
+              if original == current:
+                  return "ORIGINAL_HASH_REPRODUCED"
+
+              if previous == current:
+                  return "V195_HASH_REPRODUCED"
+
+              return "THIRD_DISTINCT_RAW_HASH"
+
+          def newline_normalize(raw):
+              return raw.replace(
+                  b"\r\n", b"\n"
+              ).replace(
+                  b"\r", b"\n"
+              )
+
+          def remove_utf8_bom(raw):
+              if raw.startswith(b"\xef\xbb\xbf"):
+                  return raw[3:]
+
+              return raw
+
+          def transformation_candidates(raw):
+              normalized = newline_normalize(raw)
+
+              return {
+                  "RAW": raw,
+                  "NEWLINE_LF": normalized,
+                  "NEWLINE_CRLF":
+                      normalized.replace(
+                          b"\n", b"\r\n"
+                      ),
+                  "UTF8_BOM_REMOVED":
+                      remove_utf8_bom(raw),
+                  "OUTER_WHITESPACE_REMOVED":
+                      raw.strip(),
+                  "LF_AND_BOM_NORMALIZED":
+                      newline_normalize(
+                          remove_utf8_bom(raw)
+                      )
+              }
+
+          def transformation_matches(raw, target):
+              target = normalize_hash(target)
+
+              if not target:
+                  return []
+
+              return [
+                  name
+                  for name, value
+                  in transformation_candidates(
+                      raw
+                  ).items()
+                  if sha256_bytes(value) == target
+              ]
+
+          def compare_text(previous, current):
+              old = legacy_text(previous)
+              new = legacy_text(current)
+
+              old_modern = modern_text(previous)
+              new_modern = modern_text(current)
+
+              return {
+                  "legacy_text_equal": old == new,
+                  "modern_text_equal":
+                      old_modern == new_modern,
+                  "previous_legacy_text_sha256":
+                      sha256_bytes(
+                          old.encode("utf-8")
+                      ),
+                  "current_legacy_text_sha256":
+                      sha256_bytes(
+                          new.encode("utf-8")
+                      ),
+                  "previous_legacy_text_characters":
+                      len(old),
+                  "current_legacy_text_characters":
+                      len(new),
+                  "text_equality_is_not_raw_equality":
+                      True
+              }
+
+          def hidden_contexts(raw):
+              soup = BeautifulSoup(raw, "lxml")
+
+              contexts = []
+
+              for tag in soup.find_all(True):
+                  name = str(tag.name or "")
+
+                  if (
+                      name.startswith("ix:")
+                      and name.split(":")[-1].lower()
+                      in ("header", "hidden")
+                  ):
+                      value = normalize_evidence(
+                          tag.get_text(
+                              " ", strip=True
+                          )
+                      )
+
+                      if value:
+                          contexts.append(value)
+
+              return contexts
+
+          def inspect_parser_only(evidence, raw):
+              target = normalize_evidence(evidence)
+
+              if not target:
+                  return "EVIDENCE_MISSING"
+
+              old = normalize_evidence(
+                  legacy_text(raw)
+              )
+
+              new = normalize_evidence(
+                  modern_text(raw)
+              )
+
+              if target in old and target in new:
+                  return "NOW_FOUND_IN_BOTH_PARSERS"
+
+              if target in old:
+                  return "LEGACY_PARSER_ONLY"
+
+              if target in new:
+                  hidden = hidden_contexts(raw)
+
+                  if any(
+                      target in context
+                      for context in hidden
+                  ):
+                      return "IXBRL_HIDDEN_CONTEXT_MATCH"
+
+                  return "MODERN_PARSER_ONLY_UNRESOLVED"
+
+              return "EVIDENCE_NOT_FOUND"
+
+          def walk(value):
+              if isinstance(value, dict):
+                  yield value
+
+                  for child in value.values():
+                      yield from walk(child)
+
+              elif isinstance(value, list):
+                  for child in value:
+                      yield from walk(child)
+
+          def run_self_tests():
+              tests = 0
+
+              def check(condition, label):
+                  nonlocal tests
+
+                  require(
+                      condition,
+                      "SELF_TEST_FAILED:" + label
+                  )
+
+                  tests += 1
+
+              a = sha256_bytes(b"A")
+              b = sha256_bytes(b"B")
+              c = sha256_bytes(b"C")
+
+              check(
+                  valid_hash(a),
+                  "VALID_HASH"
+              )
+
+              check(
+                  not valid_hash(None),
+                  "MISSING_HASH"
+              )
+
+              check(
+                  a != b,
+                  "HASH_DISTINCTION"
+              )
+
+              check(
+                  classify_hash(a, a, a)
+                  == "ALL_VERSIONS_MATCH",
+                  "ALL_MATCH"
+              )
+
+              check(
+                  classify_hash(a, b, a)
+                  == "ORIGINAL_HASH_REPRODUCED",
+                  "ORIGINAL_REPRODUCED"
+              )
+
+              check(
+                  classify_hash(a, b, b)
+                  == "V195_HASH_REPRODUCED",
+                  "PREVIOUS_REPRODUCED"
+              )
+
+              check(
+                  classify_hash(a, b, c)
+                  == "THIRD_DISTINCT_RAW_HASH",
+                  "THIRD_HASH"
+              )
+
+              check(
+                  classify_hash(None, b, c)
+                  == "HASH_INPUT_MISSING",
+                  "HASH_MISSING"
+              )
+
+              url = (
+                  "https://www.sec.gov/Archives/"
+                  "edgar/data/1234567/"
+                  "000123456726000001/test.htm"
+              )
+
+              accession = "0001234567-26-000001"
+
+              check(
+                  valid_source(url, accession),
+                  "SEC_SOURCE"
+              )
+
+              check(
+                  not valid_source(
+                      url.replace(
+                          "www.sec.gov",
+                          "sec.gov.fake.com"
+                      ),
+                      accession
+                  ),
+                  "FAKE_SEC_SOURCE"
+              )
+
+              check(
+                  not valid_source(
+                      url,
+                      "0001234567-26-000002"
+                  ),
+                  "ACCESSION_MISMATCH"
+              )
+
+              check(
+                  not valid_source(
+                      url.replace(
+                          "test.htm",
+                          "../test.htm"
+                      ),
+                      accession
+                  ),
+                  "UNSAFE_PATH"
+              )
+
+              check(
+                  not valid_source(
+                      url + "?test=1",
+                      accession
+                  ),
+                  "QUERY_REJECTED"
+              )
+
+              check(
+                  newline_normalize(
+                      b"A\r\nB\rC"
+                  ) == b"A\nB\nC",
+                  "NEWLINE_NORMALIZATION"
+              )
+
+              check(
+                  remove_utf8_bom(
+                      b"\xef\xbb\xbfABC"
+                  ) == b"ABC",
+                  "BOM_NORMALIZATION"
+              )
+
+              check(
+                  "NEWLINE_LF"
+                  in transformation_matches(
+                      b"A\r\nB",
+                      sha256_bytes(b"A\nB")
+                  ),
+                  "TRANSFORMATION_HASH_MATCH"
+              )
+
+              check(
+                  transformation_matches(
+                      b"A", None
+                  ) == [],
+                  "MISSING_TARGET_PROTECTION"
+              )
+
+              raw = (
+                  b"<html><body>"
+                  b"<ix:hidden>hidden evidence</ix:hidden>"
+                  b"<p>visible evidence</p>"
+                  b"<script>ignored</script>"
+                  b"</body></html>"
+              )
+
+              check(
+                  "hidden evidence"
+                  not in legacy_text(raw),
+                  "LEGACY_HIDDEN_REMOVAL"
+              )
+
+              check(
+                  "hidden evidence"
+                  in modern_text(raw),
+                  "MODERN_HIDDEN_RETENTION"
+              )
+
+              check(
+                  "ignored"
+                  not in legacy_text(raw),
+                  "SCRIPT_REMOVAL"
+              )
+
+              check(
+                  inspect_parser_only(
+                      "hidden evidence", raw
+                  ) == "IXBRL_HIDDEN_CONTEXT_MATCH",
+                  "HIDDEN_EVIDENCE"
+              )
+
+              check(
+                  inspect_parser_only(
+                      "visible evidence", raw
+                  ) == "NOW_FOUND_IN_BOTH_PARSERS",
+                  "VISIBLE_EVIDENCE"
+              )
+
+              check(
+                  inspect_parser_only(
+                      "missing evidence", raw
+                  ) == "EVIDENCE_NOT_FOUND",
+                  "MISSING_EVIDENCE"
+              )
+
+              check(
+                  invalid_response(
+                      "Request rate threshold exceeded"
+                  ),
+                  "SEC_BLOCK_PAGE"
+              )
+
+              check(
+                  not invalid_response(
+                      "Financial statement. " * 30
+                  ),
+                  "VALID_DOCUMENT"
+              )
+
+              check(
+                  compare_text(
+                      b"<p>Financial report</p>",
+                      b"<div>Financial report</div>"
+                  )["legacy_text_equal"],
+                  "TEXT_EQUALITY"
+              )
+
+              check(
+                  MAX_MARKET_CAP == 5000000,
+                  "MARKET_CAP_PROTECTION"
+              )
+
+              print(
+                  "SELF TESTS PASSED:",
+                  tests
+              )
+
+              return tests
+
+          tests = run_self_tests()
+
+          inherited = load_json(
+              "capital-intelligence-v196.json"
+          )
+
+          previous_summary = inherited["summary"]
+          previous_results = inherited["results"]
+          documents = inherited["document_results"]
+
+          require(
+              previous_summary.get("version")
+              == "CAPITAL-INTELLIGENCE-V1.9.6",
+              "INHERITED_VERSION_MISMATCH"
+          )
+
+          require(
+              previous_summary.get("test_passed")
+              is True,
+              "INHERITED_TEST_NOT_PASSED"
+          )
+
+          require(
+              previous_summary.get(
+                  "capital_protection_ok"
+              ) is True,
+              "INHERITED_PROTECTION_FAILED"
+          )
+
+          require(
+              previous_summary.get(
+                  "final_verified_matches"
+              ) == 0,
+              "UNEXPECTED_VERIFIED_MATCHES"
+          )
+
+          require(
+              previous_summary.get(
+                  "market_cap_limit_usd"
+              ) == MAX_MARKET_CAP,
+              "MARKET_CAP_LIMIT_CHANGED"
+          )
+
+          require(
+              len(previous_results)
+              == EXPECTED_SYMBOLS,
+              "SYMBOL_COUNT_MISMATCH"
+          )
+
+          require(
+              len({
+                  item["symbol"]
+                  for item in previous_results
+              }) == EXPECTED_SYMBOLS,
+              "DUPLICATE_SYMBOL"
+          )
+
+          require(
+              previous_summary.get(
+                  "documents_inherited"
+              ) == EXPECTED_DOCUMENTS,
+              "DOCUMENT_COUNT_MISMATCH"
+          )
+
+          require(
+              previous_summary.get(
+                  "effect_documents_preserved"
+              ) == EXPECTED_EFFECTS,
+              "EFFECT_COUNT_MISMATCH"
+          )
+
+          require(
+              previous_summary.get(
+                  "inherited_evidence_items"
+              ) == EXPECTED_CONTEXTS,
+              "EVIDENCE_COUNT_MISMATCH"
+          )
+
+          require(
+              len(documents) == EXPECTED_SELECTED,
+              "SELECTED_DOCUMENT_COUNT_MISMATCH"
+          )
+
+          previous_raw = defaultdict(list)
+
+          for path in ROOT.rglob("*.html"):
+              if valid_hash(path.stem):
+                  previous_raw[
+                      path.stem.lower()
+                  ].append(path)
+
+          parser_only_count = sum(
+              item.get("match_status")
+              == "FOUND_IN_V195_PARSER_ONLY"
+              for document in documents
+              for item in document.get(
+                  "evidence_reconciliation", []
+              )
+          )
+
+          require(
+              parser_only_count
+              == EXPECTED_PARSER_ONLY,
+              "PARSER_ONLY_EVIDENCE_COUNT_MISMATCH"
+          )
+
+          records = []
+          errors = []
+          seen = set()
+          hash_counts = Counter()
+          profile_counts = Counter()
+          evidence_counts = Counter()
+
+          for index, document in enumerate(documents):
+              symbol = document["symbol"]
+              accession = document["accession"]
+              url = document["source_url"]
+
+              key = (
+                  symbol, accession, url
+              )
+
+              original_hash = normalize_hash(
+                  document.get("original_sha256")
+              )
+
+              previous_hash = normalize_hash(
+                  document.get(
+                      "recalculated_current_sha256"
+                  )
+              )
+
+              record = {
+                  "symbol": symbol,
+                  "accession": accession,
+                  "source_url": url,
+                  "form": document.get("form"),
+                  "filing_date":
+                      document.get("filing_date"),
+                  "original_v192_sha256":
+                      original_hash,
+                  "previous_v195_sha256":
+                      previous_hash,
+                  "current_v197_sha256": None,
+                  "original_document_bytes":
+                      document.get(
+                          "original_document_bytes"
+                      ),
+                  "previous_document_bytes":
+                      document.get(
+                          "current_document_bytes"
+                      ),
+                  "current_document_bytes": None,
+                  "hash_status": "NOT_EVALUATED",
+                  "profile_comparisons": [],
+                  "parser_only_evidence_review": [],
+                  "historical_difference_resolved":
+                      False,
+                  "execution_verified": False,
+                  "event_date_verified": False,
+                  "capital_adjustment_applied": False,
+                  "document_review_completed": False
+              }
+
+              try:
+                  require(
+                      key not in seen,
+                      "DUPLICATE_DOCUMENT"
+                  )
+
+                  seen.add(key)
+
+                  require(
+                      valid_source(url, accession),
+                      "INVALID_DOCUMENT_SOURCE"
+                  )
+
+                  require(
+                      document.get(
+                          "raw_artifact_integrity_ok"
+                      ) is True,
+                      "PREVIOUS_ARTIFACT_NOT_VALID"
+                  )
+
+                  require(
+                      original_hash is not None
+                      and previous_hash is not None,
+                      "REQUIRED_HASH_MISSING"
+                  )
+
+                  paths = previous_raw.get(
+                      previous_hash, []
+                  )
+
+                  require(
+                      len(paths) == 1,
+                      "PREVIOUS_RAW_FILE_MISSING_OR_AMBIGUOUS"
+                  )
+
+                  old_raw = paths[0].read_bytes()
+
+                  require(
+                      sha256_bytes(old_raw)
+                      == previous_hash,
+                      "PREVIOUS_RAW_HASH_MISMATCH"
+                  )
+
+                  require(
+                      len(old_raw)
+                      == document.get(
+                          "current_document_bytes"
+                      ),
+                      "PREVIOUS_RAW_SIZE_MISMATCH"
+                  )
+
+                  current_raw, metadata = fetch_document(
+                      url,
+                      accession,
+                      LEGACY_HEADERS,
+                      "LEGACY_CONNECTION"
+                  )
+
+                  current_hash = metadata["sha256"]
+
+                  record["current_v197_sha256"] = (
+                      current_hash
+                  )
+
+                  record["current_document_bytes"] = (
+                      len(current_raw)
+                  )
+
+                  record["current_response"] = metadata
+
+                  status = classify_hash(
+                      original_hash,
+                      previous_hash,
+                      current_hash
+                  )
+
+                  record["hash_status"] = status
+
+                  record["historical_difference_resolved"] = (
+                      status == "ALL_VERSIONS_MATCH"
+                  )
+
+                  record["original_hash_reproduced"] = (
+                      original_hash == current_hash
+                  )
+
+                  record["previous_hash_reproduced"] = (
+                      previous_hash == current_hash
+                  )
+
+                  record["byte_size_difference"] = (
+                      len(current_raw) - len(old_raw)
+                  )
+
+                  record["text_comparison"] = (
+                      compare_text(
+                          old_raw,
+                          current_raw
+                      )
+                  )
+
+                  record[
+                      "previous_transformations_matching_original"
+                  ] = transformation_matches(
+                      old_raw,
+                      original_hash
+                  )
+
+                  record[
+                      "current_transformations_matching_original"
+                  ] = transformation_matches(
+                      current_raw,
+                      original_hash
+                  )
+
+                  record[
+                      "current_transformations_matching_previous"
+                  ] = transformation_matches(
+                      current_raw,
+                      previous_hash
+                  )
+
+                  # Test additional request profiles
+                  # on a bounded sample only.
+                  # Avoid unnecessary SEC requests.
+
+                  if index < 6:
+                      profiles = [
+                          (
+                              "MODERN_USER_AGENT",
+                              MODERN_HEADERS
+                          ),
+                          (
+                              "IDENTITY_ENCODING",
+                              IDENTITY_HEADERS
+                          )
+                      ]
+
+                      for profile, headers in profiles:
+                          try:
+                              variant, variant_meta = (
+                                  fetch_document(
+                                      url,
+                                      accession,
+                                      headers,
+                                      profile
+                                  )
+                              )
+
+                              comparison = {
+                                  **variant_meta,
+                                  "matches_original":
+                                      variant_meta["sha256"]
+                                      == original_hash,
+                                  "matches_previous":
+                                      variant_meta["sha256"]
+                                      == previous_hash,
+                                  "matches_legacy_connection":
+                                      variant_meta["sha256"]
+                                      == current_hash,
+                                  "text_comparison":
+                                      compare_text(
+                                          current_raw,
+                                          variant
+                                      )
+                              }
+
+                              record[
+                                  "profile_comparisons"
+                              ].append(comparison)
+
+                              profile_counts[
+                                  "PROFILE_TEST_COMPLETED"
+                              ] += 1
+
+                              if comparison[
+                                  "matches_legacy_connection"
+                              ]:
+                                  profile_counts[
+                                      "PROFILE_RAW_MATCH"
+                                  ] += 1
+
+                              else:
+                                  profile_counts[
+                                      "PROFILE_RAW_DIFFERENCE"
+                                  ] += 1
+
+                          except Exception as error:
+                              profile_counts[
+                                  "PROFILE_TEST_ERROR"
+                              ] += 1
+
+                              record[
+                                  "profile_comparisons"
+                              ].append({
+                                  "profile": profile,
+                                  "error": str(error),
+                                  "completed": False
+                              })
+
+                  for item in document.get(
+                      "evidence_reconciliation", []
+                  ):
+                      if item.get("match_status") != (
+                          "FOUND_IN_V195_PARSER_ONLY"
+                      ):
+                          continue
+
+                      evidence = item.get("evidence")
+
+                      old_status = inspect_parser_only(
+                          evidence,
+                          old_raw
+                      )
+
+                      new_status = inspect_parser_only(
+                          evidence,
+                          current_raw
+                      )
+
+                      evidence_counts[
+                          new_status
+                      ] += 1
+
+                      record[
+                          "parser_only_evidence_review"
+                      ].append({
+                          "event_type":
+                              item.get("event_type"),
+                          "evidence": evidence,
+                          "evidence_fingerprint":
+                              item.get(
+                                  "evidence_fingerprint"
+                              ),
+                          "previous_status": old_status,
+                          "current_status": new_status,
+                          "execution_verified": False,
+                          "event_date_verified": False,
+                          "capital_adjustment_applied":
+                              False,
+                          "requires_review": True
+                      })
+
+                  record["analysis_completed"] = True
+
+              except Exception as error:
+                  record["analysis_completed"] = False
+                  record["error"] = str(error)
+
+                  errors.append({
+                      "symbol": symbol,
+                      "accession": accession,
+                      "source_url": url,
+                      "error": str(error)
+                  })
+
+              hash_counts[
+                  record["hash_status"]
+              ] += 1
+
+              records.append(record)
+
+              print(
+                  symbol,
+                  accession,
+                  record["hash_status"],
+                  "COMPLETED:",
+                  record["analysis_completed"]
+              )
+
+              if (
+                  not record["analysis_completed"]
+                  and (
+                      "SEC_ACCESS_DENIED_403"
+                      in record.get("error", "")
+                      or "SEC_HTTP_STATUS:429"
+                      in record.get("error", "")
+                      or "INVALID_SEC_RESPONSE_BODY"
+                      in record.get("error", "")
+                  )
+              ):
+                  print(
+                      "SEC ACCESS PROTECTION ACTIVATED"
+                  )
+
+                  break
+
+          results = []
+
+          for item in previous_results:
+              result = dict(item)
+
+              result["hash_forensics_v197"] = [
+                  record
+                  for record in records
+                  if record["symbol"]
+                  == item["symbol"]
+              ]
+
+              result["final_verified"] = False
+
+              result[
+                  "capital_document_review_completed"
+              ] = False
+
+              result["reverse_split_verified"] = False
+              result["share_issuance_verified"] = False
+              result["share_recovery_verified"] = False
+              result["common_stock_verified"] = False
+
+              result[
+                  "market_cap_independently_verified"
+              ] = False
+
+              results.append(result)
+
+          protected_fields = {
+              "execution_verified",
+              "event_date_verified",
+              "final_verified",
+              "capital_adjustment_applied",
+              "automatic_split_adjustment_applied",
+              "automatic_issuance_adjustment_applied",
+              "market_cap_independently_verified",
+              "reverse_split_verified",
+              "share_issuance_verified",
+              "share_recovery_verified",
+              "common_stock_verified"
+          }
+
+          protection_ok = True
+
+          for node in walk(
+              [results, records]
+          ):
+              for field in protected_fields:
+                  if node.get(field) is True:
+                      protection_ok = False
+
+          candidates = []
+
+          for result in results:
+              cap = result.get("market_cap") or {}
+
+              value = cap.get(
+                  "calculated_market_cap"
+              )
+
+              if (
+                  cap.get("preliminary_agreement")
+                  is True
+                  and isinstance(value, (int, float))
+                  and not isinstance(value, bool)
+                  and math.isfinite(value)
+                  and 0 < value < MAX_MARKET_CAP
+              ):
+                  candidates.append({
+                      "symbol": result["symbol"],
+                      "market_cap": value,
+                      "verified": False,
+                      "market_data_refreshed": False
+                  })
+
+          candidates.sort(
+              key=lambda item: item["market_cap"]
+          )
+
+          completed = sum(
+              record["analysis_completed"]
+              for record in records
+          )
+
+          original_reproduced = sum(
+              record.get(
+                  "original_hash_reproduced"
+              ) is True
+              for record in records
+          )
+
+          previous_reproduced = sum(
+              record.get(
+                  "previous_hash_reproduced"
+              ) is True
+              for record in records
+          )
+
+          text_equal = sum(
+              record.get(
+                  "text_comparison", {}
+              ).get(
+                  "legacy_text_equal"
+              ) is True
+              for record in records
+          )
+
+          text_different = sum(
+              record.get(
+                  "text_comparison", {}
+              ).get(
+                  "legacy_text_equal"
+              ) is False
+              for record in records
+          )
+
+          reviewed_parser_only = sum(
+              len(record[
+                  "parser_only_evidence_review"
+              ])
+              for record in records
+          )
+
+          historical_unresolved = (
+              EXPECTED_SELECTED
+              - hash_counts["ALL_VERSIONS_MATCH"]
+          )
+
+          transformed_original_matches = sum(
+              bool(
+                  record.get(
+                      "previous_transformations_matching_original"
+                  )
+                  or record.get(
+                      "current_transformations_matching_original"
+                  )
+              )
+              for record in records
+          )
+
+          profile_tests_completed = profile_counts[
+              "PROFILE_TEST_COMPLETED"
+          ]
+
+          test_passed = (
+              not errors
+              and completed == EXPECTED_SELECTED
+              and len(records) == EXPECTED_SELECTED
+              and reviewed_parser_only
+              == EXPECTED_PARSER_ONLY
+              and profile_tests_completed == 12
+              and profile_counts[
+                  "PROFILE_TEST_ERROR"
+              ] == 0
+              and protection_ok
+          )
+
+          summary = {
+              "version": VERSION,
+              "checked_at": datetime.now(
+                  timezone.utc
+              ).isoformat(),
+              "test_scope":
+                  "SEC_DOCUMENT_AUTHENTICITY_AND_HASH_FORENSICS",
+              "previous_versions_preserved": True,
+              "self_tests_passed": tests,
+              "symbols_tested": len(results),
+              "documents_inherited":
+                  EXPECTED_DOCUMENTS,
+              "effect_documents_preserved":
+                  EXPECTED_EFFECTS,
+              "inherited_evidence_items":
+                  EXPECTED_CONTEXTS,
+              "selected_documents":
+                  EXPECTED_SELECTED,
+              "documents_redownloaded_and_analyzed":
+                  completed,
+              "documents_not_completed":
+                  EXPECTED_SELECTED - completed,
+              "document_errors": len(errors),
+              "original_v192_hashes_reproduced":
+                  original_reproduced,
+              "previous_v195_hashes_reproduced":
+                  previous_reproduced,
+              "all_three_versions_hash_matches":
+                  hash_counts["ALL_VERSIONS_MATCH"],
+              "third_distinct_raw_hashes":
+                  hash_counts["THIRD_DISTINCT_RAW_HASH"],
+              "historical_hash_differences_unresolved":
+                  historical_unresolved,
+              "transformation_original_hash_matches":
+                  transformed_original_matches,
+              "document_hash_status_counts":
+                  dict(hash_counts),
+              "legacy_text_equal_documents":
+                  text_equal,
+              "legacy_text_different_documents":
+                  text_different,
+              "connection_profile_sample_documents": 6,
+              "connection_profile_tests_expected": 12,
+              "connection_profile_test_counts":
+                  dict(profile_counts),
+              "parser_only_evidence_expected":
+                  EXPECTED_PARSER_ONLY,
+              "parser_only_evidence_reviewed":
+                  reviewed_parser_only,
+              "parser_only_evidence_status_counts":
+                  dict(evidence_counts),
+              "original_raw_documents_available": False,
+              "historical_change_cause_proven": False,
+              "all_hash_differences_resolved":
+                  historical_unresolved == 0,
+              "forensic_diagnostic_completed":
+                  test_passed,
+              "preliminary_candidates": candidates,
+              "market_cap_limit_usd":
+                  MAX_MARKET_CAP,
+              "market_data_refreshed": False,
+              "full_document_review_completed": False,
+              "reverse_split_verified": False,
+              "share_issuance_verified": False,
+              "timeline_event_dates_verified": False,
+              "share_recovery_verified": False,
+              "common_stock_verified": False,
+              "market_cap_independently_verified":
+                  False,
+              "automatic_split_adjustment_applied":
+                  False,
+              "automatic_issuance_adjustment_applied":
+                  False,
+              "missing_is_not_zero": True,
+              "final_verified_matches": 0,
+              "capital_protection_ok": protection_ok,
+              "test_passed": test_passed
+          }
+
+          report = {
+              "summary": summary,
+              "results": results,
+              "document_results": records,
+              "document_errors": errors,
+              "possible_event_groups": inherited.get(
+                  "possible_event_groups", []
+              ),
+              "inherited_v196_snapshot": inherited
+          }
+
+          Path(
+              "capital-intelligence-v197.json"
+          ).write_text(
+              json.dumps(
+                  report,
+                  indent=2,
+                  ensure_ascii=False
+              ),
+              encoding="utf-8"
+          )
+
+          diagnostic = {
+              **summary,
+              "document_error_details": errors,
+              "document_forensics": records
+          }
+
+          Path(
+              "capital-diagnostic-v197.json"
+          ).write_text(
+              json.dumps(
+                  diagnostic,
+                  indent=2,
+                  ensure_ascii=False
+              ),
+              encoding="utf-8"
+          )
+
+          output = json.dumps(
+              summary,
+              indent=2
+          )
+
+          print("=" * 70)
+          print("FINAL V1.9.7 COMPACT DIAGNOSTIC")
+          print("=" * 70)
+          print(output)
+          print("=" * 70)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as file:
+              file.write(
+                  "## Capital Intelligence V1.9.7\n"
+                  "```json\n"
+                  + output
+                  + "\n```\n"
+              )
+
+          if not test_passed:
+              raise SystemExit(
+                  "V197_FORENSIC_TEST_FAILED"
+              )
+
+          print("V1.9.7 FORENSIC TEST PASSED")
+          print("HISTORICAL HASH LIMITATIONS PRESERVED")
+          print("CAPITAL VERIFICATION NOT RELAXED")
+          print("NO AUTOMATIC CAPITAL ADJUSTMENTS")
+          PY
+
+          python3 -m py_compile capital-engine-v197.py
+
+      - name: Run Capital Intelligence V1.9.7
+        run: python3 -u capital-engine-v197.py
+
+      - name: Upload Capital Intelligence V1.9.7 Report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: capital-intelligence-v197-report
+          path: |
+            capital-intelligence-v197.json
+            capital-diagnostic-v197.json
+            capital-engine-v197.py
+            sec-documents-v197/
+            inherited-v196/
+          if-no-files-found: warn
+          retention-days: 90
