@@ -1,0 +1,915 @@
+name: Abu Hisham Capital Intelligence V1.9.4
+
+on:
+  workflow_dispatch:
+    inputs:
+      inherited_run_id:
+        description: "Successful V1.9.3 workflow Run ID"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v194
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Download inherited V1.9.3 evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v193-report
+          run-id: ${{ inputs.inherited_run_id }}
+          github-token: ${{ github.token }}
+          path: inherited-v193
+
+      - name: Build Capital Timeline Intelligence V1.9.4
+        run: |
+          cat > capital-engine-v194.py <<'PY'
+          import json
+          import re
+          import hashlib
+          from pathlib import Path
+          from collections import Counter
+          from datetime import datetime, timezone
+          import os
+
+          VERSION = "CAPITAL-INTELLIGENCE-V1.9.4"
+          MARKET_CAP_LIMIT = 5000000
+
+          SOURCE = Path(
+              "inherited-v193/capital-intelligence-v193.json"
+          )
+
+          OUTPUT = Path(
+              "capital-intelligence-v194.json"
+          )
+
+          DIAGNOSTIC = Path(
+              "capital-diagnostic-v194.json"
+          )
+
+          MONTHS = (
+              r"January|February|March|April|May|June|"
+              r"July|August|September|October|November|December|"
+              r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec"
+          )
+
+          DATE_PATTERN = (
+              rf"\b(?:{MONTHS})\.?\s+"
+              r"\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}\b"
+              r"|\b\d{4}-\d{2}-\d{2}\b"
+              rf"|\b\d{{1,2}}\s+(?:{MONTHS})\.?\s+\d{{4}}\b"
+          )
+
+          EXECUTION_CATEGORIES = {
+              "SPLIT_EXECUTION_CANDIDATE",
+              "ISSUANCE_EXECUTION_CANDIDATE",
+              "OFFERING_CLOSING_CANDIDATE"
+          }
+
+          def normalize(value):
+              return re.sub(
+                  r"\s+", " ", str(value or "")
+              ).strip()
+
+          def parse_date(value):
+              text = normalize(value)
+
+              text = re.sub(
+                  r"(?<=\d)(st|nd|rd|th)\b",
+                  "",
+                  text,
+                  flags=re.I
+              )
+
+              text = text.replace(",", "")
+              text = text.replace(".", "")
+              text = re.sub(
+                  r"\bSept\b", "Sep", text,
+                  flags=re.I
+              )
+
+              formats = [
+                  "%Y-%m-%d",
+                  "%B %d %Y",
+                  "%b %d %Y",
+                  "%d %B %Y",
+                  "%d %b %Y"
+              ]
+
+              for fmt in formats:
+                  try:
+                      parsed = datetime.strptime(
+                          text, fmt
+                      ).date()
+
+                      if 1990 <= parsed.year <= 2100:
+                          return parsed.isoformat()
+
+                  except ValueError:
+                      continue
+
+              return None
+
+          def extract_dates(text):
+              dates = []
+
+              for match in re.finditer(
+                  DATE_PATTERN, text, re.I
+              ):
+                  value = parse_date(match.group())
+
+                  if value:
+                      dates.append({
+                          "date": value,
+                          "raw": match.group(),
+                          "start": match.start(),
+                          "end": match.end()
+                      })
+
+              return dates
+
+          def extract_ratios(text):
+              ratios = set()
+
+              pattern = (
+                  r"\b(\d{1,5})\s*"
+                  r"(?:-for-|\s+for\s+|:|-to-)"
+                  r"\s*(\d{1,5})\b"
+              )
+
+              for match in re.finditer(
+                  pattern, text, re.I
+              ):
+                  a = int(match.group(1))
+                  b = int(match.group(2))
+
+                  if a > 0 and b > 0:
+                      ratios.add(f"{a}:{b}")
+
+              return sorted(ratios)
+
+          def extract_share_quantities(text):
+              values = set()
+
+              pattern = (
+                  r"\b(?:issued|sold|delivered)\s+"
+                  r"(?:an aggregate of\s+)?"
+                  r"(?:approximately\s+)?"
+                  r"(\d{1,3}(?:,\d{3})+|\d+)\s+"
+                  r"(?:common\s+|ordinary\s+)?"
+                  r"(?:stock\s+)?shares\b"
+              )
+
+              for match in re.finditer(
+                  pattern, text, re.I
+              ):
+                  value = int(
+                      match.group(1).replace(",", "")
+                  )
+
+                  if value > 0:
+                      values.add(value)
+
+              return sorted(values)
+
+          def classify_date_role(text, item, kind):
+              left = text[
+                  max(0, item["start"] - 110):
+                  item["start"]
+              ].lower()
+
+              right = text[
+                  item["end"]:
+                  item["end"] + 110
+              ].lower()
+
+              patterns = {
+                  "TRADING_DATE_CANDIDATE": (
+                      r"(?:begin|began|commence|commenced|"
+                      r"start|started)\s+trading"
+                      r"[^.;]{0,65}$|"
+                      r"split.adjusted basis[^.;]{0,45}$"
+                  ),
+                  "REGISTRATION_EFFECTIVE_DATE": (
+                      r"registration statement"
+                      r"[^.;]{0,65}"
+                      r"(?:effective|effectiveness)"
+                      r"[^.;]{0,25}$"
+                  ),
+                  "APPROVAL_DATE_CANDIDATE": (
+                      r"(?:approved|authorized|approval)"
+                      r"[^.;]{0,45}$"
+                  ),
+                  "ANNOUNCEMENT_DATE_CANDIDATE": (
+                      r"(?:announced|press release)"
+                      r"[^.;]{0,35}$"
+                  ),
+                  "SCHEDULED_DATE_CANDIDATE": (
+                      r"(?:will become effective|"
+                      r"expected to close|"
+                      r"scheduled to close|"
+                      r"will be effective)"
+                      r"[^.;]{0,45}$"
+                  ),
+                  "SPLIT_EFFECTIVE_DATE_CANDIDATE": (
+                      r"(?:became effective|"
+                      r"was effected|was implemented)"
+                      r"[^.;]{0,45}$"
+                  ),
+                  "ISSUANCE_DATE_CANDIDATE": (
+                      r"(?:issued|sold|delivered)"
+                      r"[^.;]{0,65}$"
+                  ),
+                  "OFFERING_CLOSING_DATE_CANDIDATE": (
+                      r"(?:closed|completed|consummated)"
+                      r"[^.;]{0,65}$"
+                  )
+              }
+
+              roles = []
+
+              for role, pattern in patterns.items():
+
+                  if (
+                      role.startswith("SPLIT_")
+                      and kind != "REVERSE_SPLIT"
+                  ):
+                      continue
+
+                  if (
+                      role.startswith(("ISSUANCE_", "OFFERING_"))
+                      and kind != "SHARE_ISSUANCE"
+                  ):
+                      continue
+
+                  if re.search(pattern, left):
+                      roles.append(role)
+
+              if not roles:
+                  if kind == "REVERSE_SPLIT":
+                      if re.match(
+                          r"[, ]*(?:the company )?"
+                          r"(?:effected|implemented)",
+                          right
+                      ):
+                          roles.append(
+                              "SPLIT_EFFECTIVE_DATE_CANDIDATE"
+                          )
+
+                  if kind == "SHARE_ISSUANCE":
+                      if re.match(
+                          r"[, ]*(?:the company )?"
+                          r"(?:issued|sold|delivered)",
+                          right
+                      ):
+                          roles.append(
+                              "ISSUANCE_DATE_CANDIDATE"
+                          )
+
+              roles = sorted(set(roles))
+
+              if len(roles) > 1:
+                  return "DATE_ROLE_CONFLICT"
+
+              if roles:
+                  return roles[0]
+
+              return "UNASSIGNED_CONTEXT_DATE"
+
+          def analyze_event(event, as_of):
+              text = normalize(event.get("evidence"))
+              kind = event.get("event_type")
+              category = event.get("classification")
+
+              filing_date = parse_date(
+                  event.get("filing_date")
+              )
+
+              date_items = extract_dates(text)
+              date_evidence = []
+
+              for item in date_items:
+                  role = classify_date_role(
+                      text, item, kind
+                  )
+
+                  date_evidence.append({
+                      "date": item["date"],
+                      "raw": item["raw"],
+                      "role": role,
+                      "verified": False
+                  })
+
+              execution_roles = {
+                  "SPLIT_EFFECTIVE_DATE_CANDIDATE",
+                  "ISSUANCE_DATE_CANDIDATE",
+                  "OFFERING_CLOSING_DATE_CANDIDATE"
+              }
+
+              execution_dates = sorted({
+                  item["date"]
+                  for item in date_evidence
+                  if item["role"] in execution_roles
+              })
+
+              unique_dates = sorted({
+                  item["date"]
+                  for item in date_evidence
+              })
+
+              role_conflict = any(
+                  item["role"] == "DATE_ROLE_CONFLICT"
+                  for item in date_evidence
+              )
+
+              candidate_date = None
+              blockers = []
+
+              if category not in EXECUTION_CATEGORIES:
+                  status = "NON_EXECUTION_CONTEXT"
+
+              elif not filing_date:
+                  status = "FILING_DATE_MISSING"
+
+              elif role_conflict or len(execution_dates) > 1:
+                  status = "EVENT_DATE_CONFLICT"
+
+              elif not execution_dates:
+                  status = "EXECUTION_DATE_NOT_FOUND"
+
+              elif len(unique_dates) > 1:
+                  status = "MULTIPLE_CONTEXT_DATES_REVIEW"
+
+              elif execution_dates[0] > as_of:
+                  status = "FUTURE_EVENT_DATE_REVIEW"
+
+              elif execution_dates[0] > filing_date:
+                  status = "EVENT_AFTER_FILING_REVIEW"
+
+              elif not event.get("accession"):
+                  status = "SOURCE_ACCESSION_MISSING"
+
+              elif not event.get("source_url"):
+                  status = "SOURCE_URL_MISSING"
+
+              elif not event.get("document_sha256"):
+                  status = "SOURCE_HASH_MISSING"
+
+              else:
+                  status = "DATED_EXECUTION_CANDIDATE"
+                  candidate_date = execution_dates[0]
+
+              if status != "DATED_EXECUTION_CANDIDATE":
+                  blockers.append(status)
+
+              ratios = (
+                  extract_ratios(text)
+                  if kind == "REVERSE_SPLIT"
+                  else []
+              )
+
+              quantities = (
+                  extract_share_quantities(text)
+                  if kind == "SHARE_ISSUANCE"
+                  else []
+              )
+
+              if len(ratios) > 1:
+                  blockers.append("SPLIT_RATIO_CONFLICT")
+
+              if len(quantities) > 1:
+                  blockers.append("SHARE_QUANTITY_CONFLICT")
+
+              if (
+                  category == "SPLIT_EXECUTION_CANDIDATE"
+                  and not ratios
+              ):
+                  blockers.append("SPLIT_RATIO_MISSING")
+
+              if (
+                  category == "ISSUANCE_EXECUTION_CANDIDATE"
+                  and not quantities
+              ):
+                  blockers.append("SHARE_QUANTITY_MISSING")
+
+              enriched = dict(event)
+
+              enriched.update({
+                  "date_intelligence_status": status,
+                  "normalized_filing_date": filing_date,
+                  "context_dates": unique_dates,
+                  "date_evidence": date_evidence,
+                  "execution_date_candidates": execution_dates,
+                  "event_date_candidate": candidate_date,
+                  "event_date_verified": False,
+                  "execution_verified": False,
+                  "split_ratio_candidates": ratios,
+                  "share_quantity_candidates": quantities,
+                  "review_blockers": blockers,
+                  "capital_adjustment_applied": False,
+                  "full_document_review_required": True
+              })
+
+              return enriched
+
+          def event_signature(event):
+              date = event.get("event_date_candidate")
+
+              if not date:
+                  return None
+
+              kind = event.get("event_type")
+
+              if kind == "REVERSE_SPLIT":
+                  values = event.get(
+                      "split_ratio_candidates", []
+                  )
+              else:
+                  values = event.get(
+                      "share_quantity_candidates", []
+                  )
+
+              if len(values) != 1:
+                  return None
+
+              return (
+                  event["symbol"],
+                  kind,
+                  date,
+                  str(values[0])
+              )
+
+          def associate_candidates(events):
+              groups = {}
+
+              for event in events:
+                  if event.get("review_blockers"):
+                      continue
+
+                  signature = event_signature(event)
+
+                  if not signature:
+                      continue
+
+                  groups.setdefault(
+                      signature, []
+                  ).append(event)
+
+              output = []
+
+              for key, items in sorted(groups.items()):
+                  accessions = sorted({
+                      x["accession"]
+                      for x in items
+                      if x.get("accession")
+                  })
+
+                  sources = sorted({
+                      x["source_url"]
+                      for x in items
+                      if x.get("source_url")
+                  })
+
+                  output.append({
+                      "symbol": key[0],
+                      "event_type": key[1],
+                      "event_date_candidate": key[2],
+                      "event_value_candidate": key[3],
+                      "context_count": len(items),
+                      "unique_accessions": accessions,
+                      "source_urls": sources,
+                      "association_status":
+                          "POSSIBLE_SAME_EVENT_REVIEW",
+                      "independent_confirmation": False,
+                      "execution_verified": False,
+                      "event_date_verified": False,
+                      "capital_adjustment_applied": False
+                  })
+
+              return output
+
+          def run_self_tests():
+              passed = 0
+
+              date_cases = [
+                  ("November 13, 2026", "2026-11-13"),
+                  ("Nov. 13, 2026", "2026-11-13"),
+                  ("2026-11-13", "2026-11-13"),
+                  ("13 November 2026", "2026-11-13"),
+                  ("November 13th, 2026", "2026-11-13"),
+                  ("February 30, 2026", None),
+                  ("", None)
+              ]
+
+              for raw, expected in date_cases:
+                  assert parse_date(raw) == expected
+                  passed += 1
+
+              assert extract_ratios(
+                  "1-for-20 reverse stock split"
+              ) == ["1:20"]
+              passed += 1
+
+              assert extract_ratios(
+                  "1-for-10 and 1-for-20"
+              ) == ["1:10", "1:20"]
+              passed += 1
+
+              assert extract_share_quantities(
+                  "The company issued 500,000 common shares."
+              ) == [500000]
+              passed += 1
+
+              assert extract_share_quantities(
+                  "The company issued a press release."
+              ) == []
+              passed += 1
+
+              base = {
+                  "symbol": "TEST",
+                  "event_type": "REVERSE_SPLIT",
+                  "classification":
+                      "SPLIT_EXECUTION_CANDIDATE",
+                  "filing_date": "2026-11-15",
+                  "accession": "TEST-ACCESSION",
+                  "source_url": "https://example.com",
+                  "document_sha256": "test-hash",
+                  "evidence":
+                      "The 1-for-20 reverse stock split "
+                      "became effective on November 13, 2026."
+              }
+
+              result = analyze_event(
+                  base, "2026-12-14"
+              )
+
+              assert result["event_date_candidate"] == (
+                  "2026-11-13"
+              )
+              assert result["execution_verified"] is False
+              passed += 1
+
+              missing = dict(base)
+              missing["evidence"] = (
+                  "The reverse stock split became effective."
+              )
+
+              assert analyze_event(
+                  missing, "2026-12-14"
+              )["event_date_candidate"] is None
+              passed += 1
+
+              future = dict(base)
+              future["evidence"] = (
+                  "The reverse stock split became effective "
+                  "on December 30, 2026."
+              )
+
+              assert analyze_event(
+                  future, "2026-12-14"
+              )["date_intelligence_status"] == (
+                  "FUTURE_EVENT_DATE_REVIEW"
+              )
+              passed += 1
+
+              conflict = dict(base)
+              conflict["evidence"] = (
+                  "The reverse stock split became effective "
+                  "on November 12, 2026. "
+                  "The reverse stock split became effective "
+                  "on November 13, 2026."
+              )
+
+              assert analyze_event(
+                  conflict, "2026-12-14"
+              )["event_date_candidate"] is None
+              passed += 1
+
+              proposed = dict(base)
+              proposed["classification"] = (
+                  "POTENTIAL_SPLIT_CONTEXT"
+              )
+
+              assert analyze_event(
+                  proposed, "2026-12-14"
+              )["event_date_candidate"] is None
+              passed += 1
+
+              groups = associate_candidates(
+                  [result, result]
+              )
+
+              assert len(groups) == 1
+              assert groups[0]["context_count"] == 2
+              assert len(groups[0]["unique_accessions"]) == 1
+              assert groups[0]["execution_verified"] is False
+              passed += 1
+
+              return passed
+
+          def main():
+              tests = run_self_tests()
+
+              if not SOURCE.is_file():
+                  raise SystemExit(
+                      "V193_SOURCE_REPORT_NOT_FOUND"
+                  )
+
+              raw = SOURCE.read_bytes()
+              data = json.loads(raw)
+
+              previous = data["summary"]
+              results = data["results"]
+              timeline = data["preliminary_timeline"]
+
+              if previous.get("version") != (
+                  "CAPITAL-INTELLIGENCE-V1.9.3"
+              ):
+                  raise SystemExit(
+                      "INHERITED_VERSION_MISMATCH"
+                  )
+
+              if previous.get("test_passed") is not True:
+                  raise SystemExit(
+                      "INHERITED_TEST_NOT_PASSED"
+                  )
+
+              if len(results) != 18:
+                  raise SystemExit(
+                      "INHERITED_SYMBOL_COUNT_MISMATCH"
+                  )
+
+              if len({
+                  r["symbol"] for r in results
+              }) != len(results):
+                  raise SystemExit(
+                      "DUPLICATE_SYMBOLS"
+                  )
+
+              as_of = datetime.now(
+                  timezone.utc
+              ).date().isoformat()
+
+              enriched = []
+              statuses = Counter()
+              date_roles = Counter()
+              category_counts = Counter()
+              symbol_counts = Counter()
+
+              for event in timeline:
+                  item = analyze_event(event, as_of)
+
+                  enriched.append(item)
+
+                  statuses[
+                      item["date_intelligence_status"]
+                  ] += 1
+
+                  category_counts[
+                      item["classification"]
+                  ] += 1
+
+                  symbol_counts[item["symbol"]] += 1
+
+                  for date in item["date_evidence"]:
+                      date_roles[date["role"]] += 1
+
+              associations = associate_candidates(
+                  enriched
+              )
+
+              dated_candidates = [
+                  item for item in enriched
+                  if item.get("event_date_candidate")
+              ]
+
+              dated_candidates.sort(
+                  key=lambda x: (
+                      x["symbol"],
+                      x["event_date_candidate"],
+                      x.get("accession") or ""
+                  )
+              )
+
+              candidates = previous.get(
+                  "preliminary_candidates", []
+              )
+
+              inherited_symbols = {
+                  r["symbol"] for r in results
+              }
+
+              coverage_ok = (
+                  len(enriched) == len(timeline)
+                  and len(timeline) == 4480
+                  and previous.get(
+                      "documents_reviewed"
+                  ) == 428
+                  and previous.get(
+                      "document_errors"
+                  ) == 0
+                  and previous.get(
+                      "effect_documents_preserved"
+                  ) == 27
+                  and previous.get(
+                      "inherited_coverage_preserved"
+                  ) is True
+                  and set(symbol_counts) == inherited_symbols
+                  and len(candidates) == 6
+              )
+
+              integrity_ok = (
+                  sum(statuses.values()) == len(timeline)
+                  and dict(category_counts) == previous.get(
+                      "classification_counts"
+                  )
+              )
+
+              protection_ok = (
+                  all(
+                      item["execution_verified"] is False
+                      and item["event_date_verified"] is False
+                      and item["capital_adjustment_applied"] is False
+                      for item in enriched
+                  )
+                  and all(
+                      item.get("verified") is False
+                      for item in candidates
+                  )
+                  and all(
+                      item["execution_verified"] is False
+                      for item in associations
+                  )
+              )
+
+              test_passed = (
+                  coverage_ok
+                  and integrity_ok
+                  and protection_ok
+                  and tests == 17
+              )
+
+              diagnostic = {
+                  "version": VERSION,
+                  "checked_at": datetime.now(
+                      timezone.utc
+                  ).isoformat(),
+                  "test_scope":
+                      "OFFLINE_EVENT_DATE_AND_ASSOCIATION",
+                  "inherited_version":
+                      "CAPITAL-INTELLIGENCE-V1.9.3",
+                  "inherited_run_id":
+                      os.environ.get("INHERITED_RUN_ID"),
+                  "source_sha256":
+                      hashlib.sha256(raw).hexdigest(),
+                  "previous_version_preserved": True,
+                  "symbols_tested": len(results),
+                  "documents_inherited": previous.get(
+                      "documents_reviewed"
+                  ),
+                  "document_errors": previous.get(
+                      "document_errors"
+                  ),
+                  "effect_documents_preserved": previous.get(
+                      "effect_documents_preserved"
+                  ),
+                  "self_tests_passed": tests,
+                  "total_evidence_items": len(enriched),
+                  "classification_counts":
+                      dict(category_counts),
+                  "date_intelligence_counts":
+                      dict(statuses),
+                  "date_role_counts": dict(date_roles),
+                  "dated_execution_candidates":
+                      len(dated_candidates),
+                  "possible_event_associations":
+                      len(associations),
+                  "association_is_not_confirmation": True,
+                  "date_candidate_is_not_verified": True,
+                  "filing_date_used_as_execution_date": False,
+                  "strict_date_conflict_protection": True,
+                  "market_cap_limit_usd": MARKET_CAP_LIMIT,
+                  "preliminary_candidates": candidates,
+                  "market_data_refreshed": False,
+                  "full_document_review_completed": False,
+                  "timeline_event_dates_verified": False,
+                  "reverse_split_verified": False,
+                  "share_issuance_verified": False,
+                  "share_recovery_verified": False,
+                  "common_stock_verified": False,
+                  "market_cap_independently_verified": False,
+                  "automatic_split_adjustment_applied": False,
+                  "automatic_issuance_adjustment_applied": False,
+                  "missing_is_not_zero": True,
+                  "final_verified_matches": 0,
+                  "inherited_coverage_preserved": coverage_ok,
+                  "classification_integrity_ok": integrity_ok,
+                  "capital_protection_ok": protection_ok,
+                  "test_passed": test_passed
+              }
+
+              OUTPUT.write_text(
+                  json.dumps({
+                      "summary": diagnostic,
+                      "results": results,
+                      "preliminary_timeline": enriched,
+                      "dated_execution_candidates":
+                          dated_candidates,
+                      "possible_event_associations":
+                          associations
+                  }, indent=2, ensure_ascii=False),
+                  encoding="utf-8"
+              )
+
+              DIAGNOSTIC.write_text(
+                  json.dumps(
+                      diagnostic,
+                      indent=2,
+                      ensure_ascii=False
+                  ),
+                  encoding="utf-8"
+              )
+
+              print("=" * 60)
+              print("FINAL V1.9.4 COMPACT DIAGNOSTIC")
+              print("=" * 60)
+              print(json.dumps(diagnostic, indent=2))
+              print("=" * 60)
+
+              if not test_passed:
+                  raise SystemExit(
+                      "V194_TIMELINE_TEST_FAILED"
+                  )
+
+              print("V1.9.4 TIMELINE TEST PASSED")
+              print("CAPITAL VERIFICATION NOT RELAXED")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+          python3 -m py_compile capital-engine-v194.py
+
+      - name: Capital Timeline Intelligence V1.9.4
+        env:
+          INHERITED_RUN_ID: ${{ inputs.inherited_run_id }}
+        run: python3 -u capital-engine-v194.py
+
+      - name: Compact Diagnostic Report
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          path = Path("capital-diagnostic-v194.json")
+
+          if not path.is_file():
+              raise SystemExit("V194_REPORT_NOT_FOUND")
+
+          output = path.read_text(encoding="utf-8")
+
+          print("=" * 60)
+          print("FINAL V1.9.4 COMPACT DIAGNOSTIC")
+          print("=" * 60)
+          print(output)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as file:
+              file.write(
+                  "## Capital Intelligence V1.9.4\n"
+                  "```json\n" + output + "\n```\n"
+              )
+          PY
+
+      - name: Upload Capital Intelligence V1.9.4 Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v194-report
+          path: |
+            capital-intelligence-v194.json
+            capital-diagnostic-v194.json
+            capital-engine-v194.py
+          if-no-files-found: warn
+          retention-days: 90
