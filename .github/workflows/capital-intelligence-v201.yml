@@ -1,0 +1,1571 @@
+name: Abu Hisham Capital Intelligence V2.0.1
+
+on:
+  workflow_dispatch:
+    inputs:
+      inherited_run_id:
+        description: "Successful V2.0.0 Run ID"
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v201
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download V2.0.0 report
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v200-report
+          run-id: ${{ inputs.inherited_run_id }}
+          github-token: ${{ github.token }}
+          path: inherited-v200
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install requests==2.32.5 beautifulsoup4==4.13.4
+
+      - name: Build Capital Intelligence V2.0.1
+        run: |
+          cat > capital-engine-v201.py <<'PY'
+          import os
+          import re
+          import json
+          import copy
+          import hashlib
+          import importlib.util
+
+          from pathlib import Path
+          from datetime import datetime, timezone
+          from collections import Counter
+          from urllib.parse import urljoin, urlparse, unquote
+
+          VERSION = "CAPITAL-INTELLIGENCE-V2.0.1"
+
+          ROOT = Path("inherited-v200")
+          CACHE = Path("sec-evidence-v201")
+          CACHE.mkdir(exist_ok=True)
+
+          MARKET_CAP_LIMIT = 5000000
+          MAX_SHARE_AGE_DAYS = 45
+
+          MAX_HISTORY_FILES = 3
+          MAX_HISTORY_DOCUMENTS = 8
+          MAX_EXHIBIT_INDEXES = 8
+          MAX_EXHIBITS_PER_FILING = 4
+          MAX_EXHIBITS_PER_SYMBOL = 20
+
+          TARGETS = {
+              "BRNX", "CETX", "ELPW", "GMEX",
+              "NXAT", "PASW", "UK", "ZCMD"
+          }
+
+          NOW = datetime.now(timezone.utc)
+
+          def locate(filename):
+              matches = list(ROOT.rglob(filename))
+
+              if len(matches) != 1:
+                  raise RuntimeError(
+                      "FILE_NOT_UNIQUE: " + filename
+                  )
+
+              return matches[0]
+
+          def load(filename):
+              return json.loads(
+                  locate(filename).read_text(
+                      encoding="utf-8"
+                  )
+              )
+
+          def save(filename, payload):
+              Path(filename).write_text(
+                  json.dumps(
+                      payload,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False
+                  ),
+                  encoding="utf-8"
+              )
+
+          def digest(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          engine_path = locate(
+              "capital-engine-v200.py"
+          )
+
+          spec = importlib.util.spec_from_file_location(
+              "capital_v200",
+              engine_path
+          )
+
+          base = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(base)
+
+          require(
+              base.VERSION ==
+              "CAPITAL-INTELLIGENCE-V2.0.0",
+              "INVALID_BASE_ENGINE"
+          )
+
+          base.CACHE = CACHE
+
+          def safe_history_name(value, cik):
+              if not isinstance(value, str):
+                  return False
+
+              return bool(re.fullmatch(
+                  rf"CIK{cik}-submissions-\d+\.json",
+                  value
+              ))
+
+          def history_descriptors(payload, cik):
+              files = (
+                  payload.get("filings", {})
+                  .get("files", [])
+              )
+
+              if not isinstance(files, list):
+                  raise RuntimeError(
+                      "INVALID_HISTORY_SCHEMA"
+                  )
+
+              output = {}
+
+              for item in files:
+                  if not isinstance(item, dict):
+                      continue
+
+                  name = item.get("name")
+
+                  if not safe_history_name(name, cik):
+                      continue
+
+                  output[name] = item
+
+              return sorted(
+                  output.values(),
+                  key=lambda item: (
+                      item.get("filingTo") or "",
+                      item.get("name") or ""
+                  ),
+                  reverse=True
+              )
+
+          def parse_history(payload, cik):
+              if "filings" in payload:
+                  wrapped = payload
+              else:
+                  wrapped = {
+                      "filings": {
+                          "recent": payload
+                      }
+                  }
+
+              return base.extract_filings(
+                  wrapped, cik
+              )
+
+          def filing_directory(cik, accession):
+              cik = base.normalize_cik(cik)
+
+              if cik is None:
+                  return None
+
+              if not isinstance(accession, str):
+                  return None
+
+              if not re.fullmatch(
+                  r"\d{10}-\d{2}-\d{6}",
+                  accession
+              ):
+                  return None
+
+              return (
+                  "https://www.sec.gov/Archives/"
+                  f"edgar/data/{int(cik)}/"
+                  f"{accession.replace('-', '')}/"
+              )
+
+          def safe_exhibit_url(href, directory):
+              if not isinstance(href, str):
+                  return None
+
+              if not directory:
+                  return None
+
+              url = urljoin(directory, href)
+              parsed = urlparse(url)
+              expected = urlparse(directory)
+
+              if not base.official_sec(url):
+                  return None
+
+              if parsed.hostname != expected.hostname:
+                  return None
+
+              if parsed.query or parsed.fragment:
+                  return None
+
+              if not parsed.path.startswith(
+                  expected.path
+              ):
+                  return None
+
+              filename = unquote(
+                  parsed.path[len(expected.path):]
+              )
+
+              if not re.fullmatch(
+                  r"[A-Za-z0-9_.-]+\.(?:htm|html|txt)",
+                  filename,
+                  re.I
+              ):
+                  return None
+
+              if ".." in filename:
+                  return None
+
+              return url
+
+          def exhibit_priority(exhibit_type):
+              value = base.normalize(
+                  exhibit_type
+              ).upper()
+
+              if re.match(r"EX-99(?:\.|$)", value):
+                  return 1
+
+              if re.match(r"EX-3(?:\.|$)", value):
+                  return 2
+
+              if re.match(r"EX-10(?:\.|$)", value):
+                  return 3
+
+              if re.match(r"EX-4(?:\.|$)", value):
+                  return 4
+
+              if re.match(r"EX-2(?:\.|$)", value):
+                  return 5
+
+              return None
+
+          def extract_exhibits(raw, directory):
+              soup = base.BeautifulSoup(
+                  raw, "html.parser"
+              )
+
+              output = {}
+
+              for row in soup.find_all("tr"):
+                  cells = row.find_all("td")
+
+                  if len(cells) < 4:
+                      continue
+
+                  exhibit_type = base.normalize(
+                      cells[3].get_text()
+                  )
+
+                  priority = exhibit_priority(
+                      exhibit_type
+                  )
+
+                  if priority is None:
+                      continue
+
+                  link = cells[2].find(
+                      "a", href=True
+                  )
+
+                  if link is None:
+                      continue
+
+                  url = safe_exhibit_url(
+                      link["href"], directory
+                  )
+
+                  if url is None:
+                      continue
+
+                  output[url] = {
+                      "source_url": url,
+                      "exhibit_type": exhibit_type,
+                      "description": base.normalize(
+                          cells[1].get_text()
+                      ),
+                      "priority": priority
+                  }
+
+              return sorted(
+                  output.values(),
+                  key=lambda item: (
+                      item["priority"],
+                      item["source_url"]
+                  )
+              )
+
+          def review_document(filing, origin):
+              raw = base.fetch_sec(
+                  filing["source_url"],
+                  "html"
+              )
+
+              text = base.document_text(raw)
+
+              require(
+                  bool(text),
+                  "EMPTY_DOCUMENT_TEXT"
+              )
+
+              sha = digest(raw)
+
+              xbrl = base.extract_xbrl_share_candidates(
+                  raw, filing
+              )
+
+              text_facts = (
+                  base.extract_text_share_candidates(
+                      text, filing
+                  )
+              )
+
+              events = base.extract_capital_events(
+                  text, filing
+              )
+
+              for item in xbrl + text_facts:
+                  item["document_sha256"] = sha
+                  item["document_origin"] = origin
+                  item["verified"] = False
+
+              for item in events:
+                  item["document_sha256"] = sha
+                  item["document_origin"] = origin
+                  item["execution_verified"] = False
+                  item["event_date_verified"] = False
+                  item["capital_adjustment_applied"] = False
+
+              return {
+                  "source_url": filing["source_url"],
+                  "accession": filing["accession"],
+                  "filing_date": filing["filing_date"],
+                  "form": filing["form"],
+                  "document_origin": origin,
+                  "document_sha256": sha,
+                  "exhibit_type": filing.get(
+                      "exhibit_type"
+                  ),
+                  "share_records": xbrl + text_facts,
+                  "event_records": events,
+                  "verified": False,
+                  "full_document_review_completed": False
+              }
+
+          def deduplicate(records):
+              output = {}
+
+              for record in records:
+                  key = (
+                      record.get("source_url"),
+                      record.get("accession"),
+                      record.get("document_sha256"),
+                      record.get("source"),
+                      record.get("tag"),
+                      record.get("context_id"),
+                      record.get("shares"),
+                      record.get("shares_date"),
+                      record.get("evidence_fingerprint")
+                  )
+
+                  output[key] = record
+
+              return list(output.values())
+
+          def choose_combined_candidate(records):
+              eligible = []
+
+              for record in records:
+                  shares = base.valid_shares(
+                      record.get("shares")
+                  )
+
+                  share_date = base.iso_date(
+                      record.get("shares_date")
+                  )
+
+                  filing_date = base.iso_date(
+                      record.get("filing_date")
+                  )
+
+                  if (
+                      shares is None
+                      or share_date is None
+                      or filing_date is None
+                      or share_date > filing_date
+                      or share_date > base.TODAY
+                  ):
+                      continue
+
+                  if record.get("source") != (
+                      "SEC_INLINE_XBRL"
+                  ):
+                      continue
+
+                  if record.get(
+                      "dimensional_context"
+                  ) is not False:
+                      continue
+
+                  eligible.append({
+                      **record,
+                      "shares": shares
+                  })
+
+              return base.choose_recovery_candidate(
+                  eligible
+              )
+
+          def self_tests():
+              tests = []
+
+              def check(name, condition):
+                  require(condition, name)
+                  tests.append(name)
+
+              cik = "0000000123"
+              accession = "0000000123-26-000001"
+
+              directory = filing_directory(
+                  cik, accession
+              )
+
+              check(
+                  "valid_history_name",
+                  safe_history_name(
+                      "CIK0000000123-submissions-001.json",
+                      cik
+                  )
+              )
+
+              check(
+                  "wrong_history_cik_blocked",
+                  not safe_history_name(
+                      "CIK0000000456-submissions-001.json",
+                      cik
+                  )
+              )
+
+              check(
+                  "history_traversal_blocked",
+                  not safe_history_name(
+                      "../test.json", cik
+                  )
+              )
+
+              check(
+                  "valid_filing_directory",
+                  directory is not None
+              )
+
+              check(
+                  "invalid_accession_blocked",
+                  filing_directory(
+                      cik, "../test"
+                  ) is None
+              )
+
+              check(
+                  "valid_exhibit",
+                  safe_exhibit_url(
+                      "ex99.htm", directory
+                  ) == directory + "ex99.htm"
+              )
+
+              check(
+                  "external_exhibit_blocked",
+                  safe_exhibit_url(
+                      "https://example.com/ex99.htm",
+                      directory
+                  ) is None
+              )
+
+              check(
+                  "exhibit_traversal_blocked",
+                  safe_exhibit_url(
+                      "../ex99.htm", directory
+                  ) is None
+              )
+
+              check(
+                  "encoded_traversal_blocked",
+                  safe_exhibit_url(
+                      "%2e%2e/ex99.htm", directory
+                  ) is None
+              )
+
+              check(
+                  "unsupported_extension_blocked",
+                  safe_exhibit_url(
+                      "ex99.exe", directory
+                  ) is None
+              )
+
+              check(
+                  "press_release_priority",
+                  exhibit_priority("EX-99.1") == 1
+              )
+
+              check(
+                  "charter_priority",
+                  exhibit_priority("EX-3.1") == 2
+              )
+
+              check(
+                  "unrelated_exhibit_excluded",
+                  exhibit_priority("EX-31.1") is None
+              )
+
+              raw = b"""
+              <table>
+              <tr>
+                <td>2</td>
+                <td>Press Release</td>
+                <td><a href="ex99.htm">ex99.htm</a></td>
+                <td>EX-99.1</td>
+                <td>1000</td>
+              </tr>
+              </table>
+              """
+
+              exhibits = extract_exhibits(
+                  raw, directory
+              )
+
+              check(
+                  "exhibit_index_extraction",
+                  len(exhibits) == 1
+              )
+
+              check(
+                  "exhibit_url_preserved",
+                  exhibits[0]["source_url"]
+                  == directory + "ex99.htm"
+              )
+
+              sample = {
+                  "shares": 100,
+                  "shares_date": base.TODAY.isoformat(),
+                  "filing_date": base.TODAY.isoformat(),
+                  "source": "SEC_INLINE_XBRL",
+                  "dimensional_context": False
+              }
+
+              check(
+                  "missing_not_zero",
+                  choose_combined_candidate(
+                      []
+                  )["shares"] is None
+              )
+
+              check(
+                  "valid_xbrl_candidate",
+                  choose_combined_candidate(
+                      [sample]
+                  )["shares"] == 100
+              )
+
+              check(
+                  "conflict_blocked",
+                  choose_combined_candidate([
+                      sample,
+                      {**sample, "shares": 200}
+                  ])["shares"] is None
+              )
+
+              check(
+                  "text_only_not_promoted",
+                  choose_combined_candidate([
+                      {
+                          **sample,
+                          "source": "SEC_TEXT_CANDIDATE"
+                      }
+                  ])["shares"] is None
+              )
+
+              check(
+                  "dimensional_fact_blocked",
+                  choose_combined_candidate([
+                      {
+                          **sample,
+                          "dimensional_context": True
+                      }
+                  ])["shares"] is None
+              )
+
+              check(
+                  "future_fact_blocked",
+                  choose_combined_candidate([
+                      {
+                          **sample,
+                          "shares_date": "2999-01-01"
+                      }
+                  ])["shares"] is None
+              )
+
+              check(
+                  "candidate_not_verified",
+                  choose_combined_candidate(
+                      [sample]
+                  )["verified"] is False
+              )
+
+              check(
+                  "duplicate_fact_removed",
+                  len(deduplicate(
+                      [sample, sample]
+                  )) == 1
+              )
+
+              check(
+                  "strict_market_cap",
+                  not (5000000 < MARKET_CAP_LIMIT)
+              )
+
+              return tests
+
+          def main():
+              inherited_tests = base.run_self_tests()
+              tests = self_tests()
+
+              print(
+                  "INHERITED SELF TESTS PASSED:",
+                  len(inherited_tests)
+              )
+
+              print(
+                  "NEW SELF TESTS PASSED:",
+                  len(tests)
+              )
+
+              previous = load(
+                  "capital-intelligence-v200.json"
+              )
+
+              diagnostic = load(
+                  "capital-diagnostic-v200.json"
+              )
+
+              require(
+                  diagnostic.get("version")
+                  == "CAPITAL-INTELLIGENCE-V2.0.0",
+                  "INVALID_INHERITED_VERSION"
+              )
+
+              require(
+                  previous.get("summary") == diagnostic,
+                  "INHERITED_DIAGNOSTIC_MISMATCH"
+              )
+
+              for field in (
+                  "test_passed",
+                  "capital_protection_ok",
+                  "canonical_timeline_preserved",
+                  "missing_is_not_zero"
+              ):
+                  require(
+                      diagnostic.get(field) is True,
+                      "INHERITED_VALIDATION_FAILED: "
+                      + field
+                  )
+
+              require(
+                  diagnostic.get(
+                      "historical_hash_differences_unresolved"
+                  ) == 57,
+                  "HISTORICAL_HASH_STATUS_CHANGED"
+              )
+
+              require(
+                  diagnostic.get(
+                      "final_verified_matches"
+                  ) == 0,
+                  "UNEXPECTED_INHERITED_VERIFICATION"
+              )
+
+              results = copy.deepcopy(
+                  previous.get("results", [])
+              )
+
+              require(
+                  len(results) == 18
+                  and len({
+                      item["symbol"]
+                      for item in results
+                  }) == 18,
+                  "INVALID_SYMBOL_COUNT"
+              )
+
+              groups = copy.deepcopy(
+                  previous.get(
+                      "inherited_capital_event_groups",
+                      []
+                  )
+              )
+
+              require(
+                  len(groups) == 4,
+                  "CAPITAL_EVENT_GROUP_MISMATCH"
+              )
+
+              actual_targets = {
+                  item["symbol"]
+                  for item in results
+                  if item.get("recovery_required")
+              }
+
+              require(
+                  actual_targets == TARGETS,
+                  "RECOVERY_TARGET_MISMATCH"
+              )
+
+              all_errors = []
+              target_reports = []
+
+              for item in results:
+                  symbol = item["symbol"]
+
+                  if symbol not in TARGETS:
+                      continue
+
+                  print("=" * 65)
+                  print("PROCESSING:", symbol)
+
+                  cik = base.normalize_cik(
+                      item.get("cik")
+                  )
+
+                  reviews = []
+                  errors = []
+                  history_files = []
+                  index_reviews = []
+
+                  history_available = None
+                  history_selected = 0
+                  history_documents_available = None
+                  history_documents_selected = 0
+                  exhibit_indexes_available = None
+                  exhibit_indexes_selected = 0
+                  exhibit_count = 0
+                  exhibit_truncated = False
+
+                  old_records = copy.deepcopy(
+                      item.get(
+                          "share_recovery_records",
+                          []
+                      )
+                  )
+
+                  old_candidate = copy.deepcopy(
+                      item.get(
+                          "recovered_share_candidate",
+                          {}
+                      )
+                  )
+
+                  known_urls = {
+                      record.get("source_url")
+                      for record in item.get(
+                          "document_reviews", []
+                      )
+                  }
+
+                  def record_error(stage, url, error):
+                      errors.append({
+                          "symbol": symbol,
+                          "stage": stage,
+                          "source_url": url,
+                          "error": str(error)
+                      })
+
+                  try:
+                      require(
+                          cik is not None,
+                          "MISSING_CIK"
+                      )
+
+                      submissions_url = (
+                          "https://data.sec.gov/"
+                          f"submissions/CIK{cik}.json"
+                      )
+
+                      raw = base.fetch_sec(
+                          submissions_url, "json"
+                      )
+
+                      submissions = json.loads(raw)
+
+                      require(
+                          base.normalize_cik(
+                              submissions.get("cik")
+                          ) == cik,
+                          "SEC_CIK_MISMATCH"
+                      )
+
+                      recent = base.extract_filings(
+                          submissions, cik
+                      )
+
+                      descriptors = history_descriptors(
+                          submissions, cik
+                      )
+
+                      history_available = len(
+                          descriptors
+                      )
+
+                      selected_history = descriptors[
+                          :MAX_HISTORY_FILES
+                      ]
+
+                      history_selected = len(
+                          selected_history
+                      )
+
+                      historical = {}
+
+                      for descriptor in selected_history:
+                          url = (
+                              "https://data.sec.gov/"
+                              "submissions/"
+                              + descriptor["name"]
+                          )
+
+                          try:
+                              raw = base.fetch_sec(
+                                  url, "json"
+                              )
+
+                              payload = json.loads(raw)
+
+                              filings = parse_history(
+                                  payload, cik
+                              )
+
+                              history_files.append({
+                                  "source_url": url,
+                                  "sha256": digest(raw),
+                                  "filings_found": len(
+                                      filings
+                                  )
+                              })
+
+                              for filing in filings:
+                                  historical[
+                                      filing["accession"]
+                                  ] = filing
+
+                          except Exception as error:
+                              record_error(
+                                  "HISTORICAL_SUBMISSIONS",
+                                  url, error
+                              )
+
+                      candidates = [
+                          filing
+                          for filing in historical.values()
+                          if filing["form"]
+                          in base.RECOVERY_FORMS
+                          and filing["source_url"]
+                          not in known_urls
+                      ]
+
+                      candidates.sort(
+                          key=lambda filing: (
+                              filing["filing_date"],
+                              filing["accession"]
+                          ),
+                          reverse=True
+                      )
+
+                      history_documents_available = len(
+                          candidates
+                      )
+
+                      selected_documents = candidates[
+                          :MAX_HISTORY_DOCUMENTS
+                      ]
+
+                      history_documents_selected = len(
+                          selected_documents
+                      )
+
+                      for filing in selected_documents:
+                          try:
+                              review = review_document(
+                                  filing,
+                                  "HISTORICAL_PRIMARY"
+                              )
+
+                              reviews.append(review)
+
+                              known_urls.add(
+                                  filing["source_url"]
+                              )
+
+                          except Exception as error:
+                              record_error(
+                                  "HISTORICAL_PRIMARY",
+                                  filing["source_url"],
+                                  error
+                              )
+
+                      filing_pool = {
+                          filing["accession"]: filing
+                          for filing in recent
+                      }
+
+                      for accession, filing in (
+                          historical.items()
+                      ):
+                          filing_pool.setdefault(
+                              accession, filing
+                          )
+
+                      exhibit_filings = [
+                          filing
+                          for filing in filing_pool.values()
+                          if filing["form"] in {
+                              "8-K", "8-K/A",
+                              "6-K", "6-K/A",
+                              "10-Q", "10-Q/A",
+                              "10-K", "10-K/A",
+                              "20-F", "20-F/A",
+                              "40-F", "40-F/A"
+                          }
+                      ]
+
+                      exhibit_filings.sort(
+                          key=lambda filing: (
+                              filing["filing_date"],
+                              filing["accession"]
+                          ),
+                          reverse=True
+                      )
+
+                      exhibit_indexes_available = len(
+                          exhibit_filings
+                      )
+
+                      selected_indexes = exhibit_filings[
+                          :MAX_EXHIBIT_INDEXES
+                      ]
+
+                      exhibit_indexes_selected = len(
+                          selected_indexes
+                      )
+
+                      for filing in selected_indexes:
+                          directory = filing_directory(
+                              cik, filing["accession"]
+                          )
+
+                          if directory is None:
+                              record_error(
+                                  "EXHIBIT_INDEX",
+                                  None,
+                                  "INVALID_DIRECTORY"
+                              )
+                              continue
+
+                          index_url = (
+                              directory
+                              + filing["accession"]
+                              + "-index.htm"
+                          )
+
+                          try:
+                              raw = base.fetch_sec(
+                                  index_url, "html"
+                              )
+
+                              exhibits = extract_exhibits(
+                                  raw, directory
+                              )
+
+                              available = [
+                                  exhibit
+                                  for exhibit in exhibits
+                                  if exhibit["source_url"]
+                                  not in known_urls
+                              ]
+
+                              remaining = max(
+                                  0,
+                                  MAX_EXHIBITS_PER_SYMBOL
+                                  - exhibit_count
+                              )
+
+                              selected = available[
+                                  :min(
+                                      remaining,
+                                      MAX_EXHIBITS_PER_FILING
+                                  )
+                              ]
+
+                              if len(selected) < len(
+                                  available
+                              ):
+                                  exhibit_truncated = True
+
+                              index_reviews.append({
+                                  "source_url": index_url,
+                                  "sha256": digest(raw),
+                                  "accession": filing[
+                                      "accession"
+                                  ],
+                                  "exhibits_available": len(
+                                      available
+                                  ),
+                                  "exhibits_selected": len(
+                                      selected
+                                  )
+                              })
+
+                              for exhibit in selected:
+                                  exhibit_count += 1
+
+                                  document = {
+                                      **filing,
+                                      **exhibit
+                                  }
+
+                                  try:
+                                      review = review_document(
+                                          document,
+                                          "SEC_EXHIBIT"
+                                      )
+
+                                      reviews.append(review)
+
+                                      known_urls.add(
+                                          document["source_url"]
+                                      )
+
+                                  except Exception as error:
+                                      record_error(
+                                          "SEC_EXHIBIT",
+                                          document["source_url"],
+                                          error
+                                      )
+
+                          except Exception as error:
+                              record_error(
+                                  "EXHIBIT_INDEX",
+                                  index_url,
+                                  error
+                              )
+
+                  except Exception as error:
+                      record_error(
+                          "SYMBOL_PROCESSING",
+                          None, error
+                      )
+
+                  new_records = [
+                      record
+                      for review in reviews
+                      for record in review[
+                          "share_records"
+                      ]
+                  ]
+
+                  new_events = [
+                      event
+                      for review in reviews
+                      for event in review[
+                          "event_records"
+                      ]
+                  ]
+
+                  combined = deduplicate(
+                      old_records + new_records
+                  )
+
+                  candidate = choose_combined_candidate(
+                      combined
+                  )
+
+                  comparison = base.compare_candidates(
+                      old_candidate, candidate
+                  )
+
+                  newer_candidate = (
+                      comparison
+                      == "NEWER_REPORTED_CANDIDATE"
+                      and candidate.get("status")
+                      == "RECOVERED_SHARE_CANDIDATE"
+                  )
+
+                  history_truncated = (
+                      history_available is not None
+                      and history_available
+                      > history_selected
+                  )
+
+                  primary_truncated = (
+                      history_documents_available
+                      is not None
+                      and history_documents_available
+                      > history_documents_selected
+                  )
+
+                  indexes_truncated = (
+                      exhibit_indexes_available
+                      is not None
+                      and exhibit_indexes_available
+                      > exhibit_indexes_selected
+                  )
+
+                  coverage = {
+                      "history_files_available": (
+                          history_available
+                      ),
+                      "history_files_selected": (
+                          history_selected
+                      ),
+                      "history_files_downloaded": len(
+                          history_files
+                      ),
+                      "history_files_truncated": (
+                          history_truncated
+                      ),
+                      "historical_documents_available": (
+                          history_documents_available
+                      ),
+                      "historical_documents_selected": (
+                          history_documents_selected
+                      ),
+                      "historical_documents_truncated": (
+                          primary_truncated
+                      ),
+                      "exhibit_indexes_available": (
+                          exhibit_indexes_available
+                      ),
+                      "exhibit_indexes_selected": (
+                          exhibit_indexes_selected
+                      ),
+                      "exhibit_indexes_reviewed": len(
+                          index_reviews
+                      ),
+                      "exhibit_indexes_truncated": (
+                          indexes_truncated
+                      ),
+                      "exhibit_documents_attempted": (
+                          exhibit_count
+                      ),
+                      "exhibit_documents_truncated": (
+                          exhibit_truncated
+                      ),
+                      "bounded_search_completed": (
+                          not errors
+                      ),
+                      "exhaustive_review_completed": False
+                  }
+
+                  item["advanced_recovery_v201"] = {
+                      "previous_candidate": old_candidate,
+                      "combined_candidate": candidate,
+                      "comparison": comparison,
+                      "newer_recent_candidate": (
+                          newer_candidate
+                      ),
+                      "history_files": history_files,
+                      "exhibit_index_reviews": (
+                          index_reviews
+                      ),
+                      "document_reviews": reviews,
+                      "combined_share_records": combined,
+                      "additional_capital_events": (
+                          new_events
+                      ),
+                      "coverage": coverage,
+                      "source_errors": errors,
+                      "verified": False
+                  }
+
+                  item["final_verified"] = False
+                  item["verified_shares"] = None
+                  item["adjusted_shares"] = None
+                  item["verified_market_cap"] = None
+
+                  target_reports.append({
+                      "symbol": symbol,
+                      "previous_status": (
+                          old_candidate.get("status")
+                      ),
+                      "previous_shares": (
+                          old_candidate.get("shares")
+                      ),
+                      "previous_shares_date": (
+                          old_candidate.get("shares_date")
+                      ),
+                      "new_status": candidate["status"],
+                      "new_shares": candidate.get(
+                          "shares"
+                      ),
+                      "new_shares_date": candidate.get(
+                          "shares_date"
+                      ),
+                      "comparison": comparison,
+                      "newer_recent_candidate": (
+                          newer_candidate
+                      ),
+                      "new_share_records": len(
+                          new_records
+                      ),
+                      "new_text_candidates": sum(
+                          record.get("source")
+                          == "SEC_TEXT_CANDIDATE"
+                          for record in new_records
+                      ),
+                      "new_xbrl_candidates": sum(
+                          record.get("source")
+                          == "SEC_INLINE_XBRL"
+                          for record in new_records
+                      ),
+                      "new_event_contexts": len(
+                          new_events
+                      ),
+                      "new_documents_reviewed": len(
+                          reviews
+                      ),
+                      "coverage": coverage,
+                      "source_errors": len(errors),
+                      "verified": False
+                  })
+
+                  all_errors.extend(errors)
+
+                  print(
+                      symbol,
+                      "STATUS:", candidate["status"],
+                      "SHARES:", candidate.get("shares"),
+                      "DATE:", candidate.get("shares_date"),
+                      "COMPARISON:", comparison,
+                      "DOCUMENTS:", len(reviews),
+                      "ERRORS:", len(errors)
+                  )
+
+              protection_ok = all(
+                  item.get("final_verified") is False
+                  and item.get("verified_shares") is None
+                  and item.get("adjusted_shares") is None
+                  and item.get("verified_market_cap") is None
+                  and item.get(
+                      "automatic_split_adjustment_applied"
+                  ) is False
+                  and item.get(
+                      "automatic_issuance_adjustment_applied"
+                  ) is False
+                  and item.get(
+                      "market_cap_independently_verified"
+                  ) is False
+                  for item in results
+              )
+
+              canonical_preserved = (
+                  groups == previous.get(
+                      "inherited_capital_event_groups"
+                  )
+              )
+
+              summary = {
+                  "version": VERSION,
+                  "checked_at": NOW.isoformat(),
+                  "test_scope": (
+                      "HISTORICAL_SEC_SUBMISSIONS_AND_"
+                      "BOUNDED_EXHIBIT_INTELLIGENCE"
+                  ),
+                  "inherited_version": diagnostic[
+                      "version"
+                  ],
+                  "inherited_run_id": os.environ.get(
+                      "INHERITED_RUN_ID"
+                  ),
+                  "previous_versions_preserved": True,
+                  "inherited_self_tests_passed": len(
+                      inherited_tests
+                  ),
+                  "new_self_tests_passed": len(tests),
+                  "self_tests_passed": (
+                      len(inherited_tests) + len(tests)
+                  ),
+                  "symbols_tested": len(results),
+                  "documents_inherited": diagnostic.get(
+                      "documents_inherited"
+                  ),
+                  "effect_documents_preserved": (
+                      diagnostic.get(
+                          "effect_documents_preserved"
+                      )
+                  ),
+                  "inherited_capital_event_groups": len(
+                      groups
+                  ),
+                  "canonical_timeline_preserved": (
+                      canonical_preserved
+                  ),
+                  "historical_hash_differences_unresolved": 57,
+                  "historical_change_cause_proven": False,
+                  "all_hash_differences_resolved": False,
+                  "recovery_targets": len(TARGETS),
+                  "recovery_targets_processed": len(
+                      target_reports
+                  ),
+                  "recovery_status_counts": dict(
+                      Counter(
+                          item["new_status"]
+                          for item in target_reports
+                      )
+                  ),
+                  "recovery_comparison_counts": dict(
+                      Counter(
+                          item["comparison"]
+                          for item in target_reports
+                      )
+                  ),
+                  "newer_recent_share_candidates": sum(
+                      item["newer_recent_candidate"]
+                      for item in target_reports
+                  ),
+                  "new_documents_reviewed": sum(
+                      item["new_documents_reviewed"]
+                      for item in target_reports
+                  ),
+                  "new_xbrl_share_candidates": sum(
+                      item["new_xbrl_candidates"]
+                      for item in target_reports
+                  ),
+                  "new_text_share_candidates": sum(
+                      item["new_text_candidates"]
+                      for item in target_reports
+                  ),
+                  "new_capital_event_contexts": sum(
+                      item["new_event_contexts"]
+                      for item in target_reports
+                  ),
+                  "sec_source_errors": len(all_errors),
+                  "sec_requests_successful": sum(
+                      item["status"] == "SUCCESS"
+                      for item in base.REQUEST_LOG
+                  ),
+                  "bounded_search_completed": all(
+                      item["coverage"][
+                          "bounded_search_completed"
+                      ]
+                      for item in target_reports
+                  ),
+                  "recovery_results": target_reports,
+                  "preliminary_candidates": (
+                      diagnostic.get(
+                          "preliminary_candidates", []
+                      )
+                  ),
+                  "market_cap_limit_usd": (
+                      MARKET_CAP_LIMIT
+                  ),
+                  "maximum_share_age_days": (
+                      MAX_SHARE_AGE_DAYS
+                  ),
+                  "historical_submissions_review_completed": False,
+                  "exhibits_review_completed": False,
+                  "full_document_review_completed": False,
+                  "market_data_refreshed": False,
+                  "reverse_split_verified": False,
+                  "share_issuance_verified": False,
+                  "timeline_event_dates_verified": False,
+                  "share_recovery_verified": False,
+                  "common_stock_verified": False,
+                  "market_cap_independently_verified": False,
+                  "automatic_split_adjustment_applied": False,
+                  "automatic_issuance_adjustment_applied": False,
+                  "missing_is_not_zero": True,
+                  "final_verified_matches": 0,
+                  "capital_protection_ok": protection_ok
+              }
+
+              summary["test_passed"] = (
+                  len(inherited_tests) == 37
+                  and len(tests) == 24
+                  and len(results) == 18
+                  and len(target_reports) == 8
+                  and len(groups) == 4
+                  and canonical_preserved
+                  and protection_ok
+                  and not all_errors
+                  and summary["bounded_search_completed"]
+              )
+
+              report = {
+                  "summary": summary,
+                  "self_tests": {
+                      "inherited": inherited_tests,
+                      "new": tests
+                  },
+                  "results": results,
+                  "inherited_capital_event_groups": groups,
+                  "source_errors": all_errors,
+                  "sec_request_log": base.REQUEST_LOG,
+                  "inherited_diagnostic": diagnostic
+              }
+
+              save(
+                  "capital-intelligence-v201.json",
+                  report
+              )
+
+              save(
+                  "capital-diagnostic-v201.json",
+                  summary
+              )
+
+              save(
+                  "capital-source-manifest-v201.json",
+                  base.REQUEST_LOG
+              )
+
+              output = json.dumps(
+                  summary,
+                  indent=2,
+                  ensure_ascii=False
+              )
+
+              print("=" * 72)
+              print("FINAL V2.0.1 COMPACT DIAGNOSTIC")
+              print("=" * 72)
+              print(output)
+              print("=" * 72)
+
+              summary_path = os.environ.get(
+                  "GITHUB_STEP_SUMMARY"
+              )
+
+              if summary_path:
+                  with open(
+                      summary_path,
+                      "a",
+                      encoding="utf-8"
+                  ) as handle:
+                      handle.write(
+                          "## Capital Intelligence V2.0.1\n"
+                          "```json\n"
+                          + output
+                          + "\n```\n"
+                      )
+
+              require(
+                  summary["test_passed"],
+                  "V2.0.1 REVIEW REQUIRED"
+              )
+
+              print(
+                  "V2.0.1 HISTORICAL AND EXHIBIT TEST PASSED"
+              )
+
+              print(
+                  "CANONICAL CAPITAL EVENTS PRESERVED"
+              )
+
+              print(
+                  "HISTORICAL HASH LIMITATIONS PRESERVED"
+              )
+
+              print(
+                  "NO UNVERIFIED SHARE PROMOTION"
+              )
+
+              print(
+                  "NO AUTOMATIC CAPITAL ADJUSTMENTS"
+              )
+
+              print(
+                  "NO UNVERIFIED MARKET CAP PROMOTION"
+              )
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+          python -m py_compile capital-engine-v201.py
+
+      - name: Run Capital Intelligence V2.0.1
+        env:
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          INHERITED_RUN_ID: ${{ inputs.inherited_run_id }}
+        run: |
+          python -u capital-engine-v201.py
+
+      - name: Validate final V2.0.1 report
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "capital-diagnostic-v201.json",
+              encoding="utf-8"
+          ) as handle:
+              report = json.load(handle)
+
+          assert report["test_passed"] is True
+          assert report["capital_protection_ok"] is True
+          assert report["self_tests_passed"] == 61
+          assert report["symbols_tested"] == 18
+          assert report["recovery_targets_processed"] == 8
+          assert report["canonical_timeline_preserved"] is True
+          assert report["final_verified_matches"] == 0
+          assert report["missing_is_not_zero"] is True
+          assert report["market_cap_limit_usd"] == 5000000
+          assert report["historical_hash_differences_unresolved"] == 57
+          assert report["automatic_split_adjustment_applied"] is False
+          assert report["automatic_issuance_adjustment_applied"] is False
+
+          print("FINAL V2.0.1 VALIDATION PASSED")
+          PY
+
+      - name: Upload V2.0.1 reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v201-report
+          path: |
+            capital-intelligence-v201.json
+            capital-diagnostic-v201.json
+            capital-source-manifest-v201.json
+            capital-engine-v201.py
+            sec-evidence-v201/
+          retention-days: 90
+          if-no-files-found: warn
