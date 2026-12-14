@@ -1,0 +1,1350 @@
+name: Abu Hisham Capital Intelligence V1.9.5
+
+on:
+  workflow_dispatch:
+    inputs:
+      inherited_run_id:
+        description: "Successful V1.9.4 workflow run ID"
+        required: true
+        default: "49266703468"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v195
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install document processing dependencies
+        run: |
+          python3 -m pip install \
+            requests==2.32.5 \
+            beautifulsoup4==4.13.4
+
+      - name: Download inherited V1.9.4 report
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v194-report
+          run-id: ${{ inputs.inherited_run_id }}
+          github-token: ${{ github.token }}
+          path: inherited-v194
+
+      - name: Build Full Document Verification V1.9.5
+        run: |
+          cat > capital-engine-v195.py <<'PY'
+          import json
+          import re
+          import os
+          import time
+          import math
+          import hashlib
+
+          from pathlib import Path
+          from collections import Counter, defaultdict
+          from datetime import datetime, timezone
+          from urllib.parse import urlparse
+
+          import requests
+          from bs4 import BeautifulSoup
+
+          VERSION = "CAPITAL-INTELLIGENCE-V1.9.5"
+          PREVIOUS_VERSION = "CAPITAL-INTELLIGENCE-V1.9.4"
+
+          MARKET_CAP_LIMIT = 5000000
+          MAX_DOCUMENTS = 190
+          MAX_DOCUMENT_BYTES = 12000000
+          REQUEST_TIMEOUT = 25
+          REQUEST_DELAY = 0.5
+          MAX_RETRIES = 3
+
+          SOURCE = Path(
+              "inherited-v194/capital-intelligence-v194.json"
+          )
+
+          OUTPUT = Path(
+              "capital-intelligence-v195.json"
+          )
+
+          DIAGNOSTIC = Path(
+              "capital-diagnostic-v195.json"
+          )
+
+          DOCUMENT_DIR = Path("sec-documents-v195")
+          DOCUMENT_DIR.mkdir(exist_ok=True)
+
+          SESSION = requests.Session()
+
+          SESSION.headers.update({
+              "User-Agent": os.environ.get(
+                  "SEC_USER_AGENT",
+                  "Abu Hisham Capital Research"
+              ),
+              "Accept": (
+                  "text/html,application/xhtml+xml,"
+                  "application/xml,text/plain"
+              ),
+              "Accept-Encoding": "gzip, deflate"
+          })
+
+          EXECUTION_CLASSES = {
+              "SPLIT_EXECUTION_CANDIDATE",
+              "ISSUANCE_EXECUTION_CANDIDATE",
+              "OFFERING_CLOSING_CANDIDATE"
+          }
+
+          MONTHS = (
+              r"January|February|March|April|May|June|"
+              r"July|August|September|October|November|December"
+          )
+
+          DATE_PATTERN = (
+              rf"\b(?:{MONTHS})\s+\d{{1,2}},?\s+\d{{4}}\b"
+              r"|\b\d{4}-\d{2}-\d{2}\b"
+          )
+
+          SPLIT_PATTERN = (
+              r"reverse\s+(?:stock\s+)?split"
+              r"|share consolidation"
+          )
+
+          SPLIT_EXECUTION_PATTERN = (
+              r"became effective"
+              r"|was effected"
+              r"|was implemented"
+              r"|effected a reverse"
+              r"|implemented a reverse"
+              r"|began trading on a split-adjusted basis"
+              r"|commenced trading on a split-adjusted basis"
+          )
+
+          ISSUANCE_PATTERN = (
+              r"\b(?:issued|sold|delivered)\s+"
+              r"(?:an aggregate of\s+)?"
+              r"(?:approximately\s+)?"
+              r"(\d[\d,]*)\s+"
+              r"(?:shares of\s+)?"
+              r"(?:common stock|common shares|ordinary shares|shares)\b"
+          )
+
+          NEGATIVE_PATTERN = (
+              r"\b(?:did not|has not|have not|"
+              r"was not implemented|no shares were issued)\b"
+          )
+
+          POTENTIAL_PATTERN = (
+              r"\b(?:may|might|proposed|"
+              r"subject to|if approved|"
+              r"will become effective|"
+              r"expects to|intends to|"
+              r"issuable|up to)\b"
+          )
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def normalize(value):
+              return re.sub(
+                  r"\s+", " ", str(value or "")
+              ).strip()
+
+          def sha256_bytes(value):
+              return hashlib.sha256(value).hexdigest()
+
+          def parse_date(value):
+              text = normalize(value)
+
+              for fmt in (
+                  "%Y-%m-%d",
+                  "%B %d, %Y",
+                  "%B %d %Y"
+              ):
+                  try:
+                      return datetime.strptime(
+                          text, fmt
+                      ).date().isoformat()
+                  except ValueError:
+                      continue
+
+              return None
+
+          def extract_dates(text):
+              values = set()
+
+              for match in re.finditer(
+                  DATE_PATTERN,
+                  normalize(text),
+                  re.IGNORECASE
+              ):
+                  value = parse_date(match.group())
+
+                  if value:
+                      values.add(value)
+
+              return sorted(values)
+
+          def extract_ratios(text):
+              values = set()
+
+              patterns = [
+                  r"\b(\d+)\s*[- ]for[- ]\s*(\d+)\b",
+                  r"\b(\d+)\s*:\s*(\d+)\b"
+              ]
+
+              for pattern in patterns:
+                  for match in re.finditer(
+                      pattern,
+                      text,
+                      re.IGNORECASE
+                  ):
+                      left = int(match.group(1))
+                      right = int(match.group(2))
+
+                      if left == 1 and right > 1:
+                          values.add(
+                              f"{left}:{right}"
+                          )
+
+              return sorted(values)
+
+          def extract_quantities(text):
+              values = set()
+
+              for match in re.finditer(
+                  ISSUANCE_PATTERN,
+                  text,
+                  re.IGNORECASE
+              ):
+                  number = int(
+                      match.group(1).replace(",", "")
+                  )
+
+                  if number > 0:
+                      values.add(number)
+
+              return sorted(values)
+
+          def official_sec_url(url):
+              try:
+                  parsed = urlparse(str(url or ""))
+
+                  return (
+                      parsed.scheme == "https"
+                      and parsed.hostname in {
+                          "www.sec.gov",
+                          "sec.gov"
+                      }
+                      and parsed.username is None
+                      and parsed.password is None
+                      and parsed.port in {None, 443}
+                      and parsed.path.startswith(
+                          "/Archives/edgar/data/"
+                      )
+                  )
+
+              except ValueError:
+                  return False
+
+          def fetch_document(url):
+              if not official_sec_url(url):
+                  return None, "INVALID_SEC_SOURCE"
+
+              last_error = "UNKNOWN_ERROR"
+
+              for attempt in range(MAX_RETRIES):
+                  time.sleep(REQUEST_DELAY)
+
+                  try:
+                      with SESSION.get(
+                          url,
+                          timeout=REQUEST_TIMEOUT,
+                          stream=True,
+                          allow_redirects=False
+                      ) as response:
+
+                          if response.status_code in {
+                              429, 500, 502, 503, 504
+                          }:
+                              last_error = (
+                                  f"HTTP_{response.status_code}"
+                              )
+
+                              time.sleep(
+                                  2 ** (attempt + 1)
+                              )
+                              continue
+
+                          if response.status_code != 200:
+                              return (
+                                  None,
+                                  f"HTTP_{response.status_code}"
+                              )
+
+                          chunks = []
+                          total = 0
+
+                          for chunk in response.iter_content(
+                              chunk_size=65536
+                          ):
+                              if not chunk:
+                                  continue
+
+                              total += len(chunk)
+
+                              if total > MAX_DOCUMENT_BYTES:
+                                  return (
+                                      None,
+                                      "DOCUMENT_SIZE_LIMIT"
+                                  )
+
+                              chunks.append(chunk)
+
+                          raw = b"".join(chunks)
+
+                          if not raw:
+                              return None, "EMPTY_DOCUMENT"
+
+                          return raw, None
+
+                  except requests.RequestException as exc:
+                      last_error = type(exc).__name__
+
+                      time.sleep(
+                          2 ** (attempt + 1)
+                      )
+
+              return None, last_error
+
+          def document_to_text(raw):
+              soup = BeautifulSoup(
+                  raw,
+                  "html.parser"
+              )
+
+              for tag in soup([
+                  "script",
+                  "style",
+                  "noscript"
+              ]):
+                  tag.decompose()
+
+              return normalize(
+                  soup.get_text(" ", strip=True)
+              )
+
+          def evidence_windows(
+              text,
+              pattern,
+              radius=450,
+              maximum=80
+          ):
+              windows = []
+              seen = set()
+
+              for match in re.finditer(
+                  pattern,
+                  text,
+                  re.IGNORECASE
+              ):
+                  start = max(
+                      0, match.start() - radius
+                  )
+
+                  end = min(
+                      len(text), match.end() + radius
+                  )
+
+                  context = normalize(
+                      text[start:end]
+                  )
+
+                  key = sha256_bytes(
+                      context.lower().encode("utf-8")
+                  )
+
+                  if key in seen:
+                      continue
+
+                  seen.add(key)
+                  windows.append(context)
+
+                  if len(windows) >= maximum:
+                      break
+
+              return windows
+
+          def classify_window(text, kind):
+              if re.search(
+                  NEGATIVE_PATTERN,
+                  text,
+                  re.IGNORECASE
+              ):
+                  return "NEGATED_CONTEXT"
+
+              if re.search(
+                  POTENTIAL_PATTERN,
+                  text,
+                  re.IGNORECASE
+              ):
+                  return "POTENTIAL_OR_MIXED_CONTEXT"
+
+              if kind == "REVERSE_SPLIT":
+
+                  if (
+                      re.search(
+                          SPLIT_PATTERN,
+                          text,
+                          re.IGNORECASE
+                      )
+                      and re.search(
+                          SPLIT_EXECUTION_PATTERN,
+                          text,
+                          re.IGNORECASE
+                      )
+                  ):
+                      return "FULL_DOCUMENT_SPLIT_CANDIDATE"
+
+                  return "SPLIT_REVIEW_REQUIRED"
+
+              if kind == "SHARE_ISSUANCE":
+
+                  if extract_quantities(text):
+                      return "FULL_DOCUMENT_ISSUANCE_CANDIDATE"
+
+                  if (
+                      re.search(
+                          r"\b(?:closed|completed|consummated)\b",
+                          text,
+                          re.IGNORECASE
+                      )
+                      and re.search(
+                          r"\b(?:offering|placement)\b",
+                          text,
+                          re.IGNORECASE
+                      )
+                  ):
+                      return "FULL_DOCUMENT_CLOSING_CANDIDATE"
+
+                  return "ISSUANCE_REVIEW_REQUIRED"
+
+              return "UNKNOWN_CONTEXT"
+
+          def analyze_context(
+              context,
+              kind,
+              filing_date
+          ):
+              classification = classify_window(
+                  context, kind
+              )
+
+              dates = extract_dates(context)
+              ratios = extract_ratios(context)
+              quantities = extract_quantities(context)
+
+              filing = parse_date(filing_date)
+
+              candidate_date = None
+              date_status = "UNRESOLVED"
+
+              if classification not in {
+                  "FULL_DOCUMENT_SPLIT_CANDIDATE",
+                  "FULL_DOCUMENT_ISSUANCE_CANDIDATE",
+                  "FULL_DOCUMENT_CLOSING_CANDIDATE"
+              }:
+                  date_status = "NON_EXECUTION_CONTEXT"
+
+              elif not dates:
+                  date_status = "EXECUTION_DATE_NOT_FOUND"
+
+              elif len(dates) > 1:
+                  date_status = "MULTIPLE_DATES_REVIEW"
+
+              elif not filing:
+                  date_status = "FILING_DATE_MISSING"
+
+              elif dates[0] > filing:
+                  date_status = "FUTURE_DATE_CONFLICT"
+
+              else:
+                  candidate_date = dates[0]
+
+                  date_status = (
+                      "FULL_DOCUMENT_DATE_CANDIDATE"
+                  )
+
+              return {
+                  "event_type": kind,
+                  "classification": classification,
+                  "candidate_dates": dates,
+                  "event_date_candidate": candidate_date,
+                  "date_status": date_status,
+                  "ratio_candidates": (
+                      ratios
+                      if kind == "REVERSE_SPLIT"
+                      else []
+                  ),
+                  "share_quantity_candidates": (
+                      quantities
+                      if kind == "SHARE_ISSUANCE"
+                      else []
+                  ),
+                  "evidence": context,
+                  "execution_verified": False,
+                  "event_date_verified": False,
+                  "capital_adjustment_applied": False,
+                  "requires_review": True
+              }
+
+          def discover_inherited_events(data):
+              events = []
+
+              def walk(node, symbol=None):
+                  if isinstance(node, dict):
+                      current_symbol = (
+                          node.get("symbol") or symbol
+                      )
+
+                      if (
+                          node.get("classification")
+                          in EXECUTION_CLASSES
+                          and node.get("event_type") in {
+                              "REVERSE_SPLIT",
+                              "SHARE_ISSUANCE"
+                          }
+                          and current_symbol
+                      ):
+                          event = dict(node)
+                          event["symbol"] = current_symbol
+                          events.append(event)
+
+                      for value in node.values():
+                          if isinstance(
+                              value, (dict, list)
+                          ):
+                              walk(
+                                  value,
+                                  current_symbol
+                              )
+
+                  elif isinstance(node, list):
+                      for item in node:
+                          walk(item, symbol)
+
+              walk(data)
+
+              unique = {}
+
+              for event in events:
+                  key = (
+                      event.get("symbol"),
+                      event.get("accession"),
+                      event.get("event_type"),
+                      normalize(
+                          event.get("evidence")
+                      )
+                  )
+
+                  if key not in unique:
+                      unique[key] = event
+
+              return list(unique.values())
+
+          def build_document_queue(
+              events,
+              priority_symbols
+          ):
+              documents = {}
+
+              for event in events:
+                  url = event.get("source_url")
+
+                  key = (
+                      event.get("symbol"),
+                      event.get("accession"),
+                      url
+                  )
+
+                  if key not in documents:
+                      documents[key] = {
+                          "symbol": event.get("symbol"),
+                          "accession": event.get("accession"),
+                          "source_url": url,
+                          "filing_date": event.get("filing_date"),
+                          "form": event.get("form"),
+                          "inherited_sha256": event.get(
+                              "document_sha256"
+                          ),
+                          "event_types": set(),
+                          "inherited_contexts": 0
+                      }
+
+                  documents[key]["event_types"].add(
+                      event["event_type"]
+                  )
+
+                  documents[key]["inherited_contexts"] += 1
+
+              queue = list(documents.values())
+
+              queue.sort(
+                  key=lambda item: (
+                      item["symbol"] not in priority_symbols,
+                      -item["inherited_contexts"],
+                      item["symbol"] or "",
+                      item["accession"] or ""
+                  )
+              )
+
+              for item in queue:
+                  item["event_types"] = sorted(
+                      item["event_types"]
+                  )
+
+              return queue
+
+          def run_self_tests():
+              tests = 0
+
+              cases = [
+                  (
+                      parse_date("November 13, 2026")
+                      == "2026-11-13",
+                      "DATE_PARSE"
+                  ),
+                  (
+                      parse_date("2026-02-30") is None,
+                      "INVALID_DATE"
+                  ),
+                  (
+                      extract_ratios(
+                          "1-for-20 reverse split"
+                      ) == ["1:20"],
+                      "SPLIT_RATIO"
+                  ),
+                  (
+                      extract_ratios(
+                          "20-for-1 split"
+                      ) == [],
+                      "FORWARD_SPLIT_PROTECTION"
+                  ),
+                  (
+                      extract_quantities(
+                          "issued 500,000 common shares"
+                      ) == [500000],
+                      "SHARE_QUANTITY"
+                  ),
+                  (
+                      extract_quantities(
+                          "authorized 500,000 shares"
+                      ) == [],
+                      "AUTHORIZED_SHARE_PROTECTION"
+                  ),
+                  (
+                      official_sec_url(
+                          "https://www.sec.gov/Archives/"
+                          "edgar/data/123/test.htm"
+                      ),
+                      "SEC_SOURCE"
+                  ),
+                  (
+                      not official_sec_url(
+                          "https://sec.gov.example.com/"
+                          "Archives/edgar/data/123/test.htm"
+                      ),
+                      "FALSE_SEC_SOURCE"
+                  ),
+                  (
+                      classify_window(
+                          "The proposed reverse stock split.",
+                          "REVERSE_SPLIT"
+                      ) == "POTENTIAL_OR_MIXED_CONTEXT",
+                      "PROPOSED_SPLIT"
+                  ),
+                  (
+                      classify_window(
+                          "No shares were issued.",
+                          "SHARE_ISSUANCE"
+                      ) == "NEGATED_CONTEXT",
+                      "NEGATED_ISSUANCE"
+                  ),
+                  (
+                      classify_window(
+                          "The reverse stock split "
+                          "became effective.",
+                          "REVERSE_SPLIT"
+                      ) == "FULL_DOCUMENT_SPLIT_CANDIDATE",
+                      "SPLIT_EXECUTION_CANDIDATE"
+                  ),
+                  (
+                      classify_window(
+                          "The company issued "
+                          "500,000 common shares.",
+                          "SHARE_ISSUANCE"
+                      ) == "FULL_DOCUMENT_ISSUANCE_CANDIDATE",
+                      "ISSUANCE_EXECUTION_CANDIDATE"
+                  ),
+                  (
+                      document_to_text(
+                          b"<html><body>Test document</body></html>"
+                      ) == "Test document",
+                      "HTML_EXTRACTION"
+                  )
+              ]
+
+              for condition, name in cases:
+                  require(
+                      condition,
+                      f"SELF_TEST_FAILED_{name}"
+                  )
+                  tests += 1
+
+              context = (
+                  "The 1-for-20 reverse stock split "
+                  "became effective on November 13, 2025."
+              )
+
+              result = analyze_context(
+                  context,
+                  "REVERSE_SPLIT",
+                  "2025-11-14"
+              )
+
+              require(
+                  result["event_date_candidate"]
+                  == "2025-11-13",
+                  "EVENT_DATE_TEST_FAILED"
+              )
+              tests += 1
+
+              require(
+                  result["execution_verified"] is False
+                  and result["event_date_verified"] is False
+                  and result["capital_adjustment_applied"]
+                  is False,
+                  "CAPITAL_PROTECTION_TEST_FAILED"
+              )
+              tests += 1
+
+              future = analyze_context(
+                  context,
+                  "REVERSE_SPLIT",
+                  "2025-11-10"
+              )
+
+              require(
+                  future["event_date_candidate"] is None,
+                  "FUTURE_DATE_PROTECTION_FAILED"
+              )
+              tests += 1
+
+              multiple = analyze_context(
+                  context + " Approved November 1, 2025.",
+                  "REVERSE_SPLIT",
+                  "2025-11-14"
+              )
+
+              require(
+                  multiple["date_status"]
+                  == "MULTIPLE_DATES_REVIEW",
+                  "MULTIPLE_DATE_PROTECTION_FAILED"
+              )
+              tests += 1
+
+              synthetic = {
+                  "results": [{
+                      "symbol": "TEST",
+                      "classified_evidence": [{
+                          "event_type": "REVERSE_SPLIT",
+                          "classification":
+                              "SPLIT_EXECUTION_CANDIDATE",
+                          "accession": "TEST-1",
+                          "evidence": context
+                      }]
+                  }]
+              }
+
+              require(
+                  len(
+                      discover_inherited_events(synthetic)
+                  ) == 1,
+                  "INHERITED_SCHEMA_TEST_FAILED"
+              )
+              tests += 1
+
+              require(
+                  not official_sec_url(
+                      "https://www.sec.gov@evil.example/"
+                      "Archives/edgar/data/123/test.htm"
+                  ),
+                  "URL_HOST_PROTECTION_FAILED"
+              )
+              tests += 1
+
+              return tests
+
+          def main():
+              tests = run_self_tests()
+
+              require(
+                  SOURCE.is_file(),
+                  "V194_SOURCE_REPORT_NOT_FOUND"
+              )
+
+              raw = SOURCE.read_bytes()
+              data = json.loads(raw)
+
+              summary = data["summary"]
+              results = data["results"]
+
+              require(
+                  summary.get("version") == PREVIOUS_VERSION,
+                  "INHERITED_VERSION_MISMATCH"
+              )
+
+              require(
+                  summary.get("test_passed") is True,
+                  "INHERITED_TEST_NOT_PASSED"
+              )
+
+              require(
+                  summary.get(
+                      "inherited_coverage_preserved"
+                  ) is True,
+                  "INHERITED_COVERAGE_FAILED"
+              )
+
+              require(
+                  summary.get(
+                      "capital_protection_ok"
+                  ) is True,
+                  "INHERITED_CAPITAL_PROTECTION_FAILED"
+              )
+
+              require(
+                  len(results) == 18
+                  and len({
+                      r["symbol"] for r in results
+                  }) == 18,
+                  "SYMBOL_COUNT_MISMATCH"
+              )
+
+              require(
+                  summary.get("documents_inherited") == 428
+                  and summary.get("document_errors") == 0
+                  and summary.get(
+                      "effect_documents_preserved"
+                  ) == 27,
+                  "DOCUMENT_COVERAGE_MISMATCH"
+              )
+
+              require(
+                  summary.get("total_evidence_items") == 4480,
+                  "EVIDENCE_COUNT_MISMATCH"
+              )
+
+              require(
+                  summary.get("final_verified_matches") == 0,
+                  "UNEXPECTED_INHERITED_VERIFICATION"
+              )
+
+              candidates = summary.get(
+                  "preliminary_candidates", []
+              )
+
+              require(
+                  len(candidates) == 6,
+                  "PRELIMINARY_CANDIDATE_COUNT_MISMATCH"
+              )
+
+              priority_symbols = {
+                  item["symbol"]
+                  for item in candidates
+              }
+
+              for item in candidates:
+                  value = item.get("market_cap")
+
+                  require(
+                      isinstance(value, (int, float))
+                      and not isinstance(value, bool)
+                      and math.isfinite(value)
+                      and 0 < value < MARKET_CAP_LIMIT
+                      and item.get("verified") is False,
+                      "MARKET_CAP_PROTECTION_FAILED"
+                  )
+
+              events = discover_inherited_events(data)
+
+              require(
+                  len(events) > 0,
+                  "NO_INHERITED_EXECUTION_CONTEXTS_FOUND"
+              )
+
+              queue = build_document_queue(
+                  events,
+                  priority_symbols
+              )
+
+              selected = queue[:MAX_DOCUMENTS]
+
+              require(
+                  len(selected) > 0,
+                  "NO_DOCUMENTS_SELECTED"
+              )
+
+              document_results = []
+              all_findings = []
+              errors = []
+              date_counts = Counter()
+              classification_counts = Counter()
+              hash_counts = Counter()
+
+              downloaded = 0
+              analyzed = 0
+
+              for index, document in enumerate(
+                  selected, start=1
+              ):
+                  symbol = document["symbol"]
+                  url = document["source_url"]
+
+                  print(
+                      f"[{index}/{len(selected)}] "
+                      f"{symbol} {document['accession']}",
+                      flush=True
+                  )
+
+                  document_raw, error = fetch_document(url)
+
+                  if error:
+                      errors.append({
+                          **document,
+                          "error": error
+                      })
+                      continue
+
+                  downloaded += 1
+
+                  current_hash = sha256_bytes(
+                      document_raw
+                  )
+
+                  previous_hash = document.get(
+                      "inherited_sha256"
+                  )
+
+                  if not previous_hash:
+                      hash_status = "INHERITED_HASH_MISSING"
+
+                  elif current_hash == previous_hash:
+                      hash_status = "HASH_MATCH"
+
+                  else:
+                      hash_status = "HASH_DIFFERENCE_REVIEW"
+
+                  hash_counts[hash_status] += 1
+
+                  filename = (
+                      current_hash + ".html"
+                  )
+
+                  (DOCUMENT_DIR / filename).write_bytes(
+                      document_raw
+                  )
+
+                  text = document_to_text(
+                      document_raw
+                  )
+
+                  if len(text) < 100:
+                      errors.append({
+                          **document,
+                          "error": "INSUFFICIENT_DOCUMENT_TEXT"
+                      })
+                      continue
+
+                  analyzed += 1
+                  local_findings = []
+                  seen = set()
+
+                  for kind in document["event_types"]:
+
+                      if kind == "REVERSE_SPLIT":
+                          pattern = SPLIT_PATTERN
+
+                      else:
+                          pattern = (
+                              ISSUANCE_PATTERN
+                              + r"|\b(?:offering|placement)\b"
+                          )
+
+                      windows = evidence_windows(
+                          text,
+                          pattern
+                      )
+
+                      for context in windows:
+                          finding = analyze_context(
+                              context,
+                              kind,
+                              document["filing_date"]
+                          )
+
+                          key = (
+                              kind,
+                              sha256_bytes(
+                                  context.lower().encode(
+                                      "utf-8"
+                                  )
+                              )
+                          )
+
+                          if key in seen:
+                              continue
+
+                          seen.add(key)
+
+                          finding.update({
+                              "symbol": symbol,
+                              "accession":
+                                  document["accession"],
+                              "source_url": url,
+                              "form": document["form"],
+                              "filing_date":
+                                  document["filing_date"],
+                              "document_sha256":
+                                  current_hash,
+                              "document_hash_status":
+                                  hash_status,
+                              "evidence_fingerprint":
+                                  key[1]
+                          })
+
+                          date_counts[
+                              finding["date_status"]
+                          ] += 1
+
+                          classification_counts[
+                              finding["classification"]
+                          ] += 1
+
+                          local_findings.append(finding)
+                          all_findings.append(finding)
+
+                  document_results.append({
+                      **document,
+                      "downloaded": True,
+                      "document_sha256": current_hash,
+                      "document_hash_status": hash_status,
+                      "document_bytes": len(document_raw),
+                      "text_characters": len(text),
+                      "findings_count": len(local_findings),
+                      "findings": local_findings,
+                      "document_review_completed": False
+                  })
+
+              groups = defaultdict(list)
+
+              for finding in all_findings:
+                  candidate_date = finding.get(
+                      "event_date_candidate"
+                  )
+
+                  if not candidate_date:
+                      continue
+
+                  kind = finding["event_type"]
+
+                  if kind == "REVERSE_SPLIT":
+                      values = finding["ratio_candidates"]
+
+                  else:
+                      values = finding[
+                          "share_quantity_candidates"
+                      ]
+
+                  if len(values) != 1:
+                      continue
+
+                  key = (
+                      finding["symbol"],
+                      kind,
+                      candidate_date,
+                      str(values[0])
+                  )
+
+                  groups[key].append(finding)
+
+              possible_groups = []
+
+              for key, findings in groups.items():
+                  accessions = sorted({
+                      item["accession"]
+                      for item in findings
+                      if item.get("accession")
+                  })
+
+                  possible_groups.append({
+                      "symbol": key[0],
+                      "event_type": key[1],
+                      "event_date_candidate": key[2],
+                      "candidate_value": key[3],
+                      "evidence_count": len(findings),
+                      "accessions": accessions,
+                      "source_urls": sorted({
+                          item["source_url"]
+                          for item in findings
+                      }),
+                      "independent_confirmation": False,
+                      "verified": False,
+                      "capital_adjustment_applied": False
+                  })
+
+              possible_groups.sort(
+                  key=lambda item: (
+                      item["symbol"],
+                      item["event_date_candidate"],
+                      item["event_type"]
+                  )
+              )
+
+              updated_results = []
+
+              for result in results:
+                  symbol = result["symbol"]
+
+                  updated = dict(result)
+
+                  updated["full_document_findings"] = [
+                      item for item in all_findings
+                      if item["symbol"] == symbol
+                  ]
+
+                  updated["possible_capital_event_groups"] = [
+                      item for item in possible_groups
+                      if item["symbol"] == symbol
+                  ]
+
+                  updated[
+                      "capital_document_review_completed"
+                  ] = False
+
+                  updated["final_verified"] = False
+
+                  updated_results.append(updated)
+
+              protection_ok = all(
+                  item["execution_verified"] is False
+                  and item["event_date_verified"] is False
+                  and item["capital_adjustment_applied"] is False
+                  for item in all_findings
+              )
+
+              integrity_ok = (
+                  sum(date_counts.values())
+                  == len(all_findings)
+                  and sum(classification_counts.values())
+                  == len(all_findings)
+                  and downloaded <= len(selected)
+                  and analyzed <= downloaded
+              )
+
+              selected_coverage_ok = (
+                  len(queue) == len(selected)
+                  and analyzed == len(selected)
+                  and len(errors) == 0
+              )
+
+              test_passed = (
+                  protection_ok
+                  and integrity_ok
+                  and selected_coverage_ok
+                  and analyzed > 0
+                  and len(all_findings) > 0
+              )
+
+              diagnostic = {
+                  "version": VERSION,
+                  "checked_at": datetime.now(
+                      timezone.utc
+                  ).isoformat(),
+                  "test_scope":
+                      "SEC_FULL_DOCUMENT_CANDIDATE_EXTRACTION",
+                  "inherited_version": PREVIOUS_VERSION,
+                  "inherited_run_id": os.environ.get(
+                      "INHERITED_RUN_ID"
+                  ),
+                  "source_sha256": sha256_bytes(raw),
+                  "previous_versions_preserved": True,
+                  "self_tests_passed": tests,
+                  "symbols_tested": len(results),
+                  "documents_inherited": 428,
+                  "effect_documents_preserved": 27,
+                  "inherited_evidence_items": 4480,
+                  "inherited_execution_contexts_discovered":
+                      len(events),
+                  "expected_execution_contexts": 190,
+                  "execution_context_count_matches":
+                      len(events) == 190,
+                  "unique_documents_required": len(queue),
+                  "documents_selected": len(selected),
+                  "documents_not_selected":
+                      len(queue) - len(selected),
+                  "documents_downloaded": downloaded,
+                  "documents_analyzed": analyzed,
+                  "document_errors": len(errors),
+                  "document_error_counts": dict(
+                      Counter(
+                          item["error"]
+                          for item in errors
+                      )
+                  ),
+                  "document_hash_status_counts":
+                      dict(hash_counts),
+                  "full_document_findings":
+                      len(all_findings),
+                  "classification_counts":
+                      dict(classification_counts),
+                  "date_status_counts": dict(date_counts),
+                  "full_document_dated_candidates":
+                      date_counts[
+                          "FULL_DOCUMENT_DATE_CANDIDATE"
+                      ],
+                  "possible_event_groups":
+                      len(possible_groups),
+                  "multi_accession_candidate_groups": sum(
+                      len(item["accessions"]) > 1
+                      for item in possible_groups
+                  ),
+                  "preliminary_candidates": candidates,
+                  "market_cap_limit_usd": MARKET_CAP_LIMIT,
+                  "market_data_refreshed": False,
+                  "selected_document_coverage_complete":
+                      selected_coverage_ok,
+                  "full_document_review_completed": False,
+                  "reverse_split_verified": False,
+                  "share_issuance_verified": False,
+                  "timeline_event_dates_verified": False,
+                  "share_recovery_verified": False,
+                  "common_stock_verified": False,
+                  "market_cap_independently_verified": False,
+                  "automatic_split_adjustment_applied": False,
+                  "automatic_issuance_adjustment_applied": False,
+                  "missing_is_not_zero": True,
+                  "final_verified_matches": 0,
+                  "capital_protection_ok": protection_ok,
+                  "classification_integrity_ok": integrity_ok,
+                  "test_passed": test_passed
+              }
+
+              OUTPUT.write_text(
+                  json.dumps({
+                      "summary": diagnostic,
+                      "results": updated_results,
+                      "document_results": document_results,
+                      "document_errors": errors,
+                      "possible_event_groups": possible_groups
+                  }, indent=2, ensure_ascii=False),
+                  encoding="utf-8"
+              )
+
+              DIAGNOSTIC.write_text(
+                  json.dumps(
+                      diagnostic,
+                      indent=2,
+                      ensure_ascii=False
+                  ),
+                  encoding="utf-8"
+              )
+
+              print("=" * 60)
+              print("FINAL V1.9.5 COMPACT DIAGNOSTIC")
+              print("=" * 60)
+              print(json.dumps(diagnostic, indent=2))
+              print("=" * 60)
+
+              if not test_passed:
+                  raise SystemExit(
+                      "V195_DOCUMENT_TEST_INCOMPLETE"
+                  )
+
+              print("V1.9.5 DOCUMENT EXTRACTION TEST PASSED")
+              print("CAPITAL VERIFICATION NOT RELAXED")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+          python3 -m py_compile capital-engine-v195.py
+
+      - name: Full Document Verification V1.9.5
+        env:
+          INHERITED_RUN_ID: ${{ inputs.inherited_run_id }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+        run: |
+          if [ -z "$SEC_USER_AGENT" ]; then
+            echo "::error::SEC_USER_AGENT secret is required. Use your research application name and contact email."
+            exit 1
+          fi
+
+          python3 -u capital-engine-v195.py
+
+      - name: Compact Diagnostic Report
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          path = Path("capital-diagnostic-v195.json")
+
+          if not path.is_file():
+              raise SystemExit("V195_REPORT_NOT_FOUND")
+
+          output = path.read_text(encoding="utf-8")
+
+          print("=" * 60)
+          print("FINAL V1.9.5 COMPACT DIAGNOSTIC")
+          print("=" * 60)
+          print(output)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as file:
+              file.write(
+                  "## Capital Intelligence V1.9.5\n"
+                  "```json\n" + output + "\n```\n"
+              )
+          PY
+
+      - name: Upload Capital Intelligence V1.9.5 Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v195-report
+          path: |
+            capital-intelligence-v195.json
+            capital-diagnostic-v195.json
+            capital-engine-v195.py
+            sec-documents-v195/
+          if-no-files-found: warn
+          retention-days: 90
