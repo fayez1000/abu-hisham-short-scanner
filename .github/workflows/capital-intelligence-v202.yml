@@ -1,0 +1,2252 @@
+
+name: Abu Hisham Capital Intelligence V2.0.2
+
+on:
+  workflow_dispatch:
+    inputs:
+      inherited_run_id:
+        description: "Successful V2.0.1 Run ID"
+        required: true
+        default: "49376298741"
+      base_run_id:
+        description: "Successful V2.0.0 Run ID"
+        required: true
+        default: "49373281836"
+      resume_run_id:
+        description: "Previous V2.0.2 Run ID (optional)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v202
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download V2.0.1 report
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v201-report
+          run-id: ${{ inputs.inherited_run_id }}
+          github-token: ${{ github.token }}
+          path: inherited-v201
+
+      - name: Download V2.0.0 engine
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v200-report
+          run-id: ${{ inputs.base_run_id }}
+          github-token: ${{ github.token }}
+          path: inherited-v200
+
+      - name: Restore previous V2.0.2 memory
+        if: ${{ inputs.resume_run_id != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v202-report
+          run-id: ${{ inputs.resume_run_id }}
+          github-token: ${{ github.token }}
+          path: inherited-v202
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install requests==2.32.5 beautifulsoup4==4.13.4
+
+      - name: Build Capital Intelligence V2.0.2
+        run: |
+          cat > capital-engine-v202.py <<'PY'
+          import os
+          import re
+          import json
+          import copy
+          import time
+          import hashlib
+          import importlib.util
+
+          from pathlib import Path
+          from datetime import datetime, timezone
+          from decimal import Decimal, InvalidOperation
+          from collections import Counter
+
+          VERSION = "CAPITAL-INTELLIGENCE-V2.0.2"
+
+          MARKET_CAP_LIMIT = 5000000
+          MAX_SHARE_AGE_DAYS = 45
+
+          MAX_HISTORY_FILES = 5
+          MAX_PRIMARY_DOCUMENTS = 24
+          INITIAL_INDEX_BUDGET = 12
+          DEEP_INDEX_BUDGET = 24
+          MAX_EXHIBITS_PER_SYMBOL = 24
+          MAX_EXHIBITS_PER_FILING = 4
+          MAX_RUNTIME_SECONDS = 2700
+
+          TARGETS = {
+              "BRNX", "CETX", "ELPW", "GMEX",
+              "NXAT", "PASW", "UK", "ZCMD"
+          }
+
+          NOW = datetime.now(timezone.utc)
+          START = time.monotonic()
+
+          CACHE = Path("sec-evidence-v202")
+          CACHE.mkdir(exist_ok=True)
+
+          MEMORY_FILE = Path(
+              "capital-memory-v202.json"
+          )
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def locate(root, filename):
+              matches = list(
+                  Path(root).rglob(filename)
+              )
+
+              require(
+                  len(matches) == 1,
+                  "FILE_NOT_UNIQUE: " + filename
+              )
+
+              return matches[0]
+
+          def load(root, filename):
+              return json.loads(
+                  locate(root, filename).read_text(
+                      encoding="utf-8"
+                  )
+              )
+
+          def save(filename, payload):
+              path = Path(filename)
+              temporary = path.with_suffix(
+                  path.suffix + ".tmp"
+              )
+
+              temporary.write_text(
+                  json.dumps(
+                      payload,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False
+                  ),
+                  encoding="utf-8"
+              )
+
+              temporary.replace(path)
+
+          def digest(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def import_engine(name, path):
+              spec = (
+                  importlib.util.spec_from_file_location(
+                      name, path
+                  )
+              )
+
+              module = (
+                  importlib.util.module_from_spec(spec)
+              )
+
+              spec.loader.exec_module(module)
+
+              return module
+
+          previous_engine = import_engine(
+              "capital_v201",
+              locate(
+                  "inherited-v201",
+                  "capital-engine-v201.py"
+              )
+          )
+
+          base = previous_engine.base
+
+          require(
+              previous_engine.VERSION ==
+              "CAPITAL-INTELLIGENCE-V2.0.1",
+              "INVALID_V201_ENGINE"
+          )
+
+          require(
+              base.VERSION ==
+              "CAPITAL-INTELLIGENCE-V2.0.0",
+              "INVALID_V200_ENGINE"
+          )
+
+          base.CACHE = CACHE
+
+          def time_available():
+              return (
+                  time.monotonic() - START
+                  < MAX_RUNTIME_SECONDS
+              )
+
+          def local_name(node):
+              return str(
+                  node.name or ""
+              ).lower().split(":")[-1]
+
+          def exact_share_number(value, scale=0):
+              if isinstance(value, bool):
+                  return None
+
+              value = str(value).strip()
+
+              if not re.fullmatch(
+                  r"(?:\d+|\d{1,3}(?:,\d{3})+)"
+                  r"(?:\.\d+)?",
+                  value
+              ):
+                  return None
+
+              try:
+                  scale = int(scale)
+
+                  if not -9 <= scale <= 9:
+                      return None
+
+                  number = (
+                      Decimal(value.replace(",", ""))
+                      * Decimal(10) ** scale
+                  )
+
+                  if (
+                      number <= 0
+                      or number != number.to_integral_value()
+                  ):
+                      return None
+
+                  return int(number)
+
+              except (
+                  InvalidOperation,
+                  ValueError,
+                  OverflowError
+              ):
+                  return None
+
+          def filing_priority(filing):
+              form = filing.get("form", "")
+
+              if form in {
+                  "10-Q", "10-Q/A",
+                  "10-K", "10-K/A",
+                  "20-F", "20-F/A",
+                  "40-F", "40-F/A"
+              }:
+                  return 0
+
+              if form in {
+                  "F-1", "F-1/A",
+                  "F-3", "F-3/A",
+                  "S-1", "S-1/A",
+                  "S-3", "S-3/A",
+                  "424B3", "424B4", "424B5"
+              }:
+                  return 1
+
+              if form in {
+                  "6-K", "6-K/A",
+                  "8-K", "8-K/A"
+              }:
+                  return 2
+
+              return 3
+
+          def prioritize(filings):
+              def key(item):
+                  parsed = base.iso_date(
+                      item.get("filing_date")
+                  )
+
+                  age = (
+                      (base.TODAY - parsed).days
+                      if parsed else 999999
+                  )
+
+                  return (
+                      0 if age <= 45 else
+                      1 if age <= 120 else
+                      2 if age <= 365 else 3,
+                      filing_priority(item),
+                      age,
+                      item.get("accession", "")
+                  )
+
+              return sorted(filings, key=key)
+
+          def valid_fact_date(
+              shares_date, filing_date
+          ):
+              end = base.iso_date(shares_date)
+              filed = base.iso_date(filing_date)
+
+              return (
+                  end is not None
+                  and filed is not None
+                  and end <= filed <= base.TODAY
+              )
+
+          def extract_company_facts(
+              payload, cik, source_url
+          ):
+              require(
+                  base.normalize_cik(
+                      payload.get("cik")
+                  ) == cik,
+                  "COMPANY_FACTS_CIK_MISMATCH"
+              )
+
+              output = []
+
+              allowed = {
+                  "dei": {
+                      "EntityCommonStockSharesOutstanding"
+                  },
+                  "us-gaap": {
+                      "CommonStockSharesOutstanding"
+                  },
+                  "ifrs-full": {
+                      "NumberOfSharesOutstanding"
+                  }
+              }
+
+              for namespace, tags in allowed.items():
+                  facts = payload.get(
+                      "facts", {}
+                  ).get(namespace, {})
+
+                  for tag in tags:
+                      concept = facts.get(tag, {})
+
+                      rows = concept.get(
+                          "units", {}
+                      ).get("shares", [])
+
+                      for row in rows:
+                          shares = exact_share_number(
+                              row.get("val")
+                          )
+
+                          end = row.get("end")
+                          filed = row.get("filed")
+                          accession = row.get("accn")
+
+                          if shares is None:
+                              continue
+
+                          if row.get("start"):
+                              continue
+
+                          if not valid_fact_date(
+                              end, filed
+                          ):
+                              continue
+
+                          if not isinstance(
+                              accession, str
+                          ) or not re.fullmatch(
+                              r"\d{10}-\d{2}-\d{6}",
+                              accession
+                          ):
+                              continue
+
+                          output.append({
+                              "shares": shares,
+                              "shares_date": end,
+                              "filing_date": filed,
+                              "accession": accession,
+                              "form": row.get("form"),
+                              "source_url": source_url,
+                              "source": "SEC_COMPANY_FACTS",
+                              "tag": namespace + ":" + tag,
+                              "entity_cik": cik,
+                              "identity_match": True,
+                              "security_class_review_required": True,
+                              "dimensional_context": None,
+                              "verified": False
+                          })
+
+              return output
+
+          def extract_advanced_xbrl(
+              raw, filing, cik
+          ):
+              soup = base.BeautifulSoup(
+                  raw, "html.parser"
+              )
+
+              contexts = {}
+              units = {}
+
+              for node in soup.find_all(True):
+                  local = local_name(node)
+
+                  if local == "context":
+                      identifier = None
+                      instant = None
+                      dimensional = False
+                      dimensions = []
+                      duration = False
+
+                      for child in node.find_all(True):
+                          child_name = local_name(child)
+
+                          if child_name == "identifier":
+                              identifier = (
+                                  base.normalize_cik(
+                                      child.get_text().strip()
+                                  )
+                              )
+
+                          elif child_name == "instant":
+                              instant = (
+                                  child.get_text().strip()
+                              )
+
+                          elif child_name in {
+                              "startdate", "enddate"
+                          }:
+                              duration = True
+
+                          elif child_name in {
+                              "explicitmember",
+                              "typedmember",
+                              "segment",
+                              "scenario"
+                          }:
+                              dimensional = True
+
+                              dimensions.append(
+                                  base.normalize(
+                                      child.get_text()
+                                  )
+                              )
+
+                      context_id = node.get("id")
+
+                      if context_id:
+                          contexts[context_id] = {
+                              "entity_cik": identifier,
+                              "instant": instant,
+                              "dimensional": dimensional,
+                              "dimensions": dimensions,
+                              "duration": duration
+                          }
+
+                  elif local == "unit":
+                      measures = [
+                          base.normalize(
+                              child.get_text()
+                          ).lower().split(":")[-1]
+                          for child in node.find_all(True)
+                          if local_name(child) == "measure"
+                      ]
+
+                      units[node.get("id")] = (
+                          measures == ["shares"]
+                      )
+
+              allowed = {
+                  "dei:entitycommonstocksharesoutstanding",
+                  "us-gaap:commonstocksharesoutstanding",
+                  "ifrs-full:numberofsharesoutstanding"
+              }
+
+              output = []
+
+              for node in soup.find_all(True):
+                  tag = str(
+                      node.get("name")
+                      or node.name
+                      or ""
+                  ).lower()
+
+                  if tag not in allowed:
+                      continue
+
+                  if str(
+                      node.get("xsi:nil", "")
+                  ).lower() == "true":
+                      continue
+
+                  if node.get("sign") == "-":
+                      continue
+
+                  context_id = node.get("contextref")
+                  context = contexts.get(context_id)
+
+                  if not context:
+                      continue
+
+                  if context["entity_cik"] != cik:
+                      continue
+
+                  if context["duration"]:
+                      continue
+
+                  if not units.get(
+                      node.get("unitref"), False
+                  ):
+                      continue
+
+                  instant = context["instant"]
+
+                  if not valid_fact_date(
+                      instant,
+                      filing["filing_date"]
+                  ):
+                      continue
+
+                  shares = exact_share_number(
+                      base.normalize(node.get_text()),
+                      node.get("scale", "0")
+                  )
+
+                  if shares is None:
+                      continue
+
+                  output.append({
+                      **filing,
+                      "shares": shares,
+                      "shares_date": instant,
+                      "source": "SEC_ADVANCED_XBRL",
+                      "tag": tag,
+                      "context_id": context_id,
+                      "entity_cik": cik,
+                      "identity_match": True,
+                      "dimensional_context": (
+                          context["dimensional"]
+                      ),
+                      "dimensions": context["dimensions"],
+                      "security_class_review_required": True,
+                      "verified": False
+                  })
+
+              return output
+
+          NUMBER = (
+              r"(?P<number>"
+              r"(?:\d{1,3}(?:,\d{3})+|\d+)"
+              r"(?:\.\d+)?)"
+              r"(?:\s+(?P<scale>million|billion|thousand))?"
+          )
+
+          SECURITY = (
+              r"(?:shares\s+of\s+)?"
+              r"(?:common stock|common shares|"
+              r"ordinary shares|"
+              r"class\s+[a-z]\s+ordinary shares|"
+              r"class\s+[a-z]\s+common stock)"
+          )
+
+          TEXT_PATTERNS = [
+              re.compile(
+                  NUMBER + r"\s+" + SECURITY
+                  + r"\s+(?:were\s+|are\s+|was\s+)?"
+                  + r"(?:issued\s+and\s+)?outstanding\b",
+                  re.I
+              ),
+              re.compile(
+                  SECURITY
+                  + r"\s+(?:issued\s+and\s+)?"
+                  + r"outstanding\s*[:\-]?\s*"
+                  + NUMBER,
+                  re.I
+              ),
+              re.compile(
+                  r"(?:had|has|have|there were|"
+                  r"there are)\s+"
+                  + NUMBER + r"\s+" + SECURITY
+                  + r"\s+(?:issued\s+and\s+)?"
+                  + r"outstanding\b",
+                  re.I
+              ),
+              re.compile(
+                  r"(?:number of\s+)?"
+                  + SECURITY
+                  + r"\s+(?:issued\s+and\s+)?"
+                  + r"outstanding\s+(?:was|were|is|are)"
+                  + r"\s+" + NUMBER,
+                  re.I
+              )
+          ]
+
+          TEXT_BLOCK = re.compile(
+              r"\b(?:authorized|reserved|"
+              r"issuable|to be issued|"
+              r"may be issued|will be issued|"
+              r"up to|pro forma|assuming|"
+              r"not outstanding|"
+              r"weighted.average|"
+              r"fully diluted|"
+              r"public float|"
+              r"treasury shares)\b",
+              re.I
+          )
+
+          def extract_advanced_text(text, filing):
+              output = {}
+
+              scales = {
+                  "thousand": 3,
+                  "million": 6,
+                  "billion": 9
+              }
+
+              for pattern in TEXT_PATTERNS:
+                  for match in pattern.finditer(text):
+                      evidence = text[
+                          max(0, match.start() - 140):
+                          min(len(text), match.end() + 100)
+                      ]
+
+                      if TEXT_BLOCK.search(evidence):
+                          continue
+
+                      if base.NEGATED_PATTERN.search(
+                          evidence
+                      ):
+                          continue
+
+                      scale = scales.get(
+                          str(
+                              match.group("scale") or ""
+                          ).lower(),
+                          0
+                      )
+
+                      shares = exact_share_number(
+                          match.group("number"),
+                          scale
+                      )
+
+                      if shares is None:
+                          continue
+
+                      dates = base.extract_dates(
+                          evidence
+                      )
+
+                      share_date = (
+                          dates[0]
+                          if len(dates) == 1
+                          else None
+                      )
+
+                      if not valid_fact_date(
+                          share_date,
+                          filing["filing_date"]
+                      ):
+                          share_date = None
+
+                      fingerprint = digest(
+                          evidence.lower().encode(
+                              "utf-8"
+                          )
+                      )
+
+                      output[fingerprint] = {
+                          **filing,
+                          "shares": shares,
+                          "shares_date": share_date,
+                          "date_candidates": dates,
+                          "source": "SEC_ADVANCED_TEXT",
+                          "evidence": evidence,
+                          "evidence_fingerprint": fingerprint,
+                          "approximate_quantity": scale != 0,
+                          "security_class_review_required": True,
+                          "verified": False
+                      }
+
+              return list(output.values())
+
+          def deduplicate(records):
+              output = {}
+
+              for record in records:
+                  key = (
+                      record.get("source"),
+                      record.get("source_url"),
+                      record.get("accession"),
+                      record.get("document_sha256"),
+                      record.get("tag"),
+                      record.get("context_id"),
+                      record.get("shares"),
+                      record.get("shares_date"),
+                      record.get("evidence_fingerprint")
+                  )
+
+                  output[key] = record
+
+              return list(output.values())
+
+          def structured_candidate(records):
+              eligible = []
+
+              for record in records:
+                  source = record.get("source")
+
+                  if source not in {
+                      "SEC_INLINE_XBRL",
+                      "SEC_ADVANCED_XBRL",
+                      "SEC_COMPANY_FACTS"
+                  }:
+                      continue
+
+                  if source != "SEC_INLINE_XBRL":
+                      if record.get(
+                          "identity_match"
+                      ) is not True:
+                          continue
+
+                  if source != "SEC_COMPANY_FACTS":
+                      if record.get(
+                          "dimensional_context"
+                      ) is not False:
+                          continue
+
+                  if not valid_fact_date(
+                      record.get("shares_date"),
+                      record.get("filing_date")
+                  ):
+                      continue
+
+                  shares = exact_share_number(
+                      record.get("shares")
+                  )
+
+                  if shares is None:
+                      continue
+
+                  eligible.append({
+                      **record,
+                      "shares": shares
+                  })
+
+              if not eligible:
+                  return {
+                      "status": "RECOVERY_UNRESOLVED",
+                      "shares": None,
+                      "shares_date": None,
+                      "verified": False
+                  }
+
+              latest = max(
+                  item["shares_date"]
+                  for item in eligible
+              )
+
+              supporting = [
+                  item for item in eligible
+                  if item["shares_date"] == latest
+              ]
+
+              values = sorted({
+                  item["shares"]
+                  for item in supporting
+              })
+
+              age = (
+                  base.TODAY
+                  - base.iso_date(latest)
+              ).days
+
+              result = {
+                  "shares": None,
+                  "shares_date": latest,
+                  "age_days": age,
+                  "candidate_values": values,
+                  "supporting_facts": supporting,
+                  "source_types": sorted({
+                      item["source"]
+                      for item in supporting
+                  }),
+                  "security_class_review_required": True,
+                  "verified": False
+              }
+
+              if len(values) != 1:
+                  result["status"] = (
+                      "RECOVERY_VALUE_CONFLICT"
+                  )
+
+                  return result
+
+              result["shares"] = values[0]
+
+              result["status"] = (
+                  "RECOVERED_BUT_STALE"
+                  if age > MAX_SHARE_AGE_DAYS
+                  else "RECOVERED_SHARE_CANDIDATE"
+              )
+
+              return result
+
+          def text_candidate(records):
+              eligible = [
+                  item for item in records
+                  if item.get("source") in {
+                      "SEC_TEXT_CANDIDATE",
+                      "SEC_ADVANCED_TEXT"
+                  }
+                  and not item.get(
+                      "approximate_quantity", False
+                  )
+                  and exact_share_number(
+                      item.get("shares")
+                  ) is not None
+                  and valid_fact_date(
+                      item.get("shares_date"),
+                      item.get("filing_date")
+                  )
+              ]
+
+              if not eligible:
+                  return {
+                      "status": "TEXT_UNRESOLVED",
+                      "shares": None,
+                      "verified": False
+                  }
+
+              latest = max(
+                  item["shares_date"]
+                  for item in eligible
+              )
+
+              supporting = [
+                  item for item in eligible
+                  if item["shares_date"] == latest
+              ]
+
+              values = sorted({
+                  exact_share_number(item["shares"])
+                  for item in supporting
+              })
+
+              return {
+                  "status": (
+                      "TEXT_REVIEW_REQUIRED"
+                      if len(values) == 1
+                      else "TEXT_VALUE_CONFLICT"
+                  ),
+                  "shares": (
+                      values[0]
+                      if len(values) == 1
+                      else None
+                  ),
+                  "shares_date": latest,
+                  "candidate_values": values,
+                  "supporting_facts": supporting,
+                  "verified": False,
+                  "eligible_for_market_cap": False
+              }
+
+          def review_document(filing, cik, origin):
+              raw = base.fetch_sec(
+                  filing["source_url"], "html"
+              )
+
+              text = base.document_text(raw)
+
+              require(
+                  bool(text),
+                  "EMPTY_DOCUMENT_TEXT"
+              )
+
+              sha = digest(raw)
+
+              records = (
+                  extract_advanced_xbrl(
+                      raw, filing, cik
+                  )
+                  + base.extract_text_share_candidates(
+                      text, filing
+                  )
+                  + extract_advanced_text(
+                      text, filing
+                  )
+              )
+
+              events = base.extract_capital_events(
+                  text, filing
+              )
+
+              for record in records:
+                  record["document_sha256"] = sha
+                  record["document_origin"] = origin
+                  record["verified"] = False
+
+              for event in events:
+                  event["document_sha256"] = sha
+                  event["document_origin"] = origin
+                  event["execution_verified"] = False
+                  event["event_date_verified"] = False
+                  event["capital_adjustment_applied"] = False
+
+              return {
+                  **filing,
+                  "document_sha256": sha,
+                  "document_origin": origin,
+                  "share_records": records,
+                  "event_records": events,
+                  "verified": False,
+                  "full_document_review_completed": False
+              }
+
+          def self_tests():
+              tests = []
+
+              def check(name, condition):
+                  require(condition, name)
+                  tests.append(name)
+
+              today = base.TODAY.isoformat()
+
+              check(
+                  "integer_share",
+                  exact_share_number("1,250") == 1250
+              )
+
+              check(
+                  "decimal_scale",
+                  exact_share_number("1.25", 6)
+                  == 1250000
+              )
+
+              check(
+                  "fraction_blocked",
+                  exact_share_number("1.25") is None
+              )
+
+              check(
+                  "missing_not_zero",
+                  exact_share_number(None) is None
+              )
+
+              check(
+                  "negative_blocked",
+                  exact_share_number("-100") is None
+              )
+
+              check(
+                  "zero_blocked",
+                  exact_share_number("0") is None
+              )
+
+              check(
+                  "malformed_number_blocked",
+                  exact_share_number("1,2,3") is None
+              )
+
+              check(
+                  "future_date_blocked",
+                  not valid_fact_date(
+                      "2999-01-01", today
+                  )
+              )
+
+              check(
+                  "strict_market_cap",
+                  not (5000000 < MARKET_CAP_LIMIT)
+              )
+
+              sample = {
+                  "shares": 100,
+                  "shares_date": today,
+                  "filing_date": today,
+                  "source": "SEC_ADVANCED_XBRL",
+                  "identity_match": True,
+                  "dimensional_context": False
+              }
+
+              check(
+                  "structured_candidate",
+                  structured_candidate(
+                      [sample]
+                  )["shares"] == 100
+              )
+
+              check(
+                  "structured_not_verified",
+                  structured_candidate(
+                      [sample]
+                  )["verified"] is False
+              )
+
+              check(
+                  "same_date_conflict",
+                  structured_candidate([
+                      sample,
+                      {**sample, "shares": 200}
+                  ])["shares"] is None
+              )
+
+              check(
+                  "wrong_identity_blocked",
+                  structured_candidate([
+                      {
+                          **sample,
+                          "identity_match": False
+                      }
+                  ])["shares"] is None
+              )
+
+              check(
+                  "dimensional_fact_blocked",
+                  structured_candidate([
+                      {
+                          **sample,
+                          "dimensional_context": True
+                      }
+                  ])["shares"] is None
+              )
+
+              text_sample = {
+                  **sample,
+                  "source": "SEC_ADVANCED_TEXT"
+              }
+
+              check(
+                  "text_not_promoted",
+                  structured_candidate(
+                      [text_sample]
+                  )["shares"] is None
+              )
+
+              check(
+                  "text_separate_channel",
+                  text_candidate(
+                      [text_sample]
+                  )["shares"] == 100
+              )
+
+              check(
+                  "text_market_cap_blocked",
+                  text_candidate(
+                      [text_sample]
+                  )["eligible_for_market_cap"] is False
+              )
+
+              check(
+                  "duplicate_removed",
+                  len(deduplicate(
+                      [sample, sample]
+                  )) == 1
+              )
+
+              check(
+                  "empty_recovery",
+                  structured_candidate(
+                      []
+                  )["shares"] is None
+              )
+
+              filing = {
+                  "accession": "TEST",
+                  "filing_date": today,
+                  "form": "20-F",
+                  "source_url": (
+                      "https://www.sec.gov/test"
+                  )
+              }
+
+              text = (
+                  f"As of {today}, the company had "
+                  "125,000 ordinary shares outstanding."
+              )
+
+              records = extract_advanced_text(
+                  text, filing
+              )
+
+              check(
+                  "ordinary_shares_extracted",
+                  any(
+                      item["shares"] == 125000
+                      for item in records
+                  )
+              )
+
+              check(
+                  "authorized_shares_blocked",
+                  extract_advanced_text(
+                      "Authorized: 125,000 ordinary "
+                      "shares outstanding.",
+                      filing
+                  ) == []
+              )
+
+              raw = f'''
+              <xbrli:context id="c1">
+                <xbrli:entity>
+                  <xbrli:identifier>
+                    0000000123
+                  </xbrli:identifier>
+                </xbrli:entity>
+                <xbrli:period>
+                  <xbrli:instant>{today}</xbrli:instant>
+                </xbrli:period>
+              </xbrli:context>
+              <xbrli:unit id="u1">
+                <xbrli:measure>shares</xbrli:measure>
+              </xbrli:unit>
+              <ix:nonfraction
+                name="dei:EntityCommonStockSharesOutstanding"
+                contextref="c1"
+                unitref="u1"
+                scale="6">1.25</ix:nonfraction>
+              '''.encode("utf-8")
+
+              check(
+                  "advanced_xbrl_scale",
+                  extract_advanced_xbrl(
+                      raw, filing, "0000000123"
+                  )[0]["shares"] == 1250000
+              )
+
+              check(
+                  "xbrl_entity_mismatch",
+                  extract_advanced_xbrl(
+                      raw, filing, "0000000456"
+                  ) == []
+              )
+
+              check(
+                  "xbrl_missing_unit",
+                  extract_advanced_xbrl(
+                      raw.replace(
+                          b'unitref="u1"',
+                          b'unitref="unknown"'
+                      ),
+                      filing,
+                      "0000000123"
+                  ) == []
+              )
+
+              payload = {
+                  "cik": 123,
+                  "facts": {
+                      "dei": {
+                          "EntityCommonStockSharesOutstanding": {
+                              "units": {
+                                  "shares": [{
+                                      "val": 125000,
+                                      "end": today,
+                                      "filed": today,
+                                      "accn": (
+                                          "0000000123-26-000001"
+                                      ),
+                                      "form": "10-Q"
+                                  }]
+                              }
+                          }
+                      }
+                  }
+              }
+
+              facts = extract_company_facts(
+                  payload,
+                  "0000000123",
+                  "https://data.sec.gov/test"
+              )
+
+              check(
+                  "company_facts_extracted",
+                  len(facts) == 1
+                  and facts[0]["shares"] == 125000
+              )
+
+              check(
+                  "company_facts_not_verified",
+                  facts[0]["verified"] is False
+              )
+
+              check(
+                  "company_facts_candidate",
+                  structured_candidate(
+                      facts
+                  )["shares"] == 125000
+              )
+
+              return tests
+
+          def main():
+              inherited_base_tests = (
+                  base.run_self_tests()
+              )
+
+              inherited_v201_tests = (
+                  previous_engine.self_tests()
+              )
+
+              tests = self_tests()
+
+              require(
+                  len(inherited_base_tests) == 37,
+                  "BASE_TEST_COUNT_MISMATCH"
+              )
+
+              require(
+                  len(inherited_v201_tests) == 24,
+                  "V201_TEST_COUNT_MISMATCH"
+              )
+
+              print(
+                  "INHERITED SELF TESTS PASSED:",
+                  len(inherited_base_tests)
+                  + len(inherited_v201_tests)
+              )
+
+              print(
+                  "NEW SELF TESTS PASSED:",
+                  len(tests)
+              )
+
+              previous = load(
+                  "inherited-v201",
+                  "capital-intelligence-v201.json"
+              )
+
+              diagnostic = load(
+                  "inherited-v201",
+                  "capital-diagnostic-v201.json"
+              )
+
+              require(
+                  previous.get("summary") == diagnostic,
+                  "INHERITED_DIAGNOSTIC_MISMATCH"
+              )
+
+              require(
+                  diagnostic.get("version") ==
+                  "CAPITAL-INTELLIGENCE-V2.0.1",
+                  "INVALID_INHERITED_VERSION"
+              )
+
+              for field in (
+                  "test_passed",
+                  "capital_protection_ok",
+                  "canonical_timeline_preserved",
+                  "missing_is_not_zero"
+              ):
+                  require(
+                      diagnostic.get(field) is True,
+                      "INHERITED_PROTECTION_FAILED: "
+                      + field
+                  )
+
+              for field, expected in {
+                  "self_tests_passed": 61,
+                  "documents_inherited": 428,
+                  "effect_documents_preserved": 27,
+                  "historical_hash_differences_unresolved": 57,
+                  "final_verified_matches": 0
+              }.items():
+                  require(
+                      diagnostic.get(field) == expected,
+                      "INHERITED_VALUE_MISMATCH: "
+                      + field
+                  )
+
+              results = copy.deepcopy(
+                  previous["results"]
+              )
+
+              groups = copy.deepcopy(
+                  previous[
+                      "inherited_capital_event_groups"
+                  ]
+              )
+
+              require(
+                  len(results) == 18
+                  and len({
+                      item["symbol"]
+                      for item in results
+                  }) == 18,
+                  "INVALID_SYMBOL_COUNT"
+              )
+
+              require(
+                  len(groups) == 4,
+                  "INVALID_EVENT_GROUP_COUNT"
+              )
+
+              require(
+                  {
+                      item["symbol"]
+                      for item in results
+                      if item.get("recovery_required")
+                  } == TARGETS,
+                  "INVALID_RECOVERY_TARGETS"
+              )
+
+              memory = {
+                  "version": VERSION,
+                  "inherited_run_id": os.environ.get(
+                      "INHERITED_RUN_ID"
+                  ),
+                  "symbols": {}
+              }
+
+              if os.environ.get("RESUME_RUN_ID"):
+                  restored = load(
+                      "inherited-v202",
+                      "capital-memory-v202.json"
+                  )
+
+                  require(
+                      restored.get("version") == VERSION,
+                      "INVALID_MEMORY_VERSION"
+                  )
+
+                  require(
+                      restored.get("inherited_run_id")
+                      == memory["inherited_run_id"],
+                      "MEMORY_LINEAGE_MISMATCH"
+                  )
+
+                  memory = restored
+
+              reports = []
+              all_errors = []
+
+              for item in results:
+                  symbol = item["symbol"]
+
+                  if symbol not in TARGETS:
+                      continue
+
+                  print("=" * 65)
+                  print("PROCESSING:", symbol)
+
+                  cik = base.normalize_cik(
+                      item.get("cik")
+                  )
+
+                  require(
+                      cik is not None,
+                      "MISSING_CIK: " + symbol
+                  )
+
+                  inherited = item.get(
+                      "advanced_recovery_v201", {}
+                  )
+
+                  old_records = copy.deepcopy(
+                      inherited.get(
+                          "combined_share_records", []
+                      )
+                  )
+
+                  old_candidate = inherited.get(
+                      "combined_candidate", {}
+                  )
+
+                  state = memory["symbols"].setdefault(
+                      symbol,
+                      {
+                          "cik": cik,
+                          "documents": {},
+                          "indexes": {},
+                          "history": {}
+                      }
+                  )
+
+                  require(
+                      state.get("cik") == cik,
+                      "MEMORY_CIK_MISMATCH"
+                  )
+
+                  errors = []
+                  facts = []
+                  new_reviews = []
+                  new_indexes = 0
+                  primary_available = None
+                  index_available = None
+                  history_available = None
+                  history_truncated = True
+                  exhibit_available = None
+
+                  inherited_urls = {
+                      record.get("source_url")
+                      for record in (
+                          item.get("document_reviews", [])
+                          + inherited.get(
+                              "document_reviews", []
+                          )
+                      )
+                  }
+
+                  inherited_indexes = {
+                      record.get("source_url")
+                      for record in inherited.get(
+                          "exhibit_index_reviews", []
+                      )
+                  }
+
+                  def checkpoint():
+                      save(MEMORY_FILE, memory)
+
+                  def record_error(stage, url, error):
+                      errors.append({
+                          "symbol": symbol,
+                          "stage": stage,
+                          "source_url": url,
+                          "error": str(error)
+                      })
+
+                  def process_document(
+                      filing, origin
+                  ):
+                      url = filing["source_url"]
+
+                      if not time_available():
+                          return False
+
+                      if (
+                          url in state["documents"]
+                          or url in inherited_urls
+                      ):
+                          return False
+
+                      try:
+                          review = review_document(
+                              filing, cik, origin
+                          )
+
+                          state["documents"][url] = review
+
+                          new_reviews.append(review)
+
+                          checkpoint()
+
+                          return True
+
+                      except Exception as error:
+                          record_error(
+                              origin, url, error
+                          )
+
+                          return False
+
+                  def current_records():
+                      return deduplicate(
+                          old_records
+                          + facts
+                          + [
+                              record
+                              for review in
+                              state["documents"].values()
+                              for record in
+                              review["share_records"]
+                          ]
+                      )
+
+                  if time_available():
+                      facts_url = (
+                          "https://data.sec.gov/api/xbrl/"
+                          f"companyfacts/CIK{cik}.json"
+                      )
+
+                      try:
+                          raw = base.fetch_sec(
+                              facts_url, "json"
+                          )
+
+                          facts = extract_company_facts(
+                              json.loads(raw),
+                              cik,
+                              facts_url
+                          )
+
+                          for fact in facts:
+                              fact["document_sha256"] = (
+                                  digest(raw)
+                              )
+
+                      except Exception as error:
+                          record_error(
+                              "COMPANY_FACTS",
+                              facts_url,
+                              error
+                          )
+
+                  try:
+                      if not time_available():
+                          raise RuntimeError(
+                              "TIME_BUDGET_REACHED"
+                          )
+
+                      submissions_url = (
+                          "https://data.sec.gov/"
+                          f"submissions/CIK{cik}.json"
+                      )
+
+                      raw = base.fetch_sec(
+                          submissions_url, "json"
+                      )
+
+                      submissions = json.loads(raw)
+
+                      require(
+                          base.normalize_cik(
+                              submissions.get("cik")
+                          ) == cik,
+                          "SEC_CIK_MISMATCH"
+                      )
+
+                      filings = {
+                          filing["accession"]: filing
+                          for filing in base.extract_filings(
+                              submissions, cik
+                          )
+                      }
+
+                      descriptors = (
+                          previous_engine.history_descriptors(
+                              submissions, cik
+                          )
+                      )
+
+                      history_available = len(descriptors)
+
+                      selected_history = descriptors[
+                          :MAX_HISTORY_FILES
+                      ]
+
+                      for descriptor in selected_history:
+                          if not time_available():
+                              break
+
+                          name = descriptor["name"]
+
+                          if name not in state["history"]:
+                              url = (
+                                  "https://data.sec.gov/"
+                                  "submissions/" + name
+                              )
+
+                              try:
+                                  raw = base.fetch_sec(
+                                      url, "json"
+                                  )
+
+                                  state["history"][name] = {
+                                      "source_url": url,
+                                      "sha256": digest(raw),
+                                      "filings": (
+                                          previous_engine.parse_history(
+                                              json.loads(raw),
+                                              cik
+                                          )
+                                      )
+                                  }
+
+                                  checkpoint()
+
+                              except Exception as error:
+                                  record_error(
+                                      "HISTORY",
+                                      url, error
+                                  )
+
+                                  continue
+
+                      for history in state[
+                          "history"
+                      ].values():
+                          for filing in history["filings"]:
+                              filings.setdefault(
+                                  filing["accession"],
+                                  filing
+                              )
+
+                      history_truncated = (
+                          len(state["history"])
+                          < history_available
+                      )
+
+                      primary = prioritize([
+                          filing
+                          for filing in filings.values()
+                          if filing["form"] in (
+                              base.RECOVERY_FORMS
+                              | {"S-3", "S-3/A"}
+                          )
+                          and filing["source_url"]
+                          not in inherited_urls
+                          and filing["source_url"]
+                          not in state["documents"]
+                      ])
+
+                      primary_available = len(primary)
+
+                      candidate = structured_candidate(
+                          current_records()
+                      )
+
+                      primary_budget = (
+                          12
+                          if candidate["status"]
+                          == "RECOVERED_SHARE_CANDIDATE"
+                          else MAX_PRIMARY_DOCUMENTS
+                      )
+
+                      for filing in primary[
+                          :primary_budget
+                      ]:
+                          if not time_available():
+                              break
+
+                          process_document(
+                              filing,
+                              "ADAPTIVE_PRIMARY"
+                          )
+
+                      index_pool = []
+
+                      for filing in prioritize(
+                          list(filings.values())
+                      ):
+                          if filing["form"] not in (
+                              base.RECOVERY_FORMS
+                              | {"S-3", "S-3/A"}
+                          ):
+                              continue
+
+                          directory = (
+                              previous_engine.filing_directory(
+                                  cik,
+                                  filing["accession"]
+                              )
+                          )
+
+                          if directory is None:
+                              continue
+
+                          index_url = (
+                              directory
+                              + filing["accession"]
+                              + "-index.htm"
+                          )
+
+                          index_pool.append({
+                              "filing": filing,
+                              "directory": directory,
+                              "index_url": index_url
+                          })
+
+                      index_available = len(index_pool)
+
+                      pending_indexes = [
+                          entry for entry in index_pool
+                          if entry["index_url"]
+                          not in state["indexes"]
+                      ]
+
+                      pending_indexes.sort(
+                          key=lambda entry: (
+                              entry["index_url"]
+                              in inherited_indexes
+                          )
+                      )
+
+                      candidate = structured_candidate(
+                          current_records()
+                      )
+
+                      index_budget = (
+                          INITIAL_INDEX_BUDGET
+                          if candidate["status"]
+                          == "RECOVERED_SHARE_CANDIDATE"
+                          else DEEP_INDEX_BUDGET
+                      )
+
+                      for entry in pending_indexes[
+                          :index_budget
+                      ]:
+                          if not time_available():
+                              break
+
+                          url = entry["index_url"]
+
+                          try:
+                              raw = base.fetch_sec(
+                                  url, "html"
+                              )
+
+                              exhibits = (
+                                  previous_engine.extract_exhibits(
+                                      raw,
+                                      entry["directory"]
+                                  )
+                              )
+
+                              state["indexes"][url] = {
+                                  "source_url": url,
+                                  "sha256": digest(raw),
+                                  "filing": entry["filing"],
+                                  "exhibits": exhibits
+                              }
+
+                              new_indexes += 1
+
+                              checkpoint()
+
+                          except Exception as error:
+                              record_error(
+                                  "EXHIBIT_INDEX",
+                                  url, error
+                              )
+
+                      pending_exhibits = {}
+
+                      for index in state[
+                          "indexes"
+                      ].values():
+                          for exhibit in index["exhibits"]:
+                              url = exhibit["source_url"]
+
+                              if (
+                                  url in inherited_urls
+                                  or url in state["documents"]
+                              ):
+                                  continue
+
+                              pending_exhibits[url] = {
+                                  **index["filing"],
+                                  **exhibit
+                              }
+
+                      exhibit_pool = sorted(
+                          pending_exhibits.values(),
+                          key=lambda exhibit: (
+                              exhibit["priority"],
+                              -base.iso_date(
+                                  exhibit["filing_date"]
+                              ).toordinal()
+                          )
+                      )
+
+                      exhibit_available = len(
+                          exhibit_pool
+                      )
+
+                      attempted = 0
+                      per_filing = Counter()
+
+                      for exhibit in exhibit_pool:
+                          if (
+                              attempted
+                              >= MAX_EXHIBITS_PER_SYMBOL
+                              or not time_available()
+                          ):
+                              break
+
+                          accession = exhibit["accession"]
+
+                          if (
+                              per_filing[accession]
+                              >= MAX_EXHIBITS_PER_FILING
+                          ):
+                              continue
+
+                          attempted += 1
+                          per_filing[accession] += 1
+
+                          process_document(
+                              exhibit,
+                              "ADAPTIVE_EXHIBIT"
+                          )
+
+                  except Exception as error:
+                      record_error(
+                          "SYMBOL_PROCESSING",
+                          None,
+                          error
+                      )
+
+                  records = current_records()
+
+                  candidate = structured_candidate(
+                      records
+                  )
+
+                  text_review = text_candidate(
+                      records
+                  )
+
+                  text_conflict = (
+                      candidate.get("shares") is not None
+                      and text_review.get("shares")
+                      is not None
+                      and candidate.get("shares_date")
+                      == text_review.get("shares_date")
+                      and candidate["shares"]
+                      != text_review["shares"]
+                  )
+
+                  comparison = base.compare_candidates(
+                      old_candidate,
+                      candidate
+                  )
+
+                  state["last_candidate"] = candidate
+
+                  state["last_checked_at"] = (
+                      datetime.now(timezone.utc)
+                      .isoformat()
+                  )
+
+                  checkpoint()
+
+                  coverage = {
+                      "history_files_available": (
+                          history_available
+                      ),
+                      "history_files_saved": len(
+                          state["history"]
+                      ),
+                      "history_truncated": (
+                          history_truncated
+                      ),
+                      "primary_documents_pending_at_start": (
+                          primary_available
+                      ),
+                      "exhibit_indexes_available": (
+                          index_available
+                      ),
+                      "inherited_indexes_reviewed": len(
+                          inherited_indexes
+                      ),
+                      "v202_indexes_saved": len(
+                          state["indexes"]
+                      ),
+                      "new_indexes_reviewed": (
+                          new_indexes
+                      ),
+                      "unique_indexes_reviewed": len(
+                          inherited_indexes
+                          | set(state["indexes"])
+                      ),
+                      "exhibit_documents_pending_at_start": (
+                          exhibit_available
+                      ),
+                      "new_documents_reviewed": len(
+                          new_reviews
+                      ),
+                      "v202_documents_saved": len(
+                          state["documents"]
+                      ),
+                      "time_budget_remaining": (
+                          time_available()
+                      ),
+                      "exhaustive_review_completed": False
+                  }
+
+                  item["adaptive_recovery_v202"] = {
+                      "previous_candidate": old_candidate,
+                      "structured_candidate": candidate,
+                      "text_candidate": text_review,
+                      "structured_text_conflict": (
+                          text_conflict
+                      ),
+                      "comparison": comparison,
+                      "combined_share_records": records,
+                      "company_facts_records": facts,
+                      "document_reviews": list(
+                          state["documents"].values()
+                      ),
+                      "exhibit_index_reviews": list(
+                          state["indexes"].values()
+                      ),
+                      "coverage": coverage,
+                      "source_errors": errors,
+                      "verified": False
+                  }
+
+                  item["final_verified"] = False
+                  item["verified_shares"] = None
+                  item["adjusted_shares"] = None
+                  item["verified_market_cap"] = None
+
+                  report = {
+                      "symbol": symbol,
+                      "previous_status": (
+                          old_candidate.get("status")
+                      ),
+                      "previous_shares": (
+                          old_candidate.get("shares")
+                      ),
+                      "previous_shares_date": (
+                          old_candidate.get("shares_date")
+                      ),
+                      "new_status": candidate["status"],
+                      "new_shares": candidate.get(
+                          "shares"
+                      ),
+                      "new_shares_date": candidate.get(
+                          "shares_date"
+                      ),
+                      "age_days": candidate.get(
+                          "age_days"
+                      ),
+                      "source_types": candidate.get(
+                          "source_types", []
+                      ),
+                      "comparison": comparison,
+                      "text_status": text_review["status"],
+                      "text_shares": text_review.get(
+                          "shares"
+                      ),
+                      "structured_text_conflict": (
+                          text_conflict
+                      ),
+                      "company_facts_candidates": len(
+                          facts
+                      ),
+                      "advanced_xbrl_candidates": sum(
+                          record.get("source")
+                          == "SEC_ADVANCED_XBRL"
+                          for record in records
+                      ),
+                      "advanced_text_candidates": sum(
+                          record.get("source")
+                          == "SEC_ADVANCED_TEXT"
+                          for record in records
+                      ),
+                      "coverage": coverage,
+                      "source_errors": len(errors),
+                      "verified": False
+                  }
+
+                  reports.append(report)
+                  all_errors.extend(errors)
+
+                  print(json.dumps(
+                      report,
+                      indent=2,
+                      ensure_ascii=False
+                  ))
+
+              protection_ok = all(
+                  item.get("final_verified") is False
+                  and item.get("verified_shares") is None
+                  and item.get("adjusted_shares") is None
+                  and item.get("verified_market_cap") is None
+                  and item.get(
+                      "automatic_split_adjustment_applied"
+                  ) is False
+                  and item.get(
+                      "automatic_issuance_adjustment_applied"
+                  ) is False
+                  and item.get(
+                      "market_cap_independently_verified"
+                  ) is False
+                  for item in results
+              )
+
+              canonical_preserved = (
+                  groups == previous[
+                      "inherited_capital_event_groups"
+                  ]
+              )
+
+              summary = {
+                  "version": VERSION,
+                  "checked_at": NOW.isoformat(),
+                  "test_scope": (
+                      "ADAPTIVE_DEEP_RECOVERY_AND_"
+                      "STRUCTURED_SHARE_INTELLIGENCE"
+                  ),
+                  "inherited_version": diagnostic[
+                      "version"
+                  ],
+                  "inherited_run_id": os.environ.get(
+                      "INHERITED_RUN_ID"
+                  ),
+                  "resume_run_id": os.environ.get(
+                      "RESUME_RUN_ID"
+                  ) or None,
+                  "previous_versions_preserved": True,
+                  "inherited_self_tests_passed": 61,
+                  "new_self_tests_passed": len(tests),
+                  "self_tests_passed": 61 + len(tests),
+                  "symbols_tested": len(results),
+                  "documents_inherited": 428,
+                  "effect_documents_preserved": 27,
+                  "inherited_capital_event_groups": len(
+                      groups
+                  ),
+                  "canonical_timeline_preserved": (
+                      canonical_preserved
+                  ),
+                  "historical_hash_differences_unresolved": 57,
+                  "historical_change_cause_proven": False,
+                  "all_hash_differences_resolved": False,
+                  "recovery_targets": len(TARGETS),
+                  "recovery_targets_processed": len(
+                      reports
+                  ),
+                  "recovery_status_counts": dict(
+                      Counter(
+                          item["new_status"]
+                          for item in reports
+                      )
+                  ),
+                  "recovery_comparison_counts": dict(
+                      Counter(
+                          item["comparison"]
+                          for item in reports
+                      )
+                  ),
+                  "company_facts_candidates": sum(
+                      item["company_facts_candidates"]
+                      for item in reports
+                  ),
+                  "advanced_xbrl_candidates": sum(
+                      item["advanced_xbrl_candidates"]
+                      for item in reports
+                  ),
+                  "advanced_text_candidates": sum(
+                      item["advanced_text_candidates"]
+                      for item in reports
+                  ),
+                  "structured_text_conflicts": sum(
+                      item["structured_text_conflict"]
+                      for item in reports
+                  ),
+                  "new_documents_reviewed": sum(
+                      item["coverage"][
+                          "new_documents_reviewed"
+                      ]
+                      for item in reports
+                  ),
+                  "new_exhibit_indexes_reviewed": sum(
+                      item["coverage"][
+                          "new_indexes_reviewed"
+                      ]
+                      for item in reports
+                  ),
+                  "sec_source_errors": len(all_errors),
+                  "sec_requests_successful": sum(
+                      entry.get("status") == "SUCCESS"
+                      for entry in base.REQUEST_LOG
+                  ),
+                  "memory_saved": MEMORY_FILE.exists(),
+                  "resume_supported": True,
+                  "time_budget_remaining": time_available(),
+                  "bounded_search_completed": (
+                      not all_errors
+                      and time_available()
+                  ),
+                  "recovery_results": reports,
+                  "preliminary_candidates": diagnostic.get(
+                      "preliminary_candidates", []
+                  ),
+                  "market_cap_limit_usd": MARKET_CAP_LIMIT,
+                  "maximum_share_age_days": (
+                      MAX_SHARE_AGE_DAYS
+                  ),
+                  "historical_submissions_review_completed": False,
+                  "exhibits_review_completed": False,
+                  "full_document_review_completed": False,
+                  "market_data_refreshed": False,
+                  "reverse_split_verified": False,
+                  "share_issuance_verified": False,
+                  "timeline_event_dates_verified": False,
+                  "share_recovery_verified": False,
+                  "common_stock_verified": False,
+                  "market_cap_independently_verified": False,
+                  "automatic_split_adjustment_applied": False,
+                  "automatic_issuance_adjustment_applied": False,
+                  "missing_is_not_zero": True,
+                  "final_verified_matches": 0,
+                  "capital_protection_ok": protection_ok
+              }
+
+              summary["test_passed"] = (
+                  len(tests) == 27
+                  and len(results) == 18
+                  and len(reports) == 8
+                  and len(groups) == 4
+                  and canonical_preserved
+                  and protection_ok
+                  and summary["memory_saved"]
+                  and not all_errors
+                  and summary["bounded_search_completed"]
+              )
+
+              report = {
+                  "summary": summary,
+                  "self_tests": {
+                      "v200": inherited_base_tests,
+                      "v201": inherited_v201_tests,
+                      "v202": tests
+                  },
+                  "results": results,
+                  "inherited_capital_event_groups": groups,
+                  "source_errors": all_errors,
+                  "sec_request_log": base.REQUEST_LOG,
+                  "inherited_diagnostic": diagnostic
+              }
+
+              save(
+                  "capital-intelligence-v202.json",
+                  report
+              )
+
+              save(
+                  "capital-diagnostic-v202.json",
+                  summary
+              )
+
+              save(
+                  "capital-source-manifest-v202.json",
+                  base.REQUEST_LOG
+              )
+
+              save(MEMORY_FILE, memory)
+
+              output = json.dumps(
+                  summary,
+                  indent=2,
+                  ensure_ascii=False
+              )
+
+              print("=" * 72)
+              print("FINAL V2.0.2 COMPACT DIAGNOSTIC")
+              print("=" * 72)
+              print(output)
+              print("=" * 72)
+
+              summary_path = os.environ.get(
+                  "GITHUB_STEP_SUMMARY"
+              )
+
+              if summary_path:
+                  with open(
+                      summary_path,
+                      "a",
+                      encoding="utf-8"
+                  ) as handle:
+                      handle.write(
+                          "## Capital Intelligence V2.0.2\n"
+                          "```json\n"
+                          + output
+                          + "\n```\n"
+                      )
+
+              require(
+                  summary["test_passed"],
+                  "V2.0.2 REVIEW OR RESUME REQUIRED"
+              )
+
+              print(
+                  "V2.0.2 ADAPTIVE RECOVERY TEST PASSED"
+              )
+
+              print(
+                  "EVIDENCE MEMORY SAVED"
+              )
+
+              print(
+                  "CANONICAL CAPITAL EVENTS PRESERVED"
+              )
+
+              print(
+                  "HISTORICAL HASH LIMITATIONS PRESERVED"
+              )
+
+              print(
+                  "NO UNVERIFIED SHARE PROMOTION"
+              )
+
+              print(
+                  "NO AUTOMATIC CAPITAL ADJUSTMENTS"
+              )
+
+              print(
+                  "NO UNVERIFIED MARKET CAP PROMOTION"
+              )
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+          python -m py_compile capital-engine-v202.py
+
+      - name: Run Capital Intelligence V2.0.2
+        env:
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          INHERITED_RUN_ID: ${{ inputs.inherited_run_id }}
+          RESUME_RUN_ID: ${{ inputs.resume_run_id }}
+        run: |
+          python -u capital-engine-v202.py
+
+      - name: Validate final V2.0.2 report
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "capital-diagnostic-v202.json",
+              encoding="utf-8"
+          ) as handle:
+              report = json.load(handle)
+
+          assert report["test_passed"] is True
+          assert report["capital_protection_ok"] is True
+          assert report["self_tests_passed"] == 88
+          assert report["symbols_tested"] == 18
+          assert report["recovery_targets_processed"] == 8
+          assert report["documents_inherited"] == 428
+          assert report["effect_documents_preserved"] == 27
+          assert report["canonical_timeline_preserved"] is True
+          assert report["final_verified_matches"] == 0
+          assert report["missing_is_not_zero"] is True
+          assert report["market_cap_limit_usd"] == 5000000
+          assert report["historical_hash_differences_unresolved"] == 57
+          assert report["automatic_split_adjustment_applied"] is False
+          assert report["automatic_issuance_adjustment_applied"] is False
+          assert report["memory_saved"] is True
+
+          print("FINAL V2.0.2 VALIDATION PASSED")
+          PY
+
+      - name: Upload V2.0.2 reports and memory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v202-report
+          path: |
+            capital-intelligence-v202.json
+            capital-diagnostic-v202.json
+            capital-source-manifest-v202.json
+            capital-memory-v202.json
+            capital-engine-v202.py
+            sec-evidence-v202/
+          retention-days: 90
+          if-no-files-found: warn
