@@ -1,0 +1,599 @@
+name: Abu Hisham Capital Intelligence V1.9.3
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v193
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Download inherited V1.9.2 evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v192-report
+          run-id: "49174955039"
+          github-token: ${{ github.token }}
+          path: inherited-v192
+
+      - name: Build Capital Evidence Intelligence V1.9.3
+        run: |
+          cat > capital-engine-v193.py <<'PY'
+          import json
+          import re
+          import hashlib
+          from pathlib import Path
+          from collections import Counter
+          from datetime import datetime, timezone
+
+          VERSION = "CAPITAL-INTELLIGENCE-V1.9.3"
+          MARKET_CAP_LIMIT = 5000000
+
+          SOURCE = Path(
+              "inherited-v192/capital-intelligence-v192.json"
+          )
+
+          OUTPUT = Path(
+              "capital-intelligence-v193.json"
+          )
+
+          DIAGNOSTIC = Path(
+              "capital-diagnostic-v193.json"
+          )
+
+          def normalize(value):
+              return re.sub(
+                  r"\s+", " ", str(value or "")
+              ).strip()
+
+          def classify_evidence(event, kind):
+              text = normalize(
+                  event.get("evidence")
+              )
+
+              phrase = normalize(
+                  event.get("matched_phrase")
+              )
+
+              lower = text.lower()
+
+              if not text:
+                  return "MISSING_CONTEXT"
+
+              if kind == "SHARE_ISSUANCE":
+
+                  if re.search(
+                      r"\bissued\s+(?:a|an|its|the)\s+"
+                      r"(?:press release|statement|report|notice)",
+                      lower
+                  ) and not re.search(
+                      r"\b(?:issued|sold|delivered)\s+"
+                      r"(?:approximately\s+)?"
+                      r"[\d,]+\s+(?:ordinary\s+|common\s+)?shares",
+                      lower
+                  ):
+                      return "NON_CAPITAL_CONTEXT_CANDIDATE"
+
+                  if re.search(
+                      r"\b(?:no shares were issued|"
+                      r"has not issued|"
+                      r"have not issued|"
+                      r"did not issue)\b",
+                      lower
+                  ):
+                      return "NEGATED_ISSUANCE_CONTEXT"
+
+                  if re.search(
+                      r"\b(?:may issue|will issue|"
+                      r"intends to issue|"
+                      r"proposes to issue|"
+                      r"expects to issue|"
+                      r"issuable|up to)\b",
+                      lower
+                  ):
+                      return "POTENTIAL_ISSUANCE_CONTEXT"
+
+                  if re.search(
+                      r"\b(?:registration statement|"
+                      r"registered for resale|"
+                      r"resale prospectus)\b",
+                      lower
+                  ):
+                      return "REGISTRATION_CONTEXT"
+
+                  if re.search(
+                      r"\b(?:authorized shares|"
+                      r"authorized share capital|"
+                      r"shares authorized)\b",
+                      lower
+                  ):
+                      return "AUTHORIZED_CAPITAL_CONTEXT"
+
+                  if re.search(
+                      r"\b(?:issued|sold|delivered)\s+"
+                      r"(?:an aggregate of\s+)?"
+                      r"(?:approximately\s+)?"
+                      r"[\d,]+\s+"
+                      r"(?:ordinary\s+|common\s+)?shares\b",
+                      lower
+                  ):
+                      return "ISSUANCE_EXECUTION_CANDIDATE"
+
+                  if re.search(
+                      r"\b(?:closed|completed|consummated)\b",
+                      lower
+                  ) and re.search(
+                      r"\b(?:offering|placement|"
+                      r"purchase agreement)\b",
+                      lower
+                  ):
+                      return "OFFERING_CLOSING_CANDIDATE"
+
+                  return "ISSUANCE_CONTEXT_REVIEW_REQUIRED"
+
+              if kind == "REVERSE_SPLIT":
+
+                  if not re.search(
+                      r"reverse\s+(?:stock\s+)?split|"
+                      r"share consolidation",
+                      lower
+                  ):
+                      return "SPLIT_CONTEXT_REVIEW_REQUIRED"
+
+                  if re.search(
+                      r"\b(?:did not implement|"
+                      r"was not implemented|"
+                      r"has not effected)\b",
+                      lower
+                  ):
+                      return "NEGATED_SPLIT_CONTEXT"
+
+                  if re.search(
+                      r"\b(?:may|might|proposed|"
+                      r"subject to|if approved|"
+                      r"will become effective|"
+                      r"expects to effect)\b",
+                      lower
+                  ):
+                      return "POTENTIAL_SPLIT_CONTEXT"
+
+                  if re.search(
+                      r"\b(?:became effective|"
+                      r"was effected|"
+                      r"was implemented|"
+                      r"effected a reverse|"
+                      r"implemented a reverse)\b",
+                      lower
+                  ):
+                      return "SPLIT_EXECUTION_CANDIDATE"
+
+                  if re.search(
+                      r"\b(?:approved|authorized|"
+                      r"approval|authorization)\b",
+                      lower
+                  ):
+                      return "SPLIT_APPROVAL_CONTEXT"
+
+                  return "SPLIT_CONTEXT_REVIEW_REQUIRED"
+
+              return "UNKNOWN_EVENT_REVIEW_REQUIRED"
+
+          def run_self_tests():
+              cases = [
+                  (
+                      "The company issued a press release.",
+                      "SHARE_ISSUANCE",
+                      "NON_CAPITAL_CONTEXT_CANDIDATE"
+                  ),
+                  (
+                      "The company issued 500,000 common shares.",
+                      "SHARE_ISSUANCE",
+                      "ISSUANCE_EXECUTION_CANDIDATE"
+                  ),
+                  (
+                      "The company may issue 500,000 shares.",
+                      "SHARE_ISSUANCE",
+                      "POTENTIAL_ISSUANCE_CONTEXT"
+                  ),
+                  (
+                      "No shares were issued.",
+                      "SHARE_ISSUANCE",
+                      "NEGATED_ISSUANCE_CONTEXT"
+                  ),
+                  (
+                      "Shares registered for resale.",
+                      "SHARE_ISSUANCE",
+                      "REGISTRATION_CONTEXT"
+                  ),
+                  (
+                      "The reverse stock split became effective.",
+                      "REVERSE_SPLIT",
+                      "SPLIT_EXECUTION_CANDIDATE"
+                  ),
+                  (
+                      "The board approved a reverse stock split.",
+                      "REVERSE_SPLIT",
+                      "SPLIT_APPROVAL_CONTEXT"
+                  ),
+                  (
+                      "The proposed reverse stock split.",
+                      "REVERSE_SPLIT",
+                      "POTENTIAL_SPLIT_CONTEXT"
+                  ),
+                  (
+                      "The reverse stock split was not implemented.",
+                      "REVERSE_SPLIT",
+                      "NEGATED_SPLIT_CONTEXT"
+                  ),
+                  (
+                      "",
+                      "SHARE_ISSUANCE",
+                      "MISSING_CONTEXT"
+                  )
+              ]
+
+              for text, kind, expected in cases:
+                  actual = classify_evidence(
+                      {"evidence": text}, kind
+                  )
+
+                  if actual != expected:
+                      raise AssertionError(
+                          f"{expected} != {actual}"
+                      )
+
+              return len(cases)
+
+          def main():
+              tests = run_self_tests()
+
+              if not SOURCE.is_file():
+                  raise SystemExit(
+                      "V192_SOURCE_REPORT_NOT_FOUND"
+                  )
+
+              raw = SOURCE.read_bytes()
+              data = json.loads(raw)
+
+              summary = data["summary"]
+              results = data["results"]
+
+              if summary.get("version") != (
+                  "CAPITAL-INTELLIGENCE-V1.9.2"
+              ):
+                  raise SystemExit(
+                      "INHERITED_VERSION_MISMATCH"
+                  )
+
+              if len(results) != 18:
+                  raise SystemExit(
+                      "INHERITED_SYMBOL_COUNT_MISMATCH"
+                  )
+
+              if len({
+                  r["symbol"] for r in results
+              }) != len(results):
+                  raise SystemExit(
+                      "DUPLICATE_SYMBOLS"
+                  )
+
+              counts = Counter()
+              reviewed = []
+              candidates = []
+              timeline = []
+              documents_reviewed = 0
+              document_errors = 0
+              effects_preserved = 0
+              total_events = 0
+
+              for result in results:
+                  symbol = result["symbol"]
+                  local_counts = Counter()
+                  local_events = []
+                  seen = set()
+
+                  document_errors += len(
+                      result.get("document_errors", [])
+                  )
+
+                  for doc in result.get("documents", []):
+                      documents_reviewed += 1
+
+                      if doc.get(
+                          "registration_effectiveness"
+                      ):
+                          effects_preserved += 1
+
+                      for field, kind in [
+                          (
+                              "reverse_split_evidence",
+                              "REVERSE_SPLIT"
+                          ),
+                          (
+                              "share_issuance_evidence",
+                              "SHARE_ISSUANCE"
+                          )
+                      ]:
+                          for event in doc.get(field, []):
+                              total_events += 1
+
+                              category = classify_evidence(
+                                  event, kind
+                              )
+
+                              counts[category] += 1
+                              local_counts[category] += 1
+
+                              key = (
+                                  symbol,
+                                  doc.get("accession"),
+                                  kind,
+                                  normalize(
+                                      event.get("evidence")
+                                  )
+                              )
+
+                              duplicate = key in seen
+                              seen.add(key)
+
+                              entry = {
+                                  "symbol": symbol,
+                                  "event_type": kind,
+                                  "classification": category,
+                                  "accession": doc.get(
+                                      "accession"
+                                  ),
+                                  "source_url": doc.get(
+                                      "source_url"
+                                  ),
+                                  "form": doc.get("form"),
+                                  "filing_date": doc.get(
+                                      "filing_date"
+                                  ),
+                                  "document_sha256": doc.get(
+                                      "sha256"
+                                  ),
+                                  "candidate_dates": event.get(
+                                      "candidate_dates", []
+                                  ),
+                                  "candidate_ratios": event.get(
+                                      "candidate_ratios", []
+                                  ),
+                                  "matched_phrase": event.get(
+                                      "matched_phrase"
+                                  ),
+                                  "evidence": event.get(
+                                      "evidence"
+                                  ),
+                                  "duplicate_context": duplicate,
+                                  "execution_verified": False,
+                                  "event_date_verified": False,
+                                  "capital_adjustment_applied": False,
+                                  "full_document_review_required": True
+                              }
+
+                              local_events.append(entry)
+
+                              if not duplicate:
+                                  timeline.append(entry)
+
+                  cap = result.get("market_cap", {})
+
+                  value = cap.get(
+                      "calculated_market_cap"
+                  )
+
+                  if (
+                      cap.get("preliminary_agreement")
+                      and isinstance(value, (int, float))
+                      and not isinstance(value, bool)
+                      and 0 < value < MARKET_CAP_LIMIT
+                  ):
+                      candidates.append({
+                          "symbol": symbol,
+                          "market_cap": value,
+                          "reported_shares": result.get(
+                              "reported_shares"
+                          ),
+                          "status":
+                              "CAPITAL_EVIDENCE_REVIEW_REQUIRED",
+                          "verified": False
+                      })
+
+                  reviewed.append({
+                      "symbol": symbol,
+                      "previous_status": result.get(
+                          "status"
+                      ),
+                      "evidence_counts": dict(
+                          local_counts
+                      ),
+                      "classified_evidence": local_events,
+                      "reported_shares": result.get(
+                          "reported_shares"
+                      ),
+                      "share_recovery": result.get(
+                          "share_recovery"
+                      ),
+                      "market_cap": cap,
+                      "capital_document_review_completed": False,
+                      "final_verified": False
+                  })
+
+              timeline.sort(
+                  key=lambda x: (
+                      x["symbol"],
+                      x.get("filing_date") or "",
+                      x.get("accession") or ""
+                  )
+              )
+
+              candidates.sort(
+                  key=lambda x: x["market_cap"]
+              )
+
+              expected_documents = summary.get(
+                  "statistics", {}
+              ).get("documents_downloaded")
+
+              coverage_ok = (
+                  documents_reviewed == expected_documents
+                  and documents_reviewed == 428
+                  and document_errors == 0
+                  and effects_preserved == 27
+              )
+
+              classification_ok = (
+                  total_events > 0
+                  and sum(counts.values()) == total_events
+              )
+
+              test_passed = (
+                  coverage_ok
+                  and classification_ok
+                  and len(candidates) == 6
+              )
+
+              diagnostic = {
+                  "version": VERSION,
+                  "checked_at": datetime.now(
+                      timezone.utc
+                  ).isoformat(),
+                  "test_scope":
+                      "OFFLINE_CONTEXT_CLASSIFICATION",
+                  "inherited_version":
+                      "CAPITAL-INTELLIGENCE-V1.9.2",
+                  "inherited_run_id": "49174955039",
+                  "source_sha256": hashlib.sha256(
+                      raw
+                  ).hexdigest(),
+                  "previous_version_preserved": True,
+                  "symbols_tested": len(results),
+                  "documents_reviewed": documents_reviewed,
+                  "document_errors": document_errors,
+                  "effect_documents_preserved":
+                      effects_preserved,
+                  "self_tests_passed": tests,
+                  "total_evidence_items": total_events,
+                  "classification_counts": dict(counts),
+                  "unique_timeline_contexts": len(timeline),
+                  "timeline_order_basis": "FILING_DATE",
+                  "timeline_event_dates_verified": False,
+                  "preliminary_candidates": candidates,
+                  "market_cap_limit_usd": MARKET_CAP_LIMIT,
+                  "market_data_refreshed": False,
+                  "full_document_review_completed": False,
+                  "reverse_split_verified": False,
+                  "share_issuance_verified": False,
+                  "share_recovery_verified": False,
+                  "common_stock_verified": False,
+                  "market_cap_independently_verified": False,
+                  "automatic_split_adjustment_applied": False,
+                  "automatic_issuance_adjustment_applied": False,
+                  "missing_is_not_zero": True,
+                  "final_verified_matches": 0,
+                  "inherited_coverage_preserved": coverage_ok,
+                  "classification_integrity_ok":
+                      classification_ok,
+                  "test_passed": test_passed
+              }
+
+              OUTPUT.write_text(
+                  json.dumps({
+                      "summary": diagnostic,
+                      "results": reviewed,
+                      "preliminary_timeline": timeline
+                  }, indent=2, ensure_ascii=False),
+                  encoding="utf-8"
+              )
+
+              DIAGNOSTIC.write_text(
+                  json.dumps(
+                      diagnostic,
+                      indent=2,
+                      ensure_ascii=False
+                  ),
+                  encoding="utf-8"
+              )
+
+              print("=" * 60)
+              print("FINAL V1.9.3 COMPACT DIAGNOSTIC")
+              print("=" * 60)
+              print(json.dumps(diagnostic, indent=2))
+              print("=" * 60)
+
+              if not test_passed:
+                  raise SystemExit(
+                      "V193_CLASSIFICATION_TEST_FAILED"
+                  )
+
+              print("V1.9.3 CLASSIFICATION TEST PASSED")
+              print("CAPITAL VERIFICATION NOT RELAXED")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+          python3 -m py_compile capital-engine-v193.py
+
+      - name: Capital Evidence Intelligence V1.9.3
+        run: python3 -u capital-engine-v193.py
+
+      - name: Compact Diagnostic Report
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          path = Path("capital-diagnostic-v193.json")
+
+          if not path.is_file():
+              raise SystemExit("V193_REPORT_NOT_FOUND")
+
+          output = path.read_text(encoding="utf-8")
+
+          print("=" * 60)
+          print("FINAL V1.9.3 COMPACT DIAGNOSTIC")
+          print("=" * 60)
+          print(output)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as file:
+              file.write(
+                  "## Capital Intelligence V1.9.3\n"
+                  "```json\n" + output + "\n```\n"
+              )
+          PY
+
+      - name: Upload Capital Intelligence V1.9.3 Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v193-report
+          path: |
+            capital-intelligence-v193.json
+            capital-diagnostic-v193.json
+            capital-engine-v193.py
+          if-no-files-found: warn
+          retention-days: 90
