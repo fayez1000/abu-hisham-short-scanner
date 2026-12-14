@@ -1,0 +1,1410 @@
+
+name: Abu Hisham Capital Intelligence V1.9.9
+
+on:
+  workflow_dispatch:
+    inputs:
+      inherited_run_id:
+        description: "Successful V1.9.8 Run ID"
+        required: true
+      source_run_id:
+        description: "Successful V1.9.5 Run ID"
+        required: true
+        default: "49270462073"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v199
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download V1.9.8 report
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v198-report
+          run-id: ${{ inputs.inherited_run_id }}
+          github-token: ${{ github.token }}
+          path: inherited-v198
+
+      - name: Download V1.9.5 source report
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v195-report
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ github.token }}
+          path: inherited-v195
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install requests==2.32.5
+
+      - name: Build Capital Intelligence V1.9.9
+        run: |
+          cat > capital-engine-v199.py <<'PY'
+          import os
+          import re
+          import json
+          import time
+          import hashlib
+          from pathlib import Path
+          from datetime import datetime, timezone, date
+          from collections import Counter
+          from urllib.parse import urlparse
+
+          import requests
+
+          VERSION = "CAPITAL-INTELLIGENCE-V1.9.9"
+          MARKET_CAP_LIMIT = 5000000
+          MAX_SHARE_AGE_DAYS = 45
+          MAX_RESPONSE_BYTES = 40 * 1024 * 1024
+
+          NOW = datetime.now(timezone.utc)
+          TODAY = NOW.date()
+
+          USER_AGENT = os.environ.get(
+              "SEC_USER_AGENT", ""
+          ).strip()
+
+          SESSION = requests.Session()
+
+          CACHE = Path("sec-companyfacts-v199")
+          CACHE.mkdir(exist_ok=True)
+
+          REQUEST_LOG = []
+
+          def load_report(folder, filename):
+              matches = list(Path(folder).rglob(filename))
+
+              if len(matches) != 1:
+                  raise RuntimeError(
+                      f"Expected one {filename}; found {len(matches)}"
+                  )
+
+              with matches[0].open(
+                  encoding="utf-8"
+              ) as handle:
+                  return json.load(handle)
+
+          def write_json(path, data):
+              Path(path).write_text(
+                  json.dumps(
+                      data,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False
+                  ),
+                  encoding="utf-8"
+              )
+
+          def walk(value):
+              if isinstance(value, dict):
+                  yield value
+
+                  for item in value.values():
+                      yield from walk(item)
+
+              elif isinstance(value, list):
+                  for item in value:
+                      yield from walk(item)
+
+          def iso_date(value):
+              if not isinstance(value, str):
+                  return None
+
+              if not re.fullmatch(
+                  r"\d{4}-\d{2}-\d{2}", value
+              ):
+                  return None
+
+              try:
+                  return date.fromisoformat(value)
+              except ValueError:
+                  return None
+
+          def valid_shares(value):
+              if isinstance(value, bool):
+                  return None
+
+              if isinstance(value, int) and value > 0:
+                  return value
+
+              if isinstance(value, str):
+                  clean = value.replace(",", "").strip()
+
+                  if clean.isdigit():
+                      number = int(clean)
+                      return number if number > 0 else None
+
+              return None
+
+          def normalize_symbol(value):
+              if not isinstance(value, str):
+                  return None
+
+              value = value.strip().upper()
+
+              if re.fullmatch(
+                  r"[A-Z0-9][A-Z0-9.\-]{0,14}", value
+              ):
+                  return value
+
+              return None
+
+          def normalize_cik(value):
+              if isinstance(value, bool):
+                  return None
+
+              text = str(value or "").strip()
+
+              if not text.isdigit():
+                  return None
+
+              number = int(text)
+
+              if number <= 0 or number > 9999999999:
+                  return None
+
+              return str(number).zfill(10)
+
+          def cik_from_sec_url(url):
+              if not isinstance(url, str):
+                  return None
+
+              parsed = urlparse(url)
+
+              if parsed.scheme != "https":
+                  return None
+
+              if parsed.hostname not in {
+                  "www.sec.gov",
+                  "sec.gov"
+              }:
+                  return None
+
+              match = re.match(
+                  r"/Archives/edgar/data/(\d+)/",
+                  parsed.path,
+                  re.IGNORECASE
+              )
+
+              if not match:
+                  return None
+
+              return normalize_cik(match.group(1))
+
+          def discover_symbols(report):
+              results = report.get("results")
+
+              if not isinstance(results, list):
+                  raise RuntimeError(
+                      "Missing V195 results list"
+                  )
+
+              symbols = set()
+
+              for item in results:
+                  if not isinstance(item, dict):
+                      continue
+
+                  symbol = normalize_symbol(
+                      item.get("symbol")
+                  )
+
+                  if symbol:
+                      symbols.add(symbol)
+
+              if not symbols:
+                  raise RuntimeError(
+                      "No inherited symbols found"
+                  )
+
+              return sorted(symbols)
+
+          def discover_identity(report, symbol):
+              ciks = set()
+
+              for item in walk(report):
+                  if normalize_symbol(
+                      item.get("symbol")
+                  ) != symbol:
+                      continue
+
+                  direct = normalize_cik(
+                      item.get("cik")
+                  )
+
+                  if direct:
+                      ciks.add(direct)
+
+                  for field in (
+                      "source_url",
+                      "document_url",
+                      "filing_url"
+                  ):
+                      found = cik_from_sec_url(
+                          item.get(field)
+                      )
+
+                      if found:
+                          ciks.add(found)
+
+              if len(ciks) == 1:
+                  return {
+                      "status": "SINGLE_INHERITED_CIK",
+                      "cik": next(iter(ciks)),
+                      "cik_candidates": sorted(ciks)
+                  }
+
+              return {
+                  "status": (
+                      "CIK_CONFLICT"
+                      if ciks else "CIK_NOT_FOUND"
+                  ),
+                  "cik": None,
+                  "cik_candidates": sorted(ciks)
+              }
+
+          def fetch_sec_json(url, filename):
+              parsed = urlparse(url)
+
+              if (
+                  parsed.scheme != "https"
+                  or parsed.hostname not in {
+                      "data.sec.gov",
+                      "www.sec.gov"
+                  }
+              ):
+                  raise RuntimeError(
+                      "Unapproved SEC source"
+                  )
+
+              if not USER_AGENT or "@" not in USER_AGENT:
+                  raise RuntimeError(
+                      "SEC_USER_AGENT missing or invalid"
+                  )
+
+              headers = {
+                  "User-Agent": USER_AGENT,
+                  "Accept": "application/json",
+                  "Accept-Encoding": "gzip, deflate"
+              }
+
+              last_error = None
+
+              for attempt in range(3):
+                  time.sleep(0.5)
+
+                  try:
+                      with SESSION.get(
+                          url,
+                          headers=headers,
+                          timeout=(10, 45),
+                          stream=True,
+                          allow_redirects=False
+                      ) as response:
+
+                          if response.status_code != 200:
+                              raise RuntimeError(
+                                  f"HTTP_{response.status_code}"
+                              )
+
+                          chunks = []
+                          size = 0
+
+                          for chunk in response.iter_content(
+                              chunk_size=65536
+                          ):
+                              size += len(chunk)
+
+                              if size > MAX_RESPONSE_BYTES:
+                                  raise RuntimeError(
+                                      "SEC_RESPONSE_TOO_LARGE"
+                                  )
+
+                              chunks.append(chunk)
+
+                          raw = b"".join(chunks)
+
+                      payload = json.loads(raw)
+
+                      if not isinstance(payload, dict):
+                          raise RuntimeError(
+                              "INVALID_SEC_JSON"
+                          )
+
+                      digest = hashlib.sha256(
+                          raw
+                      ).hexdigest()
+
+                      destination = CACHE / filename
+                      destination.write_bytes(raw)
+
+                      REQUEST_LOG.append({
+                          "source_url": url,
+                          "sha256": digest,
+                          "bytes": len(raw),
+                          "saved_file": str(destination),
+                          "downloaded_at": datetime.now(
+                              timezone.utc
+                          ).isoformat(),
+                          "status": "SUCCESS"
+                      })
+
+                      return payload
+
+                  except (
+                      requests.RequestException,
+                      ValueError,
+                      RuntimeError
+                  ) as error:
+
+                      last_error = str(error)
+                      time.sleep(2 ** attempt)
+
+              REQUEST_LOG.append({
+                  "source_url": url,
+                  "status": "FAILED",
+                  "error": last_error
+              })
+
+              raise RuntimeError(last_error)
+
+          def extract_share_facts(payload):
+              facts = payload.get("facts", {})
+
+              tags = [
+                  (
+                      "dei",
+                      "EntityCommonStockSharesOutstanding"
+                  ),
+                  (
+                      "us-gaap",
+                      "CommonStockSharesOutstanding"
+                  ),
+                  (
+                      "ifrs-full",
+                      "NumberOfSharesOutstanding"
+                  )
+              ]
+
+              allowed_forms = {
+                  "10-K",
+                  "10-K/A",
+                  "10-Q",
+                  "10-Q/A",
+                  "20-F",
+                  "20-F/A",
+                  "40-F",
+                  "40-F/A",
+                  "8-K",
+                  "8-K/A",
+                  "6-K",
+                  "6-K/A"
+              }
+
+              records = {}
+
+              for taxonomy, tag in tags:
+                  entries = (
+                      facts.get(taxonomy, {})
+                      .get(tag, {})
+                      .get("units", {})
+                      .get("shares", [])
+                  )
+
+                  for item in entries:
+                      if not isinstance(item, dict):
+                          continue
+
+                      shares = valid_shares(
+                          item.get("val")
+                      )
+
+                      end = iso_date(
+                          item.get("end")
+                      )
+
+                      filed = iso_date(
+                          item.get("filed")
+                      )
+
+                      form = item.get("form")
+                      accession = item.get("accn")
+
+                      if (
+                          shares is None
+                          or end is None
+                          or filed is None
+                          or end > filed
+                          or filed > TODAY
+                          or form not in allowed_forms
+                          or not isinstance(accession, str)
+                          or not re.fullmatch(
+                              r"\d{10}-\d{2}-\d{6}",
+                              accession
+                          )
+                          or item.get("start")
+                      ):
+                          continue
+
+                      key = (
+                          taxonomy,
+                          tag,
+                          end.isoformat(),
+                          filed.isoformat(),
+                          accession,
+                          shares
+                      )
+
+                      records[key] = {
+                          "taxonomy": taxonomy,
+                          "tag": tag,
+                          "shares": shares,
+                          "shares_date": end.isoformat(),
+                          "filing_date": filed.isoformat(),
+                          "form": form,
+                          "accession": accession,
+                          "security_scope": (
+                              "COMMON_SHARES_TAG"
+                              if taxonomy != "ifrs-full"
+                              else "SECURITY_CLASS_REVIEW_REQUIRED"
+                          ),
+                          "source": "SEC_COMPANYFACTS",
+                          "verified": False
+                      }
+
+              return sorted(
+                  records.values(),
+                  key=lambda item: (
+                      item["shares_date"],
+                      item["filing_date"],
+                      item["accession"]
+                  ),
+                  reverse=True
+              )
+
+          def choose_share_candidate(records):
+              if not records:
+                  return {
+                      "status": "SHARES_NOT_FOUND",
+                      "shares": None,
+                      "shares_date": None,
+                      "verified": False
+                  }
+
+              latest_date = max(
+                  item["shares_date"]
+                  for item in records
+              )
+
+              same_date = [
+                  item for item in records
+                  if item["shares_date"] == latest_date
+              ]
+
+              values = sorted({
+                  item["shares"]
+                  for item in same_date
+              })
+
+              age = (
+                  TODAY - date.fromisoformat(latest_date)
+              ).days
+
+              result = {
+                  "shares_date": latest_date,
+                  "age_days": age,
+                  "candidate_values": values,
+                  "supporting_facts": same_date,
+                  "shares": None,
+                  "verified": False
+              }
+
+              if len(values) != 1:
+                  result["status"] = "SHARES_CONFLICT"
+                  return result
+
+              result["shares"] = values[0]
+
+              if age > MAX_SHARE_AGE_DAYS:
+                  result["status"] = "SHARES_STALE"
+
+              elif any(
+                  item["security_scope"]
+                  != "COMMON_SHARES_TAG"
+                  for item in same_date
+              ):
+                  result["status"] = (
+                      "SECURITY_CLASS_REVIEW_REQUIRED"
+                  )
+
+              else:
+                  result["status"] = (
+                      "REPORTED_COMMON_SHARES_CANDIDATE"
+                  )
+
+              return result
+
+          def extract_event_groups(report):
+              groups = {}
+
+              for item in walk(report):
+                  symbol = normalize_symbol(
+                      item.get("symbol")
+                  )
+
+                  event_type = str(
+                      item.get("event_type") or ""
+                  ).upper()
+
+                  if event_type not in {
+                      "REVERSE_SPLIT",
+                      "SHARE_ISSUANCE"
+                  }:
+                      continue
+
+                  accessions = item.get("accessions")
+
+                  if not isinstance(accessions, list):
+                      continue
+
+                  accessions = sorted({
+                      str(value)
+                      for value in accessions
+                      if isinstance(value, str)
+                  })
+
+                  if not symbol or not accessions:
+                      continue
+
+                  dates = set()
+
+                  for field in (
+                      "event_date",
+                      "event_date_candidate",
+                      "candidate_date",
+                      "effective_date"
+                  ):
+                      value = iso_date(
+                          item.get(field)
+                      )
+
+                      if value:
+                          dates.add(value.isoformat())
+
+                  if len(dates) != 1:
+                      continue
+
+                  event_date = next(iter(dates))
+
+                  ratio = (
+                      item.get("split_ratio")
+                      or item.get("ratio")
+                      or item.get("ratio_candidate")
+                  )
+
+                  quantity = (
+                      item.get("share_quantity")
+                      or item.get("shares_issued")
+                      or item.get("quantity")
+                  )
+
+                  key = json.dumps([
+                      symbol,
+                      event_type,
+                      event_date,
+                      ratio,
+                      quantity
+                  ], sort_keys=True)
+
+                  if key not in groups:
+                      groups[key] = {
+                          "symbol": symbol,
+                          "event_type": event_type,
+                          "event_date": event_date,
+                          "ratio_candidate": ratio,
+                          "quantity_candidate": quantity,
+                          "accessions": [],
+                          "verified": False
+                      }
+
+                  groups[key]["accessions"] = sorted(
+                      set(groups[key]["accessions"])
+                      | set(accessions)
+                  )
+
+              return list(groups.values())
+
+          def event_relationship(event_date, shares_date):
+              event = iso_date(event_date)
+              shares = iso_date(shares_date)
+
+              if event is None or shares is None:
+                  return "DATE_NOT_VERIFIED"
+
+              if event < shares:
+                  return "BEFORE_REPORTED_SHARES_DATE"
+
+              if event == shares:
+                  return "SAME_DAY_REVIEW_REQUIRED"
+
+              return "AFTER_REPORTED_SHARES_DATE"
+
+          def reconcile_events(symbol, candidate, groups):
+              result = []
+
+              for group in groups:
+                  if group["symbol"] != symbol:
+                      continue
+
+                  relationship = event_relationship(
+                      group.get("event_date"),
+                      candidate.get("shares_date")
+                  )
+
+                  if relationship == (
+                      "BEFORE_REPORTED_SHARES_DATE"
+                  ):
+                      action = (
+                          "DO_NOT_REAPPLY_WITHOUT_PROOF"
+                      )
+
+                  elif relationship == (
+                      "AFTER_REPORTED_SHARES_DATE"
+                  ):
+                      action = (
+                          "POST_REPORT_EVENT_REVIEW_REQUIRED"
+                      )
+
+                  else:
+                      action = "MANUAL_REVIEW_REQUIRED"
+
+                  result.append({
+                      **group,
+                      "shares_date": candidate.get(
+                          "shares_date"
+                      ),
+                      "relationship": relationship,
+                      "recommended_engine_action": action,
+                      "already_reflected_verified": False,
+                      "adjustment_applied": False
+                  })
+
+              return result
+
+          def inherited_share_records(report, symbol):
+              records = {}
+
+              for result in report.get("results", []):
+                  if not isinstance(result, dict):
+                      continue
+
+                  if normalize_symbol(
+                      result.get("symbol")
+                  ) != symbol:
+                      continue
+
+                  source = result.get("reported_shares")
+
+                  for item in walk(source):
+                      shares = None
+
+                      for key in (
+                          "shares",
+                          "shares_outstanding",
+                          "reported_shares",
+                          "value",
+                          "val"
+                      ):
+                          shares = valid_shares(
+                              item.get(key)
+                          )
+
+                          if shares is not None:
+                              break
+
+                      end = None
+
+                      for key in (
+                          "shares_date",
+                          "as_of_date",
+                          "reported_date",
+                          "end",
+                          "date"
+                      ):
+                          end = iso_date(item.get(key))
+
+                          if end is not None:
+                              break
+
+                      if shares is None or end is None:
+                          continue
+
+                      key = (
+                          shares,
+                          end.isoformat()
+                      )
+
+                      records[key] = {
+                          "shares": shares,
+                          "shares_date": end.isoformat(),
+                          "source": "INHERITED_V195",
+                          "verified": False
+                      }
+
+              return list(records.values())
+
+          def compare_share_records(candidate, inherited):
+              current = candidate.get("shares")
+              current_date = candidate.get("shares_date")
+
+              if current is None:
+                  return "CURRENT_SHARES_UNRESOLVED"
+
+              if not inherited:
+                  return "INHERITED_SHARE_RECORD_NOT_FOUND"
+
+              same_date = [
+                  item for item in inherited
+                  if item["shares_date"] == current_date
+              ]
+
+              if not same_date:
+                  return "DIFFERENT_REPORTING_DATES"
+
+              values = {
+                  item["shares"]
+                  for item in same_date
+              }
+
+              if values == {current}:
+                  return "SAME_DATE_VALUE_AGREEMENT"
+
+              return "SAME_DATE_VALUE_CONFLICT"
+
+          def extract_preliminary_candidates(report):
+              for item in walk(report):
+                  candidates = item.get(
+                      "preliminary_candidates"
+                  )
+
+                  if isinstance(candidates, list):
+                      return [
+                          {
+                              **candidate,
+                              "verified": False,
+                              "market_data_refreshed": False
+                          }
+                          for candidate in candidates
+                          if isinstance(candidate, dict)
+                      ]
+
+              return []
+
+          def run_self_tests():
+              tests = []
+
+              def check(name, condition):
+                  if not condition:
+                      raise AssertionError(name)
+
+                  tests.append(name)
+
+              check("valid_shares", valid_shares(100) == 100)
+              check("zero_rejected", valid_shares(0) is None)
+              check("negative_rejected", valid_shares(-1) is None)
+              check("missing_rejected", valid_shares(None) is None)
+              check("boolean_rejected", valid_shares(True) is None)
+              check("float_rejected", valid_shares(1.5) is None)
+              check("comma_number", valid_shares("1,000") == 1000)
+
+              check(
+                  "valid_date",
+                  iso_date("2026-11-10") is not None
+              )
+
+              check(
+                  "invalid_date",
+                  iso_date("2026-02-30") is None
+              )
+
+              check("missing_date", iso_date(None) is None)
+              check("valid_cik", normalize_cik("123") == "0000000123")
+              check("invalid_cik", normalize_cik("ABC") is None)
+              check("zero_cik", normalize_cik(0) is None)
+
+              check(
+                  "official_sec_url",
+                  cik_from_sec_url(
+                      "https://www.sec.gov/Archives/edgar/data/123/a.htm"
+                  ) == "0000000123"
+              )
+
+              check(
+                  "unofficial_url_rejected",
+                  cik_from_sec_url(
+                      "https://example.com/Archives/edgar/data/123/a.htm"
+                  ) is None
+              )
+
+              check(
+                  "event_before",
+                  event_relationship(
+                      "2026-11-01", "2026-11-10"
+                  ) == "BEFORE_REPORTED_SHARES_DATE"
+              )
+
+              check(
+                  "event_after",
+                  event_relationship(
+                      "2026-11-20", "2026-11-10"
+                  ) == "AFTER_REPORTED_SHARES_DATE"
+              )
+
+              check(
+                  "same_day",
+                  event_relationship(
+                      "2026-11-10", "2026-11-10"
+                  ) == "SAME_DAY_REVIEW_REQUIRED"
+              )
+
+              check(
+                  "unknown_event_date",
+                  event_relationship(
+                      None, "2026-11-10"
+                  ) == "DATE_NOT_VERIFIED"
+              )
+
+              check(
+                  "missing_share_candidate",
+                  choose_share_candidate([])["shares"] is None
+              )
+
+              sample = {
+                  "shares": 100,
+                  "shares_date": TODAY.isoformat(),
+                  "security_scope": "COMMON_SHARES_TAG"
+              }
+
+              check(
+                  "single_candidate",
+                  choose_share_candidate(
+                      [sample]
+                  )["shares"] == 100
+              )
+
+              check(
+                  "conflicting_candidates",
+                  choose_share_candidate([
+                      sample,
+                      {**sample, "shares": 200}
+                  ])["status"] == "SHARES_CONFLICT"
+              )
+
+              check(
+                  "conflict_no_value",
+                  choose_share_candidate([
+                      sample,
+                      {**sample, "shares": 200}
+                  ])["shares"] is None
+              )
+
+              check(
+                  "candidate_not_verified",
+                  choose_share_candidate(
+                      [sample]
+                  )["verified"] is False
+              )
+
+              check(
+                  "duplicate_value",
+                  choose_share_candidate([
+                      sample, sample
+                  ])["shares"] == 100
+              )
+
+              check(
+                  "security_class_review",
+                  choose_share_candidate([
+                      {
+                          **sample,
+                          "security_scope": "UNKNOWN"
+                      }
+                  ])["status"] == (
+                      "SECURITY_CLASS_REVIEW_REQUIRED"
+                  )
+              )
+
+              check(
+                  "same_date_agreement",
+                  compare_share_records(
+                      sample, [sample]
+                  ) == "SAME_DATE_VALUE_AGREEMENT"
+              )
+
+              check(
+                  "same_date_conflict",
+                  compare_share_records(
+                      sample,
+                      [{**sample, "shares": 200}]
+                  ) == "SAME_DATE_VALUE_CONFLICT"
+              )
+
+              check(
+                  "missing_inherited",
+                  compare_share_records(
+                      sample, []
+                  ) == "INHERITED_SHARE_RECORD_NOT_FOUND"
+              )
+
+              check(
+                  "empty_facts",
+                  extract_share_facts({}) == []
+              )
+
+              check(
+                  "market_cap_limit",
+                  MARKET_CAP_LIMIT == 5000000
+              )
+
+              check(
+                  "valid_symbol",
+                  normalize_symbol("trnr") == "TRNR"
+              )
+
+              check(
+                  "invalid_symbol",
+                  normalize_symbol("BAD SYMBOL") is None
+              )
+
+              check(
+                  "no_event_adjustment",
+                  reconcile_events(
+                      "TEST",
+                      {"shares_date": "2026-11-10"},
+                      [{
+                          "symbol": "TEST",
+                          "event_date": "2026-11-01",
+                          "event_type": "REVERSE_SPLIT"
+                      }]
+                  )[0]["adjustment_applied"] is False
+              )
+
+              check(
+                  "no_false_preliminary_verification",
+                  extract_preliminary_candidates({
+                      "preliminary_candidates": [{
+                          "symbol": "TEST",
+                          "verified": True
+                      }]
+                  })[0]["verified"] is False
+              )
+
+              return tests
+
+          def main():
+              tests = run_self_tests()
+
+              print(
+                  f"SELF TESTS PASSED: {len(tests)}"
+              )
+
+              previous = load_report(
+                  "inherited-v198",
+                  "capital-intelligence-v198.json"
+              )
+
+              source = load_report(
+                  "inherited-v195",
+                  "capital-intelligence-v195.json"
+              )
+
+              previous_diagnostic = load_report(
+                  "inherited-v198",
+                  "capital-diagnostic-v198.json"
+              )
+
+              if previous_diagnostic.get(
+                  "test_passed"
+              ) is not True:
+                  raise RuntimeError(
+                      "V198 test was not successful"
+                  )
+
+              symbols = discover_symbols(source)
+
+              groups = extract_event_groups(previous)
+
+              expected_groups = previous_diagnostic.get(
+                  "unique_capital_event_groups"
+              )
+
+              event_coverage_complete = (
+                  isinstance(expected_groups, int)
+                  and len(groups) == expected_groups
+              )
+
+              results = []
+              errors = []
+
+              for symbol in symbols:
+                  identity = discover_identity(
+                      source, symbol
+                  )
+
+                  inherited = inherited_share_records(
+                      source, symbol
+                  )
+
+                  facts = []
+                  candidate = choose_share_candidate([])
+                  company_name = None
+                  source_url = None
+                  error = None
+
+                  if identity["cik"] is None:
+                      error = identity["status"]
+
+                  else:
+                      cik = identity["cik"]
+
+                      source_url = (
+                          "https://data.sec.gov/api/xbrl/"
+                          f"companyfacts/CIK{cik}.json"
+                      )
+
+                      try:
+                          payload = fetch_sec_json(
+                              source_url,
+                              f"CIK{cik}.json"
+                          )
+
+                          if normalize_cik(
+                              payload.get("cik")
+                          ) != cik:
+                              raise RuntimeError(
+                                  "SEC_CIK_MISMATCH"
+                              )
+
+                          company_name = payload.get(
+                              "entityName"
+                          )
+
+                          facts = extract_share_facts(
+                              payload
+                          )
+
+                          candidate = choose_share_candidate(
+                              facts
+                          )
+
+                      except Exception as exc:
+                          error = str(exc)
+
+                  if error:
+                      errors.append({
+                          "symbol": symbol,
+                          "error": error
+                      })
+
+                  comparison = compare_share_records(
+                      candidate,
+                      inherited
+                  )
+
+                  events = reconcile_events(
+                      symbol,
+                      candidate,
+                      groups
+                  )
+
+                  result = {
+                      "symbol": symbol,
+                      "company_name": company_name,
+                      "identity": identity,
+                      "source_url": source_url,
+                      "source_error": error,
+                      "reported_share_facts_count": len(facts),
+                      "reported_share_facts": facts,
+                      "latest_share_candidate": candidate,
+                      "inherited_share_records": inherited,
+                      "share_comparison": comparison,
+                      "capital_event_relationships": events,
+                      "event_coverage_complete": (
+                          event_coverage_complete
+                      ),
+                      "share_recovery_verified": False,
+                      "common_stock_verified": False,
+                      "adjusted_shares": None,
+                      "verified_shares": None,
+                      "market_cap_independently_verified": False,
+                      "automatic_split_adjustment_applied": False,
+                      "automatic_issuance_adjustment_applied": False,
+                      "final_verified": False
+                  }
+
+                  results.append(result)
+
+                  print(
+                      symbol,
+                      identity["status"],
+                      candidate["status"],
+                      candidate.get("shares"),
+                      candidate.get("shares_date"),
+                      comparison
+                  )
+
+              share_status_counts = Counter(
+                  item["latest_share_candidate"]["status"]
+                  for item in results
+              )
+
+              comparison_counts = Counter(
+                  item["share_comparison"]
+                  for item in results
+              )
+
+              identity_counts = Counter(
+                  item["identity"]["status"]
+                  for item in results
+              )
+
+              relationships = Counter(
+                  event["relationship"]
+                  for item in results
+                  for event in item[
+                      "capital_event_relationships"
+                  ]
+              )
+
+              protection_ok = all(
+                  item["final_verified"] is False
+                  and item["verified_shares"] is None
+                  and item["adjusted_shares"] is None
+                  and item[
+                      "automatic_split_adjustment_applied"
+                  ] is False
+                  and item[
+                      "automatic_issuance_adjustment_applied"
+                  ] is False
+                  for item in results
+              )
+
+              historical_unresolved = (
+                  previous_diagnostic.get(
+                      "historical_hash_differences_unresolved"
+                  )
+              )
+
+              expected_symbols = (
+                  previous_diagnostic.get(
+                      "symbols_tested"
+                  )
+              )
+
+              successful_sec_downloads = sum(
+                  item["status"] == "SUCCESS"
+                  for item in REQUEST_LOG
+              )
+
+              preliminary = extract_preliminary_candidates(
+                  previous
+              )
+
+              if not preliminary:
+                  preliminary = extract_preliminary_candidates(
+                      previous_diagnostic
+                  )
+
+              summary = {
+                  "version": VERSION,
+                  "checked_at": NOW.isoformat(),
+                  "test_scope": (
+                      "SEC_REPORTED_SHARE_RECONCILIATION"
+                  ),
+                  "previous_versions_preserved": True,
+                  "self_tests_passed": len(tests),
+                  "symbols_tested": len(results),
+                  "expected_symbols": expected_symbols,
+                  "documents_inherited": (
+                      previous_diagnostic.get(
+                          "documents_inherited"
+                      )
+                  ),
+                  "effect_documents_preserved": (
+                      previous_diagnostic.get(
+                          "effect_documents_preserved"
+                      )
+                  ),
+                  "historical_hash_differences_unresolved": (
+                      historical_unresolved
+                  ),
+                  "historical_change_cause_proven": False,
+                  "all_hash_differences_resolved": False,
+                  "sec_companyfacts_downloaded": (
+                      successful_sec_downloads
+                  ),
+                  "sec_source_errors": len(errors),
+                  "identity_status_counts": dict(
+                      identity_counts
+                  ),
+                  "share_status_counts": dict(
+                      share_status_counts
+                  ),
+                  "share_comparison_counts": dict(
+                      comparison_counts
+                  ),
+                  "inherited_event_groups_expected": (
+                      expected_groups
+                  ),
+                  "inherited_event_groups_recovered": (
+                      len(groups)
+                  ),
+                  "event_coverage_complete": (
+                      event_coverage_complete
+                  ),
+                  "shares_date_relationship_counts": dict(
+                      relationships
+                  ),
+                  "reported_share_candidates": [
+                      {
+                          "symbol": item["symbol"],
+                          "shares": item[
+                              "latest_share_candidate"
+                          ].get("shares"),
+                          "shares_date": item[
+                              "latest_share_candidate"
+                          ].get("shares_date"),
+                          "status": item[
+                              "latest_share_candidate"
+                          ]["status"],
+                          "comparison": item[
+                              "share_comparison"
+                          ],
+                          "verified": False
+                      }
+                      for item in results
+                  ],
+                  "preliminary_candidates": preliminary,
+                  "market_cap_limit_usd": MARKET_CAP_LIMIT,
+                  "maximum_share_age_days": (
+                      MAX_SHARE_AGE_DAYS
+                  ),
+                  "market_data_refreshed": False,
+                  "full_document_review_completed": False,
+                  "reverse_split_verified": False,
+                  "share_issuance_verified": False,
+                  "timeline_event_dates_verified": False,
+                  "share_recovery_verified": False,
+                  "common_stock_verified": False,
+                  "market_cap_independently_verified": False,
+                  "automatic_split_adjustment_applied": False,
+                  "automatic_issuance_adjustment_applied": False,
+                  "missing_is_not_zero": True,
+                  "final_verified_matches": 0,
+                  "capital_protection_ok": protection_ok
+              }
+
+              summary["test_passed"] = (
+                  len(tests) == 35
+                  and len(results) == expected_symbols
+                  and len(errors) == 0
+                  and successful_sec_downloads == len(results)
+                  and event_coverage_complete
+                  and protection_ok
+                  and isinstance(
+                      historical_unresolved, int
+                  )
+                  and historical_unresolved > 0
+              )
+
+              report = {
+                  "summary": summary,
+                  "self_tests": tests,
+                  "results": results,
+                  "capital_event_groups": groups,
+                  "source_errors": errors,
+                  "sec_request_log": REQUEST_LOG,
+                  "inherited_v198_diagnostic": (
+                      previous_diagnostic
+                  )
+              }
+
+              write_json(
+                  "capital-intelligence-v199.json",
+                  report
+              )
+
+              write_json(
+                  "capital-diagnostic-v199.json",
+                  summary
+              )
+
+              write_json(
+                  "capital-source-manifest-v199.json",
+                  REQUEST_LOG
+              )
+
+              print("=" * 72)
+              print("FINAL V1.9.9 COMPACT DIAGNOSTIC")
+              print("=" * 72)
+
+              print(json.dumps(
+                  summary,
+                  indent=2,
+                  ensure_ascii=False
+              ))
+
+              print("=" * 72)
+
+              if not summary["test_passed"]:
+                  print(
+                      "V1.9.9 RECONCILIATION REVIEW REQUIRED"
+                  )
+                  raise SystemExit(1)
+
+              print("V1.9.9 SHARE RECONCILIATION TEST PASSED")
+              print("HISTORICAL HASH LIMITATIONS PRESERVED")
+              print("CAPITAL VERIFICATION NOT RELAXED")
+              print("NO AUTOMATIC CAPITAL ADJUSTMENTS")
+              print("NO UNVERIFIED MARKET CAP PROMOTION")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Run Capital Intelligence V1.9.9
+        env:
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+        run: |
+          python capital-engine-v199.py
+
+      - name: Upload V1.9.9 reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v199-report
+          path: |
+            capital-intelligence-v199.json
+            capital-diagnostic-v199.json
+            capital-source-manifest-v199.json
+            capital-engine-v199.py
+            sec-companyfacts-v199/
+          retention-days: 90
+          if-no-files-found: warn
