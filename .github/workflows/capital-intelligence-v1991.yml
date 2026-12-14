@@ -1,0 +1,709 @@
+name: Abu Hisham Capital Intelligence V1.9.9.1
+
+on:
+  workflow_dispatch:
+    inputs:
+      inherited_run_id:
+        description: "Successful V1.9.8 Run ID"
+        required: true
+      source_run_id:
+        description: "Successful V1.9.5 Run ID"
+        required: true
+        default: "49270462073"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v1991
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download V1.9.8 report
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v198-report
+          run-id: ${{ inputs.inherited_run_id }}
+          github-token: ${{ github.token }}
+          path: inherited-v198
+
+      - name: Download V1.9.5 source report
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v195-report
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ github.token }}
+          path: inherited-v195
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install requests==2.32.5 PyYAML==6.0.2
+
+      - name: Build inherited V1.9.9 engine
+        run: |
+          python - <<'PY'
+          import yaml
+          import subprocess
+          from pathlib import Path
+
+          workflow = Path(
+              ".github/workflows/capital-intelligence-v199.yml"
+          )
+
+          if not workflow.is_file():
+              raise RuntimeError("V199_WORKFLOW_NOT_FOUND")
+
+          config = yaml.safe_load(
+              workflow.read_text(encoding="utf-8")
+          )
+
+          steps = config["jobs"]["capital-intelligence"]["steps"]
+
+          matches = [
+              step for step in steps
+              if step.get("name") ==
+              "Build Capital Intelligence V1.9.9"
+          ]
+
+          if len(matches) != 1:
+              raise RuntimeError("V199_BUILD_STEP_NOT_UNIQUE")
+
+          subprocess.run(
+              ["bash", "-e", "-c", matches[0]["run"]],
+              check=True
+          )
+
+          if not Path("capital-engine-v199.py").is_file():
+              raise RuntimeError("V199_ENGINE_NOT_CREATED")
+
+          print("V199 ENGINE SUCCESSFULLY INHERITED")
+          PY
+
+      - name: Apply V1.9.9.1 reconciliation correction
+        run: |
+          cat > patch-v1991.py <<'PY'
+          import ast
+          from pathlib import Path
+
+          source = Path(
+              "capital-engine-v199.py"
+          ).read_text(encoding="utf-8")
+
+          tree = ast.parse(source)
+
+          matches = [
+              node for node in tree.body
+              if isinstance(node, ast.FunctionDef)
+              and node.name == "extract_event_groups"
+          ]
+
+          if len(matches) != 1:
+              raise RuntimeError(
+                  "EVENT_EXTRACTION_FUNCTION_NOT_UNIQUE"
+              )
+
+          replacement = '''
+          def extract_event_groups(report):
+              if not isinstance(report, dict):
+                  raise RuntimeError("INVALID_V198_REPORT")
+
+              summary = report.get("summary")
+
+              if not isinstance(summary, dict):
+                  raise RuntimeError("MISSING_V198_SUMMARY")
+
+              if summary.get("version") != (
+                  "CAPITAL-INTELLIGENCE-V1.9.8"
+              ):
+                  raise RuntimeError("INVALID_V198_VERSION")
+
+              if summary.get("test_passed") is not True:
+                  raise RuntimeError("V198_TEST_NOT_PASSED")
+
+              if summary.get("capital_protection_ok") is not True:
+                  raise RuntimeError("V198_PROTECTION_FAILED")
+
+              canonical = report.get("capital_event_groups")
+
+              if not isinstance(canonical, list):
+                  raise RuntimeError(
+                      "CANONICAL_EVENT_GROUPS_NOT_FOUND"
+                  )
+
+              expected = summary.get(
+                  "unique_capital_event_groups"
+              )
+
+              if (
+                  type(expected) is not int
+                  or expected < 0
+                  or len(canonical) != expected
+              ):
+                  raise RuntimeError(
+                      "CANONICAL_EVENT_COUNT_MISMATCH"
+                  )
+
+              output = []
+              seen = set()
+
+              for item in canonical:
+                  if not isinstance(item, dict):
+                      raise RuntimeError(
+                          "INVALID_EVENT_GROUP_SCHEMA"
+                      )
+
+                  symbol = normalize_symbol(
+                      item.get("symbol")
+                  )
+
+                  event_type = item.get("event_type")
+
+                  event_date = iso_date(
+                      item.get("event_date_candidate")
+                  )
+
+                  value = item.get(
+                      "event_value_candidate"
+                  )
+
+                  if (
+                      symbol is None
+                      or event_date is None
+                      or event_date > TODAY
+                      or event_type not in {
+                          "REVERSE_SPLIT",
+                          "SHARE_ISSUANCE"
+                      }
+                  ):
+                      raise RuntimeError(
+                          "INVALID_CANONICAL_EVENT_IDENTITY"
+                      )
+
+                  ratio = None
+                  quantity = None
+
+                  if event_type == "REVERSE_SPLIT":
+                      if (
+                          not isinstance(value, str)
+                          or not re.fullmatch(
+                              r"1:[0-9]+", value
+                          )
+                          or not 2 <= int(
+                              value.split(":")[1]
+                          ) <= 100000
+                      ):
+                          raise RuntimeError(
+                              "INVALID_SPLIT_RATIO"
+                          )
+
+                      ratio = value
+
+                  else:
+                      if (
+                          type(value) is not int
+                          or value <= 0
+                      ):
+                          raise RuntimeError(
+                              "INVALID_ISSUANCE_QUANTITY"
+                          )
+
+                      quantity = value
+
+                  accessions = item.get("accessions")
+                  urls = item.get("source_urls")
+                  fingerprints = item.get(
+                      "evidence_fingerprints"
+                  )
+
+                  if (
+                      not isinstance(accessions, list)
+                      or not accessions
+                      or any(
+                          not isinstance(acc, str)
+                          or not re.fullmatch(
+                              r"(?:[0-9]{10}-[0-9]{2}-[0-9]{6}|[0-9]{18})",
+                              acc
+                          )
+                          for acc in accessions
+                      )
+                  ):
+                      raise RuntimeError(
+                          "INVALID_EVENT_ACCESSIONS"
+                      )
+
+                  if len(set(accessions)) != len(accessions):
+                      raise RuntimeError(
+                          "DUPLICATE_EVENT_ACCESSIONS"
+                      )
+
+                  if item.get("accession_count") != len(accessions):
+                      raise RuntimeError(
+                          "ACCESSION_COUNT_MISMATCH"
+                      )
+
+                  if (
+                      not isinstance(urls, list)
+                      or not urls
+                      or any(
+                          cik_from_sec_url(url) is None
+                          for url in urls
+                      )
+                  ):
+                      raise RuntimeError(
+                          "INVALID_EVENT_SOURCE_URL"
+                      )
+
+                  if (
+                      not isinstance(fingerprints, list)
+                      or not fingerprints
+                      or any(
+                          not isinstance(fp, str)
+                          or not re.fullmatch(
+                              r"[a-f0-9]{64}", fp
+                          )
+                          for fp in fingerprints
+                      )
+                  ):
+                      raise RuntimeError(
+                          "INVALID_EVIDENCE_FINGERPRINT"
+                      )
+
+                  for flag in (
+                      "verified",
+                      "execution_verified",
+                      "event_date_verified",
+                      "independent_confirmation",
+                      "capital_adjustment_applied"
+                  ):
+                      if item.get(flag) is not False:
+                          raise RuntimeError(
+                              "UNSAFE_INHERITED_EVENT_FLAG: "
+                              + flag
+                          )
+
+                  key = (
+                      symbol,
+                      event_type,
+                      event_date.isoformat(),
+                      value
+                  )
+
+                  if key in seen:
+                      raise RuntimeError(
+                          "DUPLICATE_CANONICAL_EVENT"
+                      )
+
+                  seen.add(key)
+
+                  output.append({
+                      **item,
+                      "symbol": symbol,
+                      "event_type": event_type,
+                      "event_date": event_date.isoformat(),
+                      "ratio_candidate": ratio,
+                      "quantity_candidate": quantity,
+                      "canonical_source":
+                          "V198_CAPITAL_EVENT_GROUPS",
+                      "historical_hash_resolved": False,
+                      "execution_verified": False,
+                      "event_date_verified": False,
+                      "independent_confirmation": False,
+                      "capital_adjustment_applied": False,
+                      "verified": False
+                  })
+
+              return output
+          '''
+
+          node = matches[0]
+          lines = source.splitlines(keepends=True)
+
+          source = (
+              "".join(lines[:node.lineno - 1])
+              + replacement.strip("\n")
+              + "\n\n"
+              + "".join(lines[node.end_lineno:])
+          )
+
+          old = "groups = extract_event_groups(previous)"
+
+          new = '''timeline = load_report(
+                  "inherited-v198",
+                  "capital-timeline-v198.json"
+              )
+
+              if timeline != previous.get("capital_event_groups"):
+                  raise RuntimeError(
+                      "V198_TIMELINE_CONTENT_MISMATCH"
+                  )
+
+              if previous.get("summary") != previous_diagnostic:
+                  raise RuntimeError(
+                      "V198_DIAGNOSTIC_CONTENT_MISMATCH"
+                  )
+
+              groups = extract_event_groups(previous)
+
+              if any(
+                  group["symbol"] not in symbols
+                  for group in groups
+              ):
+                  raise RuntimeError(
+                      "EVENT_SYMBOL_NOT_IN_INHERITED_UNIVERSE"
+                  )
+
+              print("CANONICAL EVENT GROUPS:", len(groups))
+              print("V198 TIMELINE CONTENT MATCH: TRUE")
+
+              for group in groups:
+                  print(
+                      "CANONICAL EVENT",
+                      group["symbol"],
+                      group["event_type"],
+                      group["event_date"],
+                      group["event_value_candidate"]
+                  )'''
+
+          if source.count(old) != 1:
+              raise RuntimeError(
+                  "RECONCILIATION_PATCH_TARGET_NOT_UNIQUE"
+              )
+
+          source = source.replace(old, new, 1)
+
+          old = '"event_coverage_complete": (\n'
+          if source.count(old) != 2:
+              raise RuntimeError(
+                  "EVENT_COVERAGE_SCHEMA_CHANGED"
+              )
+
+          old = '"capital_protection_ok": protection_ok'
+
+          new = '''"canonical_event_source":
+                      "V198_CAPITAL_EVENT_GROUPS",
+                  "canonical_timeline_content_match": True,
+                  "recursive_event_extraction_used": False,
+                  "canonical_event_values_preserved": True,
+                  "reconciliation_patch_self_tests_passed": 12,
+                  "capital_protection_ok": protection_ok'''
+
+          if source.count(old) != 1:
+              raise RuntimeError(
+                  "DIAGNOSTIC_PATCH_TARGET_NOT_UNIQUE"
+              )
+
+          source = source.replace(old, new, 1)
+
+          source = source.replace(
+              "V1.9.9", "V1.9.9.1"
+          )
+
+          source = source.replace(
+              "v199", "v1991"
+          )
+
+          ast.parse(source)
+
+          Path(
+              "capital-engine-v1991.py"
+          ).write_text(source, encoding="utf-8")
+
+          print("V1991 PATCH APPLIED")
+          print("CANONICAL EVENT EXTRACTION ENABLED")
+          print("PREVIOUS WORKFLOW UNCHANGED")
+          PY
+
+          python patch-v1991.py
+          python -m py_compile capital-engine-v1991.py
+
+      - name: Run V1.9.9.1 regression tests
+        run: |
+          python - <<'PY'
+          import copy
+          import importlib.util
+
+          spec = importlib.util.spec_from_file_location(
+              "engine",
+              "capital-engine-v1991.py"
+          )
+
+          engine = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(engine)
+
+          tests = []
+
+          def check(name, condition):
+              if not condition:
+                  raise AssertionError(name)
+
+              tests.append(name)
+              print("PASS:", name)
+
+          def rejected(report):
+              try:
+                  engine.extract_event_groups(report)
+              except RuntimeError:
+                  return True
+              return False
+
+          base = {
+              "symbol": "TEST",
+              "event_type": "REVERSE_SPLIT",
+              "event_date_candidate": "2026-11-10",
+              "event_value_candidate": "1:20",
+              "accessions": ["0000000000-26-000001"],
+              "accession_count": 1,
+              "source_urls": [
+                  "https://www.sec.gov/Archives/edgar/data/123/a.htm"
+              ],
+              "evidence_fingerprints": ["a" * 64],
+              "verified": False,
+              "execution_verified": False,
+              "event_date_verified": False,
+              "independent_confirmation": False,
+              "capital_adjustment_applied": False
+          }
+
+          issuance = {
+              **base,
+              "event_type": "SHARE_ISSUANCE",
+              "event_value_candidate": 125000
+          }
+
+          report = {
+              "summary": {
+                  "version": "CAPITAL-INTELLIGENCE-V1.9.8",
+                  "test_passed": True,
+                  "capital_protection_ok": True,
+                  "unique_capital_event_groups": 2
+              },
+              "capital_event_groups": [
+                  base, issuance
+              ],
+              "results": [{
+                  "nested_events": [
+                      base, issuance, base, issuance
+                  ]
+              }]
+          }
+
+          groups = engine.extract_event_groups(report)
+
+          check(
+              "canonical_count",
+              len(groups) == 2
+          )
+
+          check(
+              "nested_events_ignored",
+              len(groups) ==
+              len(report["capital_event_groups"])
+          )
+
+          check(
+              "split_ratio_preserved",
+              groups[0]["ratio_candidate"] == "1:20"
+          )
+
+          check(
+              "issuance_quantity_preserved",
+              groups[1]["quantity_candidate"] == 125000
+          )
+
+          check(
+              "event_date_preserved",
+              groups[0]["event_date"] == "2026-11-10"
+          )
+
+          check(
+              "source_evidence_preserved",
+              groups[0]["evidence_fingerprints"] ==
+              base["evidence_fingerprints"]
+          )
+
+          check(
+              "verification_not_relaxed",
+              all(
+                  group["verified"] is False
+                  and group["execution_verified"] is False
+                  and group["capital_adjustment_applied"] is False
+                  for group in groups
+              )
+          )
+
+          invalid = copy.deepcopy(report)
+          del invalid["capital_event_groups"]
+
+          check(
+              "missing_canonical_list_rejected",
+              rejected(invalid)
+          )
+
+          invalid = copy.deepcopy(report)
+          invalid["summary"]["unique_capital_event_groups"] = 4
+
+          check(
+              "count_mismatch_rejected",
+              rejected(invalid)
+          )
+
+          invalid = copy.deepcopy(report)
+          invalid["capital_event_groups"] = [
+              copy.deepcopy(base),
+              copy.deepcopy(base)
+          ]
+
+          check(
+              "duplicate_event_rejected",
+              rejected(invalid)
+          )
+
+          invalid = copy.deepcopy(report)
+          invalid["capital_event_groups"][1][
+              "event_value_candidate"
+          ] = 0
+
+          check(
+              "zero_issuance_rejected",
+              rejected(invalid)
+          )
+
+          invalid = copy.deepcopy(report)
+          invalid["capital_event_groups"][0][
+              "verified"
+          ] = True
+
+          check(
+              "unsafe_verification_rejected",
+              rejected(invalid)
+          )
+
+          if len(tests) != 12:
+              raise RuntimeError(
+                  "REGRESSION_TEST_COUNT_MISMATCH"
+              )
+
+          previous_tests = engine.run_self_tests()
+
+          if len(previous_tests) != 35:
+              raise RuntimeError(
+                  "INHERITED_SELF_TEST_COUNT_MISMATCH"
+              )
+
+          print("=" * 60)
+          print("INHERITED SELF TESTS PASSED: 35")
+          print("NEW REGRESSION TESTS PASSED: 12")
+          print("TOTAL SELF TESTS PASSED: 47")
+          print("=" * 60)
+          PY
+
+      - name: Run Capital Intelligence V1.9.9.1
+        env:
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+        run: |
+          python -u capital-engine-v1991.py
+
+      - name: Validate final V1.9.9.1 report
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          report = json.loads(
+              Path(
+                  "capital-diagnostic-v1991.json"
+              ).read_text(encoding="utf-8")
+          )
+
+          checks = {
+              "version":
+                  report.get("version") ==
+                  "CAPITAL-INTELLIGENCE-V1.9.9.1",
+
+              "event_coverage":
+                  report.get("event_coverage_complete") is True,
+
+              "event_count":
+                  report.get("inherited_event_groups_expected") ==
+                  report.get("inherited_event_groups_recovered"),
+
+              "timeline_match":
+                  report.get("canonical_timeline_content_match") is True,
+
+              "recursive_extraction_disabled":
+                  report.get("recursive_event_extraction_used") is False,
+
+              "capital_protection":
+                  report.get("capital_protection_ok") is True,
+
+              "missing_is_not_zero":
+                  report.get("missing_is_not_zero") is True,
+
+              "no_split_adjustment":
+                  report.get(
+                      "automatic_split_adjustment_applied"
+                  ) is False,
+
+              "no_issuance_adjustment":
+                  report.get(
+                      "automatic_issuance_adjustment_applied"
+                  ) is False,
+
+              "no_false_verified_matches":
+                  report.get("final_verified_matches") == 0,
+
+              "market_cap_limit":
+                  report.get("market_cap_limit_usd") == 5000000,
+
+              "historical_hash_limitations":
+                  report.get(
+                      "historical_hash_differences_unresolved"
+                  ) == 57,
+
+              "test_passed":
+                  report.get("test_passed") is True
+          }
+
+          for name, passed in checks.items():
+              print(name, "PASS" if passed else "FAIL")
+
+          if not all(checks.values()):
+              raise SystemExit(
+                  "V1991 FINAL VALIDATION FAILED"
+              )
+
+          print("=" * 60)
+          print("V1.9.9.1 FINAL VALIDATION PASSED")
+          print("CANONICAL EVENT RECONCILIATION COMPLETE")
+          print("CAPITAL VERIFICATION NOT RELAXED")
+          print("=" * 60)
+          PY
+
+      - name: Upload V1.9.9.1 reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v1991-report
+          path: |
+            capital-intelligence-v1991.json
+            capital-diagnostic-v1991.json
+            capital-source-manifest-v1991.json
+            capital-engine-v1991.py
+            patch-v1991.py
+            sec-companyfacts-v1991/
+          retention-days: 90
+          if-no-files-found: warn
