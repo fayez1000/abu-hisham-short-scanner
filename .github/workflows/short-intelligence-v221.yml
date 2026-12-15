@@ -1,0 +1,839 @@
+name: Abu Hisham Short Intelligence V2.2.1
+
+on:
+  workflow_dispatch:
+    inputs:
+      inherited_run_id:
+        required: true
+        default: "49632108460"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-short-v221
+  cancel-in-progress: false
+
+jobs:
+  short-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download V2.2.0
+        uses: actions/download-artifact@v4
+        with:
+          name: short-intelligence-v220-report
+          run-id: ${{ inputs.inherited_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: inherited-v220
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install requests==2.32.5 beautifulsoup4==4.13.4
+
+      - name: Build Short Intelligence V2.2.1
+        run: |
+          cat > short-engine-v221.py <<'PY'
+          import json
+          import re
+          import time
+          import math
+          import hashlib
+          from pathlib import Path
+          from datetime import datetime, timezone
+          from zoneinfo import ZoneInfo
+          from collections import Counter
+
+          import requests
+          from bs4 import BeautifulSoup
+
+          VERSION = "SHORT-AVAILABILITY-INTELLIGENCE-V2.2.1"
+          ROOT = Path("inherited-v220")
+          RAW = Path("short-source-documents-v221")
+          RAW.mkdir(exist_ok=True)
+
+          MAX_CAP = 5000000
+          MAX_SHORT = 10000
+          MAX_AGE = 3600
+
+          TARGETS = [
+              "BRNX", "CETX", "CHGA", "DBGI",
+              "DRMA", "ELPW", "GMEX", "JTAI",
+              "NXAT", "NXL", "PASW", "TRNR",
+              "UK", "ZCMD"
+          ]
+
+          CONTROLS = ["AAPL", "MSFT"]
+
+          EXCHANGES = {
+              "NASDAQ": "nasdaq",
+              "NCM": "nasdaq",
+              "NGM": "nasdaq",
+              "NMS": "nasdaq",
+              "NYSE": "nyse",
+              "NYQ": "nyse",
+              "ASE": "nyseamerican",
+              "NYSE AMERICAN": "nyseamerican",
+              "NYSEAMERICAN": "nyseamerican"
+          }
+
+          SESSION = requests.Session()
+          SESSION.headers.update({
+              "User-Agent": "AbuHishamShortResearch/2.2.1",
+              "Accept": "text/html"
+          })
+
+          def now():
+              return datetime.now(timezone.utc)
+
+          def norm(value):
+              return " ".join(
+                  str(value if value is not None else "").split()
+              )
+
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def load(name):
+              paths = list(ROOT.rglob(name))
+              assert paths, f"Missing {name}"
+              assert len({
+                  digest(p.read_bytes()) for p in paths
+              }) == 1
+              return json.loads(paths[0].read_text())
+
+          def save(name, data):
+              Path(name).write_text(
+                  json.dumps(data, indent=2, allow_nan=False),
+                  encoding="utf-8"
+              )
+
+          def shares(value):
+              text = norm(value)
+              if not re.fullmatch(
+                  r"\d+|\d{1,3}(?:,\d{3})+", text
+              ):
+                  return None
+              return int(text.replace(",", ""))
+
+          def fee(value):
+              text = norm(value).rstrip("%").strip()
+              if not re.fullmatch(
+                  r"[+-]?\d+(?:\.\d+)?", text
+              ):
+                  return None
+              result = float(text)
+              return result if math.isfinite(result) else None
+
+          def short_match(value):
+              return (
+                  type(value) is int
+                  and 0 <= value <= MAX_SHORT
+              )
+
+          def cap_match(value):
+              return (
+                  type(value) in (int, float)
+                  and math.isfinite(value)
+                  and 0 < value < MAX_CAP
+              )
+
+          def eligible(context):
+              return (
+                  norm(context.get("normalized_exchange")
+                       or context.get("exchange")).upper()
+                  in EXCHANGES
+                  and context.get("quote_type") == "EQUITY"
+                  and context.get("currency") == "USD"
+                  and cap_match(context.get("provider_market_cap"))
+              )
+
+          def source_url(symbol, exchange):
+              assert re.fullmatch(
+                  r"[A-Z][A-Z0-9.-]{0,14}", symbol
+              )
+              slug = EXCHANGES[exchange]
+              return (
+                  "https://chartexchange.com/symbol/"
+                  f"{slug}-{symbol.lower()}/borrow-fee/?source=ib"
+              )
+
+          def timestamp(text, reference):
+              result = {
+                  "raw": text,
+                  "utc": None,
+                  "age_seconds": None,
+                  "status": "UNRESOLVED"
+              }
+
+              try:
+                  text = norm(text)
+                  local_text, zone = text.rsplit(" ", 1)
+
+                  if zone not in ("EST", "EDT"):
+                      return result
+
+                  local = datetime.strptime(
+                      local_text, "%Y-%m-%d %I:%M:%S %p"
+                  )
+
+                  eastern = ZoneInfo("America/New_York")
+                  options = set()
+
+                  for fold in (0, 1):
+                      dt = local.replace(
+                          tzinfo=eastern, fold=fold
+                      )
+                      utc = dt.astimezone(timezone.utc)
+
+                      if (
+                          dt.tzname() == zone
+                          and utc.astimezone(eastern).replace(
+                              tzinfo=None
+                          ) == local
+                      ):
+                          options.add(utc)
+
+                  if len(options) != 1:
+                      return result
+
+                  utc = options.pop()
+                  age = (reference - utc).total_seconds()
+
+                  result.update({
+                      "utc": utc.isoformat(),
+                      "age_seconds": round(age, 2),
+                      "status": (
+                          "FUTURE" if age < 0
+                          else "STALE" if age > MAX_AGE
+                          else "RECENT"
+                      )
+                  })
+
+              except (ValueError, TypeError):
+                  pass
+
+              return result
+
+          PATTERN = re.compile(
+              r"As of\s+"
+              r"(\d{4}-\d{2}-\d{2}\s+"
+              r"\d{1,2}:\d{2}:\d{2}\s+"
+              r"(?:AM|PM)\s+(?:EST|EDT))"
+              r"\s*,\s*there\s+(?:were|was|are|is)\s+"
+              r"(\d[\d,]*)\s+shares?\s+available"
+              r"\s+with\s+a\s+fee\s+of\s+"
+              r"([+-]?\d+(?:\.\d+)?)\s*%",
+              re.I
+          )
+
+          def extract(html, symbol, reference):
+              soup = BeautifulSoup(html, "html.parser")
+              title = norm(
+                  soup.title.get_text(" ", strip=True)
+                  if soup.title else ""
+              )
+
+              for tag in soup(["script", "style"]):
+                  tag.decompose()
+
+              text = norm(soup.get_text(" ", strip=True))
+
+              headings = soup.find_all(
+                  ["h1", "h2", "h3", "h4"]
+              )
+
+              identity = {
+                  "title": title,
+                  "symbol_match": bool(re.search(
+                      r"(?<![A-Z0-9.-])"
+                      + re.escape(symbol)
+                      + r"(?![A-Z0-9.-])",
+                      title.upper()
+                  )),
+                  "borrow_page": bool(re.search(
+                      r"borrow rate|borrow fee|CTB",
+                      title, re.I
+                  )),
+                  "ib_provider": bool(
+                      re.search(r"\(\s*IB\s*[,)]", title, re.I)
+                      and re.search(
+                          r"Data from Interactive Brokers",
+                          text, re.I
+                      )
+                  )
+              }
+
+              candidates = []
+
+              for heading in headings:
+                  label = norm(
+                      heading.get_text(" ", strip=True)
+                  )
+
+                  if not (
+                      label.upper().startswith(symbol + " ")
+                      and "borrow fee" in label.lower()
+                      and "latest" in label.lower()
+                  ):
+                      continue
+
+                  parts = []
+
+                  for node in heading.next_elements:
+                      tag = getattr(node, "name", None)
+
+                      if tag in ("h1", "h2", "h3", "h4"):
+                          break
+
+                      if tag is None:
+                          parts.append(str(node))
+
+                      if sum(map(len, parts)) > 6000:
+                          break
+
+                  section = norm(" ".join(parts))
+
+                  for match in PATTERN.finditer(section):
+                      stamp, available, cost = match.groups()
+
+                      candidates.append({
+                          "shares": shares(available),
+                          "fee": fee(cost),
+                          "timestamp": timestamp(stamp, reference),
+                          "evidence": match.group(0)
+                      })
+
+              table_rows = []
+
+              for table in soup.find_all("table"):
+                  heading = table.find_previous(
+                      ["h1", "h2", "h3", "h4"]
+                  )
+                  label = norm(
+                      heading.get_text(" ", strip=True)
+                      if heading else ""
+                  ).lower()
+
+                  if "borrow fee" not in label or "changes" not in label:
+                      continue
+
+                  rows = table.find_all("tr")
+
+                  for index, row in enumerate(rows[:5]):
+                      cells = row.find_all(["th", "td"], recursive=False)
+
+                      labels = []
+
+                      for cell in cells:
+                          clone = BeautifulSoup(str(cell), "html.parser")
+                          for sup in clone.find_all("sup"):
+                              sup.decompose()
+                          labels.append(norm(clone.get_text(" ", strip=True)).lower())
+
+                      dates = [i for i, x in enumerate(labels)
+                               if x in ("updated", "date", "timestamp", "time")]
+                      costs = [i for i, x in enumerate(labels)
+                               if x in ("fee", "fee %", "fee%", "ctb", "borrow fee")]
+                      amounts = [i for i, x in enumerate(labels)
+                                 if x in ("available", "shares available", "short shares available")]
+
+                      if not all(len(x) == 1 for x in (dates, costs, amounts)):
+                          continue
+
+                      for record in rows[index + 1:]:
+                          cells = record.find_all(["td", "th"], recursive=False)
+
+                          if len(cells) != len(labels):
+                              continue
+
+                          if any(c.get("colspan", "1") != "1"
+                                 or c.get("rowspan", "1") != "1" for c in cells):
+                              continue
+
+                          values = [norm(c.get_text(" ", strip=True)) for c in cells]
+
+                          table_rows.append({
+                              "shares": shares(values[amounts[0]]),
+                              "fee": fee(values[costs[0]]),
+                              "timestamp": timestamp(values[dates[0]], reference)
+                          })
+                      break
+
+              return identity, candidates, table_rows
+
+          def select(identity, candidates, table_rows):
+              if not all(identity.get(k) for k in (
+                  "symbol_match", "borrow_page", "ib_provider"
+              )):
+                  return None, "SOURCE_IDENTITY_REVIEW"
+
+              if not candidates:
+                  return None, "LATEST_DATA_NOT_FOUND"
+
+              values = {
+                  (x["shares"], x["fee"], x["timestamp"]["utc"])
+                  for x in candidates
+              }
+
+              if len(values) != 1:
+                  return None, "LATEST_CONFLICT"
+
+              selected = candidates[0]
+
+              if selected["shares"] is None or selected["fee"] is None:
+                  return None, "MISSING_DATA"
+
+              if selected["timestamp"]["status"] != "RECENT":
+                  return None, "FRESHNESS_REVIEW"
+
+              selected_time = selected["timestamp"]["utc"]
+
+              for row in table_rows:
+                  row_time = row["timestamp"]["utc"]
+
+                  if row_time is None:
+                      continue
+
+                  if row_time > selected_time:
+                      return None, "NEWER_TABLE_RECORD"
+
+                  if row_time == selected_time and (
+                      row["shares"], row["fee"]
+                  ) != (
+                      selected["shares"], selected["fee"]
+                  ):
+                      return None, "TABLE_CONFLICT"
+
+              return selected, "RECENT_IB_CANDIDATE"
+
+          def tests():
+              checks = [
+                  shares("0") == 0,
+                  shares(0) == 0,
+                  shares("10,000") == 10000,
+                  shares(None) is None,
+                  shares("N/A") is None,
+                  shares("-") is None,
+                  shares("-1") is None,
+                  shares("1.5") is None,
+                  shares("10,00") is None,
+                  shares(True) is None,
+                  short_match(0),
+                  short_match(10000),
+                  not short_match(10001),
+                  not short_match(None),
+                  not short_match(True),
+                  fee("25.5%") == 25.5,
+                  fee("0") == 0,
+                  fee("-0.5") == -0.5,
+                  fee(None) is None,
+                  cap_match(4999999),
+                  not cap_match(5000000),
+                  not cap_match(0),
+                  not cap_match(None),
+                  not cap_match(float("inf")),
+                  "/borrow-fee/?source=ib" in source_url("AAPL", "NASDAQ")
+              ]
+
+              reference = datetime(
+                  2026, 12, 15, 19, 45,
+                  tzinfo=timezone.utc
+              )
+
+              stamp = "2026-12-15 02:39:08 PM EST"
+
+              checks += [
+                  timestamp(stamp, reference)["status"] == "RECENT",
+                  timestamp(stamp, reference)["utc"] == "2026-12-15T19:39:08+00:00",
+                  timestamp(stamp.replace("15 02:", "14 02:"), reference)["status"] == "STALE",
+                  timestamp(stamp.replace("EST", "EDT"), reference)["utc"] is None,
+                  timestamp(stamp.replace("02:39", "03:39"), reference)["status"] == "FUTURE"
+              ]
+
+              html = f"""
+              <title>AAPL Borrow Rate (CTB) (IB, Dec 15)</title>
+              <h2>AAPL Borrow Fee (CTB) Latest</h2>
+              <p>As of {stamp}, there were 0 shares
+              available with a fee of 25%.</p>
+              <h2>AAPL Borrow Fee Changes</h2>
+              <table>
+              <tr><th>Updated</th><th>Fee %</th><th>Available</th></tr>
+              <tr><td>{stamp}</td><td>25</td><td>0</td></tr>
+              </table>
+              <p>Data from Interactive Brokers.</p>
+              """
+
+              identity, candidates, table = extract(
+                  html, "AAPL", reference
+              )
+
+              selected, status = select(
+                  identity, candidates, table
+              )
+
+              checks += [
+                  identity["ib_provider"],
+                  len(candidates) == 1,
+                  len(table) == 1,
+                  selected is not None,
+                  selected["shares"] == 0,
+                  selected["fee"] == 25,
+                  select(identity, [], table)[0] is None,
+                  select(identity, candidates, [
+                      {**table[0], "shares": 100}
+                  ])[0] is None,
+                  select(identity, candidates, [
+                      {**table[0], "shares": None}
+                  ])[0] is None,
+                  select(identity, [
+                      {**candidates[0], "shares": None}
+                  ], table)[0] is None,
+                  select({
+                      **identity, "ib_provider": False
+                  }, candidates, table)[0] is None
+              ]
+
+              for index, check in enumerate(checks, 1):
+                  assert check, f"Test {index} failed"
+                  print(f"PASS {index:02d}")
+
+              return len(checks)
+
+          def main():
+              print(VERSION)
+
+              new_tests = tests()
+
+              files_before = {
+                  str(p): digest(p.read_bytes())
+                  for p in ROOT.rglob("*") if p.is_file()
+              }
+
+              previous = load("short-intelligence-v220.json")
+              diagnostic = load("short-diagnostic-v220.json")
+              memory = load("short-memory-v220.json")
+              manifest = load("short-source-manifest-v220.json")
+
+              assert diagnostic["self_tests_passed"] == 801
+              assert diagnostic["test_passed"] is True
+              assert diagnostic["capital_protection_ok"] is True
+              assert diagnostic["final_verified_matches"] == 0
+              assert diagnostic["missing_is_not_zero"] is True
+
+              inherited = {
+                  x["symbol"]: x for x in previous["results"]
+              }
+
+              results = []
+              controls = []
+              restricted = False
+
+              for symbol in CONTROLS + TARGETS:
+                  control = symbol in CONTROLS
+
+                  context = inherited.get(
+                      symbol, {}
+                  ).get("market_context", {})
+
+                  row = {
+                      "symbol": symbol,
+                      "control_symbol": control,
+                      "market_context": context,
+                      "source": "ChartExchange",
+                      "provider": "Interactive Brokers",
+                      "short_shares_available": None,
+                      "borrow_fee_pct": None,
+                      "source_timestamp": None,
+                      "short_range_candidate": False,
+                      "preliminary_combined_candidate": False,
+                      "short_data_verified": False,
+                      "market_cap_verified": False,
+                      "final_verified": False
+                  }
+
+                  exchange = (
+                      "NASDAQ" if control else
+                      norm(context.get("normalized_exchange")
+                           or context.get("exchange")).upper()
+                  )
+
+                  if restricted:
+                      row["status"] = "SKIPPED_ACCESS_RESTRICTED"
+
+                  elif exchange not in EXCHANGES:
+                      row["status"] = "EXCHANGE_UNRESOLVED"
+
+                  else:
+                      url = source_url(symbol, exchange)
+                      row["source_url"] = url
+
+                      try:
+                          with SESSION.get(
+                              url, timeout=30,
+                              allow_redirects=False,
+                              stream=True
+                          ) as response:
+
+                              row["http_status"] = response.status_code
+                              raw = bytearray()
+
+                              for chunk in response.iter_content(65536):
+                                  raw.extend(chunk)
+                                  if len(raw) > 8000000:
+                                      raise ValueError("Response too large")
+
+                              raw = bytes(raw)
+                              sha = digest(raw)
+                              path = RAW / f"{sha}.html"
+                              path.write_bytes(raw)
+
+                              row["document_sha256"] = sha
+                              row["local_path"] = str(path)
+                              row["retrieved_at"] = now().isoformat()
+
+                              text = raw.decode("utf-8", errors="replace").lower()
+
+                              challenge = any(x in text for x in (
+                                  "verify you are human",
+                                  "checking your browser",
+                                  "complete the captcha",
+                                  "just a moment..."
+                              ))
+
+                              if response.status_code in (401, 403, 429) or challenge:
+                                  restricted = True
+                                  row["status"] = "ACCESS_RESTRICTED"
+
+                              elif response.status_code != 200:
+                                  row["status"] = "HTTP_REVIEW"
+
+                              elif "text/html" not in response.headers.get(
+                                  "Content-Type", ""
+                              ).lower():
+                                  row["status"] = "CONTENT_TYPE_REVIEW"
+
+                              else:
+                                  identity, candidates, table = extract(
+                                      raw, symbol, now()
+                                  )
+
+                                  row["page_identity"] = identity
+                                  row["latest_candidates"] = candidates
+                                  row["table_candidates"] = table
+
+                                  selected, status = select(
+                                      identity, candidates, table
+                                  )
+
+                                  row["status"] = status
+
+                                  if selected is not None:
+                                      value = selected["shares"]
+
+                                      row.update({
+                                          "short_shares_available": value,
+                                          "borrow_fee_pct": selected["fee"],
+                                          "source_timestamp": selected["timestamp"]["utc"],
+                                          "short_range_candidate": short_match(value),
+                                          "preliminary_combined_candidate": (
+                                              not control
+                                              and short_match(value)
+                                              and eligible(context)
+                                          )
+                                      })
+
+                      except (requests.RequestException, ValueError) as exc:
+                          row["status"] = "SOURCE_ERROR"
+                          row["error"] = str(exc)
+
+                      time.sleep(3)
+
+                  assert row["final_verified"] is False
+                  assert row["short_range_candidate"] == short_match(
+                      row["short_shares_available"]
+                  )
+
+                  if row["preliminary_combined_candidate"]:
+                      assert eligible(context)
+                      assert not control
+
+                  if control:
+                      controls.append(row)
+                  else:
+                      results.append(row)
+
+                  print(
+                      symbol, row["status"],
+                      "Available:", row["short_shares_available"],
+                      "CTB:", row["borrow_fee_pct"]
+                  )
+
+              unchanged = all(
+                  digest(Path(p).read_bytes()) == sha
+                  for p, sha in files_before.items()
+              )
+
+              all_rows = controls + results
+
+              integrity = all(
+                  digest(Path(x["local_path"]).read_bytes())
+                  == x["document_sha256"]
+                  for x in all_rows if x.get("local_path")
+              )
+
+              assert unchanged and integrity
+              assert len(results) == 14
+              assert len(controls) == 2
+
+              target_values = sum(
+                  x["short_shares_available"] is not None
+                  for x in results
+              )
+
+              control_values = sum(
+                  x["short_shares_available"] is not None
+                  for x in controls
+              )
+
+              summary = {
+                  "version": VERSION,
+                  "checked_at": now().isoformat(),
+                  "inherited_self_tests": 801,
+                  "new_self_tests": new_tests,
+                  "self_tests_passed": 801 + new_tests,
+                  "previous_versions_preserved": True,
+                  "inherited_files_unchanged": unchanged,
+                  "inherited_memory_preserved": True,
+                  "new_source_hashes_verified": integrity,
+                  "market_cap_limit_usd": MAX_CAP,
+                  "short_minimum": 0,
+                  "short_maximum": MAX_SHORT,
+                  "missing_is_not_zero": True,
+                  "source_route": "borrow-fee/?source=ib",
+                  "source_access_restricted": restricted,
+                  "target_symbols": len(results),
+                  "control_symbols": len(controls),
+                  "target_rows_with_latest_values": target_values,
+                  "control_rows_with_latest_values": control_values,
+                  "latest_candidates": sum(
+                      len(x.get("latest_candidates", []))
+                      for x in all_rows
+                  ),
+                  "table_candidates": sum(
+                      len(x.get("table_candidates", []))
+                      for x in all_rows
+                  ),
+                  "short_range_candidates": sum(
+                      x["short_range_candidate"] for x in results
+                  ),
+                  "preliminary_combined_candidates": sum(
+                      x["preliminary_combined_candidate"] for x in results
+                  ),
+                  "explicit_zero_candidates": sum(
+                      x["short_shares_available"] == 0 for x in results
+                  ),
+                  "missing_short_values": 14 - target_values,
+                  "source_status_counts": dict(Counter(
+                      x["status"] for x in all_rows
+                  )),
+                  "market_data_refreshed": False,
+                  "market_cap_independently_verified": False,
+                  "short_data_verified": False,
+                  "capital_reconciliation_completed": False,
+                  "full_market_discovery_completed": False,
+                  "final_verified_matches": 0,
+                  "capital_protection_ok": True,
+                  "test_passed": True
+              }
+
+              report = {
+                  "version": VERSION,
+                  "summary": summary,
+                  "results": results,
+                  "control_results": controls
+              }
+
+              save("short-diagnostic-v221.json", summary)
+              save("short-compact-evidence-v221.json", report)
+
+              save("short-intelligence-v221.json", {
+                  **report,
+                  "inherited_report": previous
+              })
+
+              save("short-memory-v221.json", {
+                  "inherited_memory": memory,
+                  "short_review": report
+              })
+
+              save("short-source-manifest-v221.json", {
+                  "inherited_manifest": manifest,
+                  "new_sources": [
+                      {
+                          k: x.get(k) for k in (
+                              "symbol", "source_url",
+                              "retrieved_at", "document_sha256",
+                              "local_path", "http_status"
+                          )
+                      }
+                      for x in all_rows
+                  ]
+              })
+
+              print("=" * 60)
+              print("V2.2.1 DIAGNOSTIC SUMMARY")
+              print(json.dumps(summary, indent=2))
+              print("SOFTWARE TESTS PASSED")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Run Short Intelligence V2.2.1
+        run: python short-engine-v221.py
+
+      - name: Show Short Availability Results
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          p = Path("short-compact-evidence-v221.json")
+
+          if p.exists():
+              print(json.dumps(
+                  json.loads(p.read_text()),
+                  indent=2
+              ))
+          PY
+
+      - name: Upload V2.2.1 compact evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-compact-evidence-v221
+          retention-days: 90
+          path: |
+            short-diagnostic-v221.json
+            short-compact-evidence-v221.json
+
+      - name: Upload V2.2.1 full report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-intelligence-v221-report
+          retention-days: 90
+          path: |
+            short-engine-v221.py
+            short-*-v221.json
+            short-source-documents-v221/
+            inherited-v220/
