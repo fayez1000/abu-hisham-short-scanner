@@ -1,0 +1,1605 @@
+
+name: Abu Hisham Capital Intelligence V2.1.8
+
+on:
+  workflow_dispatch:
+    inputs:
+      inherited_run_id:
+        description: "Successful V2.1.7 Run ID"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v218
+  cancel-in-progress: false
+
+jobs:
+  capital-v218:
+    name: Capital Event Resolution V2.1.8
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download V2.1.7 evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v217-report
+          path: inherited-v217
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ inputs.inherited_run_id }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Capital Intelligence V2.1.8
+        shell: bash
+        run: |
+          cat > capital-engine-v218.py <<'PY'
+          import json
+          import re
+          import hashlib
+          import unicodedata
+
+          from pathlib import Path
+          from datetime import date
+          from collections import Counter, defaultdict
+          from urllib.parse import urlparse
+
+          VERSION = "CAPITAL-EVENT-RESOLUTION-V2.1.8"
+
+          ROOT = Path("inherited-v217")
+
+          MAX_MARKET_CAP = 5_000_000
+          MIN_SHORT = 0
+          MAX_SHORT = 10_000
+          MAX_SHARE_AGE = 45
+
+          TARGETS = {
+              "CHGA", "DBGI", "DRMA",
+              "JTAI", "NXL", "TRNR"
+          }
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def normalize(value):
+              text = unicodedata.normalize(
+                  "NFKC", str(value or "")
+              )
+              text = text.replace("’", "'")
+              text = text.replace("–", "-")
+              text = text.replace("—", "-")
+              return re.sub(r"\s+", " ", text).strip()
+
+          def digest(value):
+              return hashlib.sha256(value).hexdigest()
+
+          def load(path):
+              return json.loads(
+                  path.read_text(encoding="utf-8")
+              )
+
+          def save(name, data):
+              path = Path(name)
+              temporary = path.with_suffix(".tmp")
+
+              temporary.write_text(
+                  json.dumps(
+                      data,
+                      ensure_ascii=False,
+                      indent=2
+                  ),
+                  encoding="utf-8"
+              )
+
+              temporary.replace(path)
+
+          def locate(name):
+              matches = list(ROOT.rglob(name))
+
+              require(
+                  len(matches) == 1,
+                  f"Expected one {name}, found {len(matches)}"
+              )
+
+              return matches[0]
+
+          def valid_date(value):
+              try:
+                  parsed = date.fromisoformat(value)
+                  return parsed.isoformat() == value
+              except (ValueError, TypeError):
+                  return False
+
+          def valid_shares(value):
+              return type(value) is int and value > 0
+
+          def valid_short(value):
+              return (
+                  type(value) is int
+                  and MIN_SHORT <= value <= MAX_SHORT
+              )
+
+          def valid_cap(value):
+              return (
+                  type(value) in (int, float)
+                  and 0 < value < MAX_MARKET_CAP
+              )
+
+          def official_url(value):
+              try:
+                  parsed = urlparse(value)
+
+                  return (
+                      parsed.scheme == "https"
+                      and parsed.netloc == "www.sec.gov"
+                      and parsed.path.startswith(
+                          "/Archives/edgar/data/"
+                      )
+                      and not parsed.query
+                      and not parsed.fragment
+                      and ".." not in parsed.path
+                      and "%" not in parsed.path
+                  )
+              except Exception:
+                  return False
+
+          def walk(value):
+              if isinstance(value, dict):
+                  yield value
+
+                  for item in value.values():
+                      yield from walk(item)
+
+              elif isinstance(value, list):
+                  for item in value:
+                      yield from walk(item)
+
+          def source_text(record):
+              return normalize(
+                  record.get("original_evidence")
+                  or record.get("evidence")
+                  or record.get(
+                      "original_record", {}
+                  ).get("evidence")
+              )
+
+          def accounting_context(text):
+              return bool(re.search(
+                  r"\bFASB\b|"
+                  r"\bAccounting Standards Update\b|"
+                  r"\bASU\s+\d{4}-\d+\b",
+                  text,
+                  re.I
+              ))
+
+          def future_conversion(text):
+              return bool(
+                  re.search(
+                      r"preferred stock",
+                      text,
+                      re.I
+                  )
+                  and re.search(
+                      r"will automatically convert|"
+                      r"shall automatically be converted|"
+                      r"mandatory conversion time|"
+                      r"no such conversion will occur|"
+                      r"no such conversion shall occur",
+                      text,
+                      re.I
+                  )
+              )
+
+          def preferred_amendment(text):
+              return bool(
+                  re.search(
+                      r"preferred stock",
+                      text,
+                      re.I
+                  )
+                  and re.search(
+                      r"filed an amendment|"
+                      r"certificate of designation|"
+                      r"amendment became effective",
+                      text,
+                      re.I
+                  )
+              )
+
+          def share_role(text):
+              text = normalize(text)
+
+              if re.search(
+                  r"\bexcludes?\b|"
+                  r"\bexcluded\b|"
+                  r"\bissuable\b|"
+                  r"upon exercise|"
+                  r"upon conversion|"
+                  r"reserved for issuance|"
+                  r"potential shares",
+                  text,
+                  re.I
+              ):
+                  return "EXCLUDED_OR_POTENTIAL_SHARES"
+
+              if re.search(
+                  r"\bauthorized\b",
+                  text,
+                  re.I
+              ):
+                  return "AUTHORIZED_SHARES_REVIEW"
+
+              if (
+                  re.search(
+                      r"common stock|common shares|"
+                      r"ordinary shares",
+                      text,
+                      re.I
+                  )
+                  and re.search(
+                      r"\boutstanding\b",
+                      text,
+                      re.I
+                  )
+                  and re.search(
+                      r"\bas of\b",
+                      text,
+                      re.I
+                  )
+              ):
+                  return "REPORTED_COMMON_OUTSTANDING"
+
+              return "SHARE_ROLE_UNRESOLVED"
+
+          def transaction_purpose(text):
+              if re.search(
+                  r"third tranche|"
+                  r"acquisition consideration|"
+                  r"GreenLight Ventures|"
+                  r"deferred consideration",
+                  text,
+                  re.I
+              ):
+                  return "ACQUISITION_CONSIDERATION"
+
+              if re.search(
+                  r"\bATM Program\b|"
+                  r"at-the-market offering",
+                  text,
+                  re.I
+              ):
+                  return "ATM_OFFERING"
+
+              return "PURPOSE_UNRESOLVED"
+
+          def quantities(text):
+              values = []
+
+              pattern = (
+                  r"\b(?:issued|sold)\s+"
+                  r"(?:an additional\s+)?"
+                  r"([\d,]+)\s+shares\b"
+              )
+
+              for match in re.finditer(
+                  pattern, text, re.I
+              ):
+                  try:
+                      number = int(
+                          match.group(1).replace(",", "")
+                      )
+
+                      if valid_shares(number):
+                          values.append(number)
+
+                  except ValueError:
+                      continue
+
+              return sorted(set(values))
+
+          def date_roles(record):
+              original = record.get(
+                  "original_record", record
+              )
+
+              roles = original.get(
+                  "date_semantics", []
+              )
+
+              if not isinstance(roles, list):
+                  return []
+
+              return [
+                  {
+                      "date": item.get("date"),
+                      "role": item.get("role")
+                  }
+                  for item in roles
+                  if isinstance(item, dict)
+                  and valid_date(item.get("date"))
+              ]
+
+          def event_review(record):
+              original = record.get(
+                  "original_record", record
+              )
+
+              text = source_text(record)
+
+              symbol = (
+                  record.get("symbol")
+                  or original.get("symbol")
+              )
+
+              accession = (
+                  record.get("accession")
+                  or original.get("accession")
+              )
+
+              source_url = (
+                  record.get("source_url")
+                  or original.get("source_url")
+              )
+
+              document_hash = (
+                  record.get("document_sha256")
+                  or original.get("document_sha256")
+              )
+
+              relation = (
+                  record.get("baseline_relation")
+                  or original.get("baseline_relation")
+              )
+
+              purpose = transaction_purpose(text)
+
+              values = quantities(text)
+
+              roles = date_roles(record)
+
+              future_dates = [
+                  item["date"]
+                  for item in roles
+                  if item["date"] > date.today().isoformat()
+              ]
+
+              status = "CAPITAL_EVENT_REVIEW_REQUIRED"
+
+              accounting = accounting_context(text)
+
+              common_execution = bool(
+                  values
+                  and re.search(
+                      r"common stock|common shares|"
+                      r"ordinary shares",
+                      text,
+                      re.I
+                  )
+              )
+
+              if accounting and not common_execution:
+                  status = "NON_CAPITAL_ACCOUNTING_CONTEXT"
+
+              elif future_conversion(text):
+                  status = "FUTURE_CONDITIONAL_CONVERSION"
+
+              elif preferred_amendment(text):
+                  status = "PREFERRED_TERMS_AMENDMENT"
+
+              elif future_dates:
+                  status = "FUTURE_DATE_REVIEW_REQUIRED"
+
+              elif (
+                  relation == "SAME_DATE_ORDER_UNRESOLVED"
+                  and values
+              ):
+                  status = "SAME_DATE_INCLUSION_UNRESOLVED"
+
+              elif (
+                  relation == "OPEN_INTERVAL_REVIEW"
+                  and values
+              ):
+                  status = "ISSUANCE_INTERVAL_UNRESOLVED"
+
+              elif (
+                  common_execution
+                  and purpose != "PURPOSE_UNRESOLVED"
+              ):
+                  status = "COMMON_TRANSACTION_CANDIDATE"
+
+              elif values:
+                  status = "QUANTITY_SCOPE_REVIEW_REQUIRED"
+
+              return {
+                  "symbol": symbol,
+                  "accession": accession,
+                  "source_url": source_url,
+                  "document_sha256": document_hash,
+                  "baseline_relation": relation,
+                  "transaction_purpose": purpose,
+                  "quantity_candidates": values,
+                  "date_roles": roles,
+                  "future_dates": future_dates,
+                  "resolution_status": status,
+                  "original_evidence": text,
+                  "source_anchor": record.get(
+                      "source_anchor"
+                  ),
+                  "original_record": record,
+                  "execution_verified": False,
+                  "event_date_verified": False,
+                  "transaction_identity_verified": False,
+                  "baseline_inclusion_verified": False,
+                  "capital_adjustment_applied": False,
+                  "verified": False
+              }
+
+          def duplicate_key(record):
+              values = record["quantity_candidates"]
+              roles = record["date_roles"]
+
+              if len(values) != 1:
+                  return None
+
+              if len(roles) != 1:
+                  return None
+
+              if record["transaction_purpose"] not in {
+                  "ATM_OFFERING",
+                  "ACQUISITION_CONSIDERATION"
+              }:
+                  return None
+
+              if not record["accession"]:
+                  return None
+
+              if record["resolution_status"] in {
+                  "NON_CAPITAL_ACCOUNTING_CONTEXT",
+                  "FUTURE_CONDITIONAL_CONVERSION",
+                  "PREFERRED_TERMS_AMENDMENT",
+                  "FUTURE_DATE_REVIEW_REQUIRED"
+              }:
+                  return None
+
+              return (
+                  record["symbol"],
+                  record["accession"],
+                  record["transaction_purpose"],
+                  values[0],
+                  roles[0]["date"],
+                  roles[0]["role"]
+              )
+
+          def duplicate_groups(records):
+              grouped = defaultdict(list)
+
+              for record in records:
+                  key = duplicate_key(record)
+
+                  if key is not None:
+                      grouped[key].append(record)
+
+              result = []
+
+              for key, members in grouped.items():
+                  if len(members) < 2:
+                      continue
+
+                  result.append({
+                      "symbol": key[0],
+                      "accession": key[1],
+                      "transaction_purpose": key[2],
+                      "quantity_candidate": key[3],
+                      "date_candidate": key[4],
+                      "date_role": key[5],
+                      "evidence_count": len(members),
+                      "status": (
+                          "SEMANTIC_DUPLICATE_CANDIDATE"
+                      ),
+                      "evidence_records": members,
+                      "automatic_merge_applied": False,
+                      "quantity_added_to_baseline": False,
+                      "transaction_identity_verified": False,
+                      "verified": False
+                  })
+
+              return result
+
+          def review_share_candidate(candidate):
+              text = normalize(
+                  candidate.get("evidence")
+              )
+
+              role = share_role(text)
+
+              shares = candidate.get(
+                  "shares_candidate"
+              )
+
+              shares_date = candidate.get(
+                  "shares_date"
+              )
+
+              age = None
+
+              if valid_date(shares_date):
+                  age = (
+                      date.today()
+                      - date.fromisoformat(shares_date)
+                  ).days
+
+              fresh = (
+                  age is not None
+                  and 0 <= age <= MAX_SHARE_AGE
+              )
+
+              eligible = (
+                  role == "REPORTED_COMMON_OUTSTANDING"
+                  and valid_shares(shares)
+                  and fresh
+                  and official_url(
+                      candidate.get("source_url")
+                  )
+              )
+
+              return {
+                  **candidate,
+                  "share_role": role,
+                  "age_days_recalculated": age,
+                  "freshness_candidate": fresh,
+                  "eligible_reported_share_candidate": (
+                      eligible
+                  ),
+                  "excluded_from_outstanding_candidate": (
+                      role == "EXCLUDED_OR_POTENTIAL_SHARES"
+                  ),
+                  "security_class_verified": False,
+                  "verified": False
+              }
+
+          def share_review(record):
+              candidates = [
+                  review_share_candidate(item)
+                  for item in record.get("candidates", [])
+              ]
+
+              eligible = [
+                  item for item in candidates
+                  if item[
+                      "eligible_reported_share_candidate"
+                  ]
+              ]
+
+              latest_date = None
+              latest_values = []
+              latest_evidence = []
+
+              if eligible:
+                  latest_date = max(
+                      item["shares_date"]
+                      for item in eligible
+                  )
+
+                  latest_evidence = [
+                      item for item in eligible
+                      if item["shares_date"] == latest_date
+                  ]
+
+                  latest_values = sorted({
+                      item["shares_candidate"]
+                      for item in latest_evidence
+                  })
+
+              candidate = None
+
+              if len(latest_values) == 1:
+                  candidate = latest_values[0]
+                  status = "REPORTED_SHARE_CANDIDATE"
+
+              elif len(latest_values) > 1:
+                  status = "REPORTED_SHARE_VALUES_CONFLICT"
+
+              else:
+                  status = "SHARE_RECOVERY_UNRESOLVED"
+
+              return {
+                  "symbol": record["symbol"],
+                  "documents_reviewed": record.get(
+                      "documents_reviewed", 0
+                  ),
+                  "candidates": candidates,
+                  "latest_reported_share_candidate": (
+                      candidate
+                  ),
+                  "latest_reported_share_date": latest_date,
+                  "latest_candidate_values": latest_values,
+                  "latest_evidence": latest_evidence,
+                  "excluded_candidates": [
+                      item for item in candidates
+                      if item[
+                          "excluded_from_outstanding_candidate"
+                      ]
+                  ],
+                  "status": status,
+                  "selected_shares": None,
+                  "independent_confirmation": False,
+                  "security_class_verified": False,
+                  "verified": False
+              }
+
+          def historical_share_candidates(report, symbol):
+              results = []
+
+              for record in walk(report):
+                  if record.get("symbol") != symbol:
+                      continue
+
+                  recovery = record.get(
+                      "historical_recovery"
+                  )
+
+                  if not isinstance(recovery, dict):
+                      continue
+
+                  value = recovery.get("recovery", {})
+
+                  shares = value.get("shares")
+                  shares_date = value.get("shares_date")
+
+                  if (
+                      valid_shares(shares)
+                      and valid_date(shares_date)
+                  ):
+                      results.append({
+                          "symbol": symbol,
+                          "shares_candidate": shares,
+                          "shares_date": shares_date,
+                          "source_type": (
+                              "INHERITED_HISTORICAL_CANDIDATE"
+                          ),
+                          "verified": False
+                      })
+
+              unique = {}
+
+              for item in results:
+                  key = (
+                      item["symbol"],
+                      item["shares_candidate"],
+                      item["shares_date"]
+                  )
+                  unique[key] = item
+
+              return list(unique.values())
+
+          def hash_variants(records):
+              grouped = defaultdict(set)
+
+              for record in walk(records):
+                  url = record.get("source_url")
+                  value = record.get("document_sha256")
+
+                  if (
+                      official_url(url)
+                      and isinstance(value, str)
+                      and re.fullmatch(
+                          r"[a-f0-9]{64}", value
+                      )
+                  ):
+                      grouped[url].add(value)
+
+              return [
+                  {
+                      "source_url": url,
+                      "document_hashes": sorted(values),
+                      "hash_variant_count": len(values),
+                      "status": "HASH_VARIANT_REVIEW_REQUIRED",
+                      "independent_sources": False,
+                      "resolved": False
+                  }
+                  for url, values in grouped.items()
+                  if len(values) > 1
+              ]
+
+          def verify_documents():
+              unique = set()
+              count = 0
+
+              for path in ROOT.rglob("*"):
+                  if not path.is_file():
+                      continue
+
+                  if path.suffix.lower() not in {
+                      ".html", ".htm", ".xml"
+                  }:
+                      continue
+
+                  if not re.fullmatch(
+                      r"[a-f0-9]{64}", path.stem
+                  ):
+                      continue
+
+                  actual = digest(path.read_bytes())
+
+                  require(
+                      actual == path.stem,
+                      f"Document hash mismatch: {path}"
+                  )
+
+                  unique.add(actual)
+                  count += 1
+
+              require(
+                  len(unique) >= 64,
+                  "Insufficient inherited document hashes"
+              )
+
+              return {
+                  "verified_file_count": count,
+                  "unique_document_hashes": sorted(unique),
+                  "unique_document_count": len(unique)
+              }
+
+          def protection_ok(data):
+              forbidden = {
+                  "verified",
+                  "execution_verified",
+                  "event_date_verified",
+                  "security_class_verified",
+                  "transaction_identity_verified",
+                  "baseline_inclusion_verified",
+                  "capital_adjustment_applied",
+                  "automatic_merge_applied",
+                  "quantity_added_to_baseline",
+                  "independent_confirmation"
+              }
+
+              for record in walk(data):
+                  for key in forbidden:
+                      if record.get(key) is True:
+                          return False
+
+                  for key in (
+                      "selected_shares",
+                      "adjusted_shares",
+                      "calculated_market_cap",
+                      "short_shares_available"
+                  ):
+                      if (
+                          key in record
+                          and record[key] is not None
+                      ):
+                          return False
+
+              return True
+
+          def self_tests():
+              tests = []
+
+              def check(name, condition):
+                  require(
+                      condition,
+                      f"SELF TEST FAILED: {name}"
+                  )
+
+                  tests.append(name)
+
+                  print(
+                      f"PASS {len(tests):02d}: {name}"
+                  )
+
+              atm = (
+                  "Subsequent to September 30, 2026, "
+                  "the Company sold 219,593 shares "
+                  "of common stock under the ATM Program."
+              )
+
+              acquisition = (
+                  "On November 10, 2026, the Company "
+                  "issued 87,301 shares in settlement "
+                  "of the third tranche of acquisition "
+                  "consideration."
+              )
+
+              check(
+                  "Accounting standard detection",
+                  accounting_context(
+                      "FASB issued ASU 2025-11"
+                  )
+              )
+
+              check(
+                  "Real issuance is not accounting",
+                  not accounting_context(atm)
+              )
+
+              check(
+                  "Excluded shares",
+                  share_role(
+                      "excludes 109,496 shares of Common "
+                      "Stock issuable upon exercise"
+                  ) == "EXCLUDED_OR_POTENTIAL_SHARES"
+              )
+
+              check(
+                  "Reported common shares",
+                  share_role(
+                      "As of December 7, 2026, there "
+                      "were 1,801,395 shares of Common "
+                      "Stock outstanding"
+                  ) == "REPORTED_COMMON_OUTSTANDING"
+              )
+
+              check(
+                  "Authorized shares separation",
+                  share_role(
+                      "authorized common stock"
+                  ) == "AUTHORIZED_SHARES_REVIEW"
+              )
+
+              check(
+                  "Unknown share scope",
+                  share_role("shares") ==
+                  "SHARE_ROLE_UNRESOLVED"
+              )
+
+              check(
+                  "ATM purpose",
+                  transaction_purpose(atm) ==
+                  "ATM_OFFERING"
+              )
+
+              check(
+                  "Acquisition purpose",
+                  transaction_purpose(acquisition) ==
+                  "ACQUISITION_CONSIDERATION"
+              )
+
+              check(
+                  "ATM quantity",
+                  quantities(atm) == [219593]
+              )
+
+              check(
+                  "Acquisition quantity without class suffix",
+                  quantities(acquisition) == [87301]
+              )
+
+              check(
+                  "Potential issuance not executed",
+                  quantities(
+                      "may issue 100,000 shares"
+                  ) == []
+              )
+
+              check(
+                  "Zero shares invalid",
+                  not valid_shares(0)
+              )
+
+              check(
+                  "Boolean shares invalid",
+                  not valid_shares(True)
+              )
+
+              check(
+                  "Positive shares valid",
+                  valid_shares(1801395)
+              )
+
+              check(
+                  "Short zero valid",
+                  valid_short(0)
+              )
+
+              check(
+                  "Short upper boundary valid",
+                  valid_short(10000)
+              )
+
+              check(
+                  "Short above boundary invalid",
+                  not valid_short(10001)
+              )
+
+              check(
+                  "Missing short is not zero",
+                  not valid_short(None)
+              )
+
+              check(
+                  "Negative short invalid",
+                  not valid_short(-1)
+              )
+
+              check(
+                  "Market cap below limit",
+                  valid_cap(4999999)
+              )
+
+              check(
+                  "Market cap equal limit rejected",
+                  not valid_cap(5000000)
+              )
+
+              check(
+                  "Missing market cap rejected",
+                  not valid_cap(None)
+              )
+
+              check(
+                  "Future preferred conversion",
+                  future_conversion(
+                      "Preferred Stock will automatically "
+                      "convert into common stock"
+                  )
+              )
+
+              check(
+                  "Preferred terms amendment",
+                  preferred_amendment(
+                      "The Company filed an amendment "
+                      "to its Preferred Stock designation"
+                  )
+              )
+
+              check(
+                  "Valid ISO date",
+                  valid_date("2026-11-10")
+              )
+
+              check(
+                  "Invalid ISO date",
+                  not valid_date("2026-02-30")
+              )
+
+              sample = {
+                  "symbol": "NXL",
+                  "accession": "test-accession",
+                  "original_evidence": atm,
+                  "baseline_relation": "OPEN_INTERVAL_REVIEW",
+                  "original_record": {
+                      "date_semantics": [{
+                          "date": "2026-09-30",
+                          "role": "AFTER_DATE_BOUNDARY"
+                      }]
+                  }
+              }
+
+              first = event_review(sample)
+
+              second = event_review({
+                  **sample,
+                  "original_evidence": (
+                      atm.replace(
+                          "ATM Program",
+                          "at-the-market offering program"
+                      )
+                  )
+              })
+
+              check(
+                  "Open interval remains unresolved",
+                  first["resolution_status"] ==
+                  "ISSUANCE_INTERVAL_UNRESOLVED"
+              )
+
+              check(
+                  "Semantic duplicate key",
+                  duplicate_key(first) ==
+                  duplicate_key(second)
+              )
+
+              groups = duplicate_groups(
+                  [first, second]
+              )
+
+              check(
+                  "Semantic duplicate detected",
+                  len(groups) == 1
+              )
+
+              check(
+                  "Duplicate evidence preserved",
+                  groups[0]["evidence_count"] == 2
+              )
+
+              check(
+                  "No automatic duplicate merge",
+                  not groups[0][
+                      "automatic_merge_applied"
+                  ]
+              )
+
+              check(
+                  "Different accession not merged",
+                  duplicate_key(first) != duplicate_key({
+                      **second,
+                      "accession": "another-accession"
+                  })
+              )
+
+              check(
+                  "Different quantity not merged",
+                  duplicate_key(first) != duplicate_key({
+                      **second,
+                      "quantity_candidates": [219594]
+                  })
+              )
+
+              check(
+                  "Same date inclusion protected",
+                  event_review({
+                      "symbol": "NXL",
+                      "original_evidence": acquisition,
+                      "baseline_relation": (
+                          "SAME_DATE_ORDER_UNRESOLVED"
+                      )
+                  })["resolution_status"] ==
+                  "SAME_DATE_INCLUSION_UNRESOLVED"
+              )
+
+              check(
+                  "Accounting event separated",
+                  event_review({
+                      "original_evidence": (
+                          "FASB issued ASU 2025-11"
+                      )
+                  })["resolution_status"] ==
+                  "NON_CAPITAL_ACCOUNTING_CONTEXT"
+              )
+
+              check(
+                  "Future conversion separated",
+                  event_review({
+                      "original_evidence": (
+                          "Preferred Stock shall automatically "
+                          "be converted into common stock"
+                      )
+                  })["resolution_status"] ==
+                  "FUTURE_CONDITIONAL_CONVERSION"
+              )
+
+              check(
+                  "Future date not execution",
+                  event_review({
+                      "original_evidence": atm,
+                      "original_record": {
+                          "date_semantics": [{
+                              "date": "2099-12-31",
+                              "role": "EXACT_DATE_CANDIDATE"
+                          }]
+                      }
+                  })["resolution_status"] ==
+                  "FUTURE_DATE_REVIEW_REQUIRED"
+              )
+
+              check(
+                  "Official SEC URL",
+                  official_url(
+                      "https://www.sec.gov/Archives/"
+                      "edgar/data/123/example.htm"
+                  )
+              )
+
+              check(
+                  "Unofficial URL rejected",
+                  not official_url(
+                      "https://example.com/Archives/"
+                      "edgar/data/123/example.htm"
+                  )
+              )
+
+              check(
+                  "Safe protection state",
+                  protection_ok({
+                      "verified": False,
+                      "selected_shares": None
+                  })
+              )
+
+              check(
+                  "Unsafe verification blocked",
+                  not protection_ok({
+                      "verified": True
+                  })
+              )
+
+              check(
+                  "Unsafe adjustment blocked",
+                  not protection_ok({
+                      "capital_adjustment_applied": True
+                  })
+              )
+
+              check(
+                  "Unsafe share selection blocked",
+                  not protection_ok({
+                      "selected_shares": 1801395
+                  })
+              )
+
+              check(
+                  "Missing shares preserved",
+                  share_review({
+                      "symbol": "JTAI",
+                      "candidates": []
+                  })["selected_shares"] is None
+              )
+
+              return tests
+
+          def main():
+              print("=" * 70)
+              print(VERSION)
+              print("=" * 70)
+
+              tests = self_tests()
+
+              paths = {
+                  "report": locate(
+                      "capital-intelligence-v217.json"
+                  ),
+                  "diagnostic": locate(
+                      "capital-diagnostic-v217.json"
+                  ),
+                  "memory": locate(
+                      "capital-memory-v217.json"
+                  ),
+                  "manifest": locate(
+                      "capital-source-manifest-v217.json"
+                  ),
+                  "compact": locate(
+                      "capital-compact-evidence-v217.json"
+                  )
+              }
+
+              inherited_hashes = {
+                  key: digest(path.read_bytes())
+                  for key, path in paths.items()
+              }
+
+              report = load(paths["report"])
+              diagnostic = load(paths["diagnostic"])
+              memory = load(paths["memory"])
+              manifest = load(paths["manifest"])
+              compact = load(paths["compact"])
+
+              require(
+                  diagnostic.get("test_passed") is True,
+                  "V2.1.7 tests did not pass"
+              )
+
+              require(
+                  diagnostic.get(
+                      "capital_protection_ok"
+                  ) is True,
+                  "Inherited protection failed"
+              )
+
+              require(
+                  diagnostic.get(
+                      "self_tests_passed"
+                  ) == 695,
+                  "Unexpected inherited test count"
+              )
+
+              require(
+                  diagnostic.get(
+                      "final_verified_matches"
+                  ) == 0,
+                  "Unexpected inherited verified matches"
+              )
+
+              require(
+                  diagnostic.get(
+                      "market_cap_limit_usd"
+                  ) == MAX_MARKET_CAP,
+                  "Market cap protection changed"
+              )
+
+              require(
+                  diagnostic.get("short_minimum") ==
+                  MIN_SHORT,
+                  "Short minimum changed"
+              )
+
+              require(
+                  diagnostic.get("short_maximum") ==
+                  MAX_SHORT,
+                  "Short maximum changed"
+              )
+
+              require(
+                  diagnostic.get(
+                      "missing_is_not_zero"
+                  ) is True,
+                  "Missing data protection changed"
+              )
+
+              documents = verify_documents()
+
+              priority = compact.get(
+                  "priority_event_reviews", []
+              )
+
+              require(
+                  len(priority) == 29,
+                  "Expected 29 priority event reviews"
+              )
+
+              recovered = compact.get(
+                  "share_recovery_reviews", []
+              )
+
+              require(
+                  {item["symbol"] for item in recovered}
+                  == {"CHGA", "JTAI"},
+                  "Unexpected share recovery scope"
+              )
+
+              resolution = report.get(
+                  "post_baseline_resolution_v217", {}
+              )
+
+              all_events = resolution.get(
+                  "all_live_event_records", []
+              )
+
+              require(
+                  len(all_events) == 1177,
+                  "Expected 1177 inherited live contexts"
+              )
+
+              reviewed_events = [
+                  event_review(item)
+                  for item in priority
+              ]
+
+              groups = duplicate_groups(
+                  reviewed_events
+              )
+
+              share_reviews = [
+                  share_review(item)
+                  for item in recovered
+              ]
+
+              historical = {
+                  symbol: historical_share_candidates(
+                      report, symbol
+                  )
+                  for symbol in TARGETS
+              }
+
+              variants = hash_variants(compact)
+
+              event_counts = Counter(
+                  item["resolution_status"]
+                  for item in reviewed_events
+              )
+
+              symbol_reviews = []
+
+              for symbol in sorted(TARGETS):
+                  events = [
+                      item for item in reviewed_events
+                      if item["symbol"] == symbol
+                  ]
+
+                  symbol_groups = [
+                      item for item in groups
+                      if item["symbol"] == symbol
+                  ]
+
+                  symbol_reviews.append({
+                      "symbol": symbol,
+                      "priority_records_reviewed": len(events),
+                      "event_status_counts": dict(Counter(
+                          item["resolution_status"]
+                          for item in events
+                      )),
+                      "semantic_duplicate_groups": len(
+                          symbol_groups
+                      ),
+                      "historical_share_candidates": (
+                          historical[symbol]
+                      ),
+                      "adjusted_shares": None,
+                      "calculated_market_cap": None,
+                      "short_shares_available": None,
+                      "capital_reconciliation_completed": False,
+                      "verified": False
+                  })
+
+              result = {
+                  "version": VERSION,
+                  "event_reviews": reviewed_events,
+                  "semantic_duplicate_groups": groups,
+                  "share_reviews": share_reviews,
+                  "historical_share_candidates": historical,
+                  "hash_variant_reviews": variants,
+                  "symbol_reviews": symbol_reviews
+              }
+
+              safe = protection_ok(result)
+
+              inherited_unchanged = all(
+                  digest(path.read_bytes())
+                  == inherited_hashes[key]
+                  for key, path in paths.items()
+              )
+
+              require(
+                  safe,
+                  "Capital protection violation"
+              )
+
+              require(
+                  inherited_unchanged,
+                  "Inherited evidence was modified"
+              )
+
+              require(
+                  len(reviewed_events) == len(priority),
+                  "Priority evidence loss"
+              )
+
+              require(
+                  {
+                      item["symbol"]
+                      for item in reviewed_events
+                  }.issubset(TARGETS),
+                  "Unexpected priority symbol"
+              )
+
+              summary = {
+                  **diagnostic,
+                  "version": VERSION,
+                  "inherited_self_tests": 695,
+                  "new_self_tests": len(tests),
+                  "self_tests_passed": 695 + len(tests),
+                  "priority_records_reviewed": len(
+                      reviewed_events
+                  ),
+                  "inherited_live_contexts_preserved": len(
+                      all_events
+                  ),
+                  "event_resolution_counts": dict(
+                      event_counts
+                  ),
+                  "semantic_duplicate_groups": len(groups),
+                  "duplicate_evidence_records": sum(
+                      item["evidence_count"]
+                      for item in groups
+                  ),
+                  "automatic_duplicate_merges": 0,
+                  "share_recovery_reviews": len(
+                      share_reviews
+                  ),
+                  "reported_share_candidates_recovered": sum(
+                      item[
+                          "latest_reported_share_candidate"
+                      ] is not None
+                      for item in share_reviews
+                  ),
+                  "excluded_potential_share_candidates": sum(
+                      len(item["excluded_candidates"])
+                      for item in share_reviews
+                  ),
+                  "hash_variant_groups": len(variants),
+                  "hash_variants_resolved": 0,
+                  "verified_inherited_document_files": (
+                      documents["verified_file_count"]
+                  ),
+                  "unique_document_hashes_verified": (
+                      documents["unique_document_count"]
+                  ),
+                  "inherited_files_unchanged": (
+                      inherited_unchanged
+                  ),
+                  "capital_protection_ok": safe,
+                  "capital_reconciliation_completed": False,
+                  "post_baseline_coverage_verified": False,
+                  "independent_market_cap_verified": False,
+                  "live_market_data_refreshed": False,
+                  "live_short_data_received": False,
+                  "new_external_downloads": 0,
+                  "market_cap_limit_usd": MAX_MARKET_CAP,
+                  "short_minimum": MIN_SHORT,
+                  "short_maximum": MAX_SHORT,
+                  "missing_is_not_zero": True,
+                  "final_verified_matches": 0,
+                  "test_passed": True
+              }
+
+              save(
+                  "capital-intelligence-v218.json",
+                  {
+                      **report,
+                      "summary": summary,
+                      "capital_event_resolution_v218": result
+                  }
+              )
+
+              save(
+                  "capital-diagnostic-v218.json",
+                  summary
+              )
+
+              save(
+                  "capital-memory-v218.json",
+                  {
+                      "version": VERSION,
+                      "inherited_memory": memory,
+                      "capital_event_resolution": result
+                  }
+              )
+
+              save(
+                  "capital-source-manifest-v218.json",
+                  {
+                      "version": VERSION,
+                      "inherited_manifest": manifest,
+                      "inherited_source_hashes": (
+                          inherited_hashes
+                      ),
+                      "document_integrity": documents,
+                      "new_external_sources": []
+                  }
+              )
+
+              compact_result = {
+                  "version": VERSION,
+                  "summary": summary,
+                  "symbol_reviews": symbol_reviews,
+                  "share_reviews": [
+                      {
+                          "symbol": item["symbol"],
+                          "status": item["status"],
+                          "latest_reported_share_candidate":
+                              item[
+                                  "latest_reported_share_candidate"
+                              ],
+                          "latest_reported_share_date":
+                              item[
+                                  "latest_reported_share_date"
+                              ],
+                          "excluded_candidate_count": len(
+                              item["excluded_candidates"]
+                          ),
+                          "selected_shares": None,
+                          "verified": False
+                      }
+                      for item in share_reviews
+                  ],
+                  "semantic_duplicate_groups": [
+                      {
+                          key: value
+                          for key, value in item.items()
+                          if key != "evidence_records"
+                      }
+                      for item in groups
+                  ],
+                  "hash_variant_reviews": variants
+              }
+
+              save(
+                  "capital-compact-evidence-v218.json",
+                  compact_result
+              )
+
+              save(
+                  "capital-progress-v218.json",
+                  {
+                      "version": VERSION,
+                      "completed": True,
+                      "summary": summary
+                  }
+              )
+
+              print("=" * 70)
+              print("V2.1.8 DIAGNOSTIC SUMMARY")
+              print(json.dumps(summary, indent=2))
+              print("=" * 70)
+              print("CAPITAL PROTECTION: PASSED")
+              print("V2.1.8 TESTS PASSED")
+
+          if __name__ == "__main__":
+              main()
+
+          PY
+
+      - name: Run Capital Intelligence V2.1.8
+        run: python capital-engine-v218.py
+
+      - name: Validate V2.1.8 results
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "capital-diagnostic-v218.json",
+              encoding="utf-8"
+          ) as file:
+              data = json.load(file)
+
+          assert data["test_passed"] is True
+          assert data["capital_protection_ok"] is True
+          assert data["inherited_files_unchanged"] is True
+          assert data["priority_records_reviewed"] == 29
+          assert data["inherited_live_contexts_preserved"] == 1177
+          assert data["final_verified_matches"] == 0
+          assert data["automatic_duplicate_merges"] == 0
+          assert data["market_cap_limit_usd"] == 5000000
+          assert data["short_minimum"] == 0
+          assert data["short_maximum"] == 10000
+          assert data["missing_is_not_zero"] is True
+
+          print("VALIDATION PASSED")
+          PY
+
+      - name: Show Capital Resolution Results
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "capital-compact-evidence-v218.json",
+              encoding="utf-8"
+          ) as file:
+              data = json.load(file)
+
+          for key in (
+              "symbol_reviews",
+              "share_reviews",
+              "semantic_duplicate_groups",
+              "hash_variant_reviews"
+          ):
+              print("=" * 70)
+              print(key.upper())
+              print(json.dumps(
+                  data[key],
+                  indent=2,
+                  ensure_ascii=False
+              ))
+
+          print("=" * 70)
+          print("CAPITAL RESOLUTION READY FOR REVIEW")
+          PY
+
+      - name: Upload compact evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-compact-evidence-v218
+          retention-days: 90
+          if-no-files-found: warn
+          path: |
+            capital-compact-evidence-v218.json
+            capital-diagnostic-v218.json
+
+      - name: Upload complete V2.1.8 report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v218-report
+          retention-days: 90
+          if-no-files-found: warn
+          path: |
+            capital-engine-v218.py
+            capital-*-v218.json
+            inherited-v217/
