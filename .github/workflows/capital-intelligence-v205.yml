@@ -1,0 +1,847 @@
+name: Abu Hisham Capital Intelligence V2.0.5
+
+on:
+  workflow_dispatch:
+    inputs:
+      inherited_run_id:
+        description: "Successful V2.0.4 Run ID"
+        required: true
+        default: "49513594163"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v205
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Download V2.0.4 report and memory
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v204-report
+          run-id: ${{ inputs.inherited_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: inherited-v204
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Capital Intelligence V2.0.5
+        shell: bash
+        run: |
+          cat > capital-engine-v205.py <<'PY'
+          import json
+          import os
+          import hashlib
+          from pathlib import Path
+          from datetime import datetime, timezone, date
+          from decimal import Decimal, InvalidOperation
+          from collections import Counter
+
+          VERSION = "CAPITAL-INTELLIGENCE-V2.0.5"
+          ROOT = Path("inherited-v204")
+
+          TODAY = datetime.now(timezone.utc).date()
+
+          MARKET_CAP_LIMIT = 5_000_000
+          MAX_SHARE_AGE = 45
+          MAX_PRICE_AGE = 5
+          MAX_CAP_DIFFERENCE = 10
+          SHORT_MIN = 0
+          SHORT_MAX = 10000
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def fingerprint(data):
+              return hashlib.sha256(
+                  json.dumps(
+                      data,
+                      sort_keys=True,
+                      ensure_ascii=False,
+                      separators=(",", ":"),
+                      allow_nan=False
+                  ).encode("utf-8")
+              ).hexdigest()
+
+          def load_file(name):
+              files = list(ROOT.rglob(name))
+              require(
+                  len(files) == 1,
+                  f"Expected exactly one file: {name}"
+              )
+              return json.loads(
+                  files[0].read_text(encoding="utf-8")
+              )
+
+          def save_file(name, data):
+              path = Path(name)
+              temp = path.with_suffix(".tmp")
+              temp.write_text(
+                  json.dumps(
+                      data,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False
+                  ),
+                  encoding="utf-8"
+              )
+              temp.replace(path)
+
+          def number(value):
+              if value is None or isinstance(value, bool):
+                  return None
+              try:
+                  result = Decimal(str(value))
+                  if not result.is_finite() or result <= 0:
+                      return None
+                  return result
+              except (InvalidOperation, ValueError, TypeError):
+                  return None
+
+          def shares_value(value):
+              value = number(value)
+              if value is None:
+                  return None
+              if value != value.to_integral_value():
+                  return None
+              return int(value)
+
+          def valid_date(value):
+              if not isinstance(value, str):
+                  return None
+              try:
+                  result = date.fromisoformat(value)
+                  return result if result <= TODAY else None
+              except ValueError:
+                  return None
+
+          def age_days(value):
+              parsed = valid_date(value)
+              return (TODAY - parsed).days if parsed else None
+
+          def walk(node):
+              if isinstance(node, dict):
+                  yield node
+                  for value in node.values():
+                      yield from walk(value)
+              elif isinstance(node, list):
+                  for value in node:
+                      yield from walk(value)
+
+          def cap_filter(value):
+              value = number(value)
+              if value is None:
+                  return "CAP_MISSING_OR_INVALID"
+              if value < MARKET_CAP_LIMIT:
+                  return "BELOW_CAP_LIMIT"
+              return "OUTSIDE_CAP_LIMIT"
+
+          def short_filter(value):
+              if value is None or isinstance(value, bool):
+                  return "SHORT_DATA_MISSING_OR_INVALID"
+              try:
+                  value = Decimal(str(value))
+                  if not value.is_finite():
+                      return "SHORT_DATA_MISSING_OR_INVALID"
+                  if value < 0 or value != value.to_integral_value():
+                      return "SHORT_DATA_MISSING_OR_INVALID"
+                  if SHORT_MIN <= value <= SHORT_MAX:
+                      return "SHORT_RANGE_CANDIDATE"
+                  return "OUTSIDE_SHORT_RANGE"
+              except (InvalidOperation, ValueError, TypeError):
+                  return "SHORT_DATA_MISSING_OR_INVALID"
+
+          def candidate_from_node(node, origin):
+              shares = shares_value(node.get("shares"))
+              day = valid_date(node.get("shares_date"))
+
+              if shares is None or day is None:
+                  return None
+
+              return {
+                  "shares": shares,
+                  "shares_date": day.isoformat(),
+                  "age_days": (TODAY - day).days,
+                  "origin": origin,
+                  "source_url": node.get("source_url"),
+                  "accession": node.get("accession"),
+                  "source_type": node.get("source_type"),
+                  "source_types": node.get("source_types", []),
+                  "security_class_review_required": True,
+                  "capital_events_review_required": True,
+                  "verified": False,
+                  "evidence_sha256": fingerprint(node)
+              }
+
+          def collect_candidates(report, diagnostic):
+              result = {}
+              seen = set()
+
+              def add(symbol, node, origin):
+                  if not isinstance(symbol, str):
+                      return
+
+                  symbol = symbol.strip().upper()
+                  if not symbol:
+                      return
+
+                  candidate = candidate_from_node(node, origin)
+                  if candidate is None:
+                      return
+
+                  key = (
+                      symbol,
+                      candidate["shares"],
+                      candidate["shares_date"],
+                      candidate["evidence_sha256"]
+                  )
+
+                  if key in seen:
+                      return
+
+                  seen.add(key)
+                  result.setdefault(symbol, []).append(candidate)
+
+              for node in walk(report):
+                  for row in node.get("results", []) \
+                          if isinstance(node.get("results"), list) \
+                          else []:
+
+                      if not isinstance(row, dict):
+                          continue
+
+                      symbol = row.get("symbol")
+
+                      add(symbol, row, "INHERITED_RESULT")
+
+                      for field in (
+                          "review",
+                          "inherited_share_review",
+                          "reported_shares",
+                          "share_recovery",
+                          "inherited_last_candidate"
+                      ):
+                          value = row.get(field)
+                          if isinstance(value, dict):
+                              add(symbol, value, field.upper())
+
+                      candidates = row.get("candidates", [])
+
+                      if isinstance(candidates, list):
+                          for candidate in candidates:
+                              if isinstance(candidate, dict):
+                                  add(
+                                      symbol,
+                                      candidate,
+                                      "INHERITED_CANDIDATE"
+                                  )
+
+                  preliminary = node.get("preliminary_candidates", [])
+
+                  if isinstance(preliminary, list):
+                      for row in preliminary:
+                          if isinstance(row, dict):
+                              add(
+                                  row.get("symbol"),
+                                  row,
+                                  "INHERITED_PRELIMINARY"
+                              )
+
+              for node in walk(diagnostic):
+                  preliminary = node.get("preliminary_candidates", [])
+
+                  if isinstance(preliminary, list):
+                      for row in preliminary:
+                          if isinstance(row, dict):
+                              add(
+                                  row.get("symbol"),
+                                  row,
+                                  "INHERITED_DIAGNOSTIC"
+                              )
+
+              return result
+
+          def reconcile(candidates, previous_review, market):
+              provider_shares = shares_value(
+                  market.get("provider_shares_outstanding")
+              )
+
+              result = {
+                  "status": "SHARES_UNRESOLVED",
+                  "shares": None,
+                  "shares_date": None,
+                  "age_days": None,
+                  "provider_shares": provider_shares,
+                  "candidate_count": len(candidates),
+                  "latest_candidate_values": [],
+                  "historical_conflicts": [],
+                  "provider_share_agreement": False,
+                  "security_class_review_required": True,
+                  "capital_events_review_required": True,
+                  "reverse_split_verified": False,
+                  "share_issuance_verified": False,
+                  "verified": False
+              }
+
+              groups = {}
+
+              for item in candidates:
+                  groups.setdefault(
+                      item["shares_date"], set()
+                  ).add(item["shares"])
+
+              result["historical_conflicts"] = [
+                  {
+                      "shares_date": day,
+                      "values": sorted(values)
+                  }
+                  for day, values in sorted(groups.items())
+                  if len(values) > 1
+              ]
+
+              if previous_review.get("status") == \
+                      "LATEST_DATE_VALUE_CONFLICT":
+
+                  result["status"] = "INHERITED_CONFLICT_REVIEW_REQUIRED"
+                  result["inherited_conflict"] = previous_review
+                  return result
+
+              if not groups:
+                  return result
+
+              latest = max(groups)
+              values = sorted(groups[latest])
+
+              result["shares_date"] = latest
+              result["age_days"] = age_days(latest)
+              result["latest_candidate_values"] = values
+
+              if len(values) != 1:
+                  result["status"] = "LATEST_DATE_VALUE_CONFLICT"
+                  return result
+
+              shares = values[0]
+              result["shares"] = shares
+
+              result["provider_share_agreement"] = (
+                  provider_shares is not None
+                  and provider_shares == shares
+              )
+
+              if result["age_days"] > MAX_SHARE_AGE:
+                  result["status"] = "RECOVERED_BUT_STALE"
+                  return result
+
+              if provider_shares is None:
+                  result["status"] = "PROVIDER_SHARES_MISSING"
+                  return result
+
+              if provider_shares != shares:
+                  result["status"] = "PROVIDER_SHARE_VALUE_DIFFERENCE"
+                  return result
+
+              result["status"] = "RECENT_SHARE_AGREEMENT_REVIEW_REQUIRED"
+
+              return result
+
+          def review_cap(review, market):
+              result = {
+                  "illustrative_market_cap": None,
+                  "calculated_market_cap": None,
+                  "provider_market_cap": market.get(
+                      "provider_market_cap"
+                  ),
+                  "difference_pct": None,
+                  "status": "CAPITAL_REVIEW_REQUIRED",
+                  "cap_filter_status": "CAP_MISSING_OR_INVALID",
+                  "independent_confirmation": False,
+                  "verified": False
+              }
+
+              if market.get("currency") != "USD":
+                  result["status"] = "CURRENCY_NOT_CONFIRMED"
+                  return result
+
+              price_age = age_days(market.get("price_date"))
+
+              if price_age is None or price_age > MAX_PRICE_AGE:
+                  result["status"] = "PRICE_MISSING_OR_STALE"
+                  return result
+
+              if review.get("status") != \
+                      "RECENT_SHARE_AGREEMENT_REVIEW_REQUIRED":
+                  result["status"] = "BLOCKED_BY_" + review["status"]
+                  return result
+
+              shares = shares_value(review.get("shares"))
+              price = number(market.get("price"))
+
+              if shares is None or price is None:
+                  return result
+
+              cap = Decimal(shares) * price
+
+              result["illustrative_market_cap"] = round(float(cap), 2)
+
+              provider_cap = number(
+                  market.get("provider_market_cap")
+              )
+
+              if provider_cap is None:
+                  result["status"] = "PROVIDER_CAP_MISSING"
+                  return result
+
+              difference = abs(cap - provider_cap) / provider_cap * 100
+
+              result["difference_pct"] = round(float(difference), 4)
+
+              if difference > MAX_CAP_DIFFERENCE:
+                  result["status"] = "MARKET_CAP_VALUE_CONFLICT"
+                  return result
+
+              result["status"] = "PRELIMINARY_CAP_AGREEMENT"
+
+              result["preliminary_cap_filter"] = cap_filter(cap)
+
+              return result
+
+          def run_self_tests():
+              today = TODAY.isoformat()
+
+              candidate = {
+                  "shares": 1000000,
+                  "shares_date": today
+              }
+
+              market = {
+                  "provider_shares_outstanding": 1000000,
+                  "provider_market_cap": 2000000,
+                  "price": 2,
+                  "price_date": today,
+                  "currency": "USD"
+              }
+
+              agreement = reconcile([candidate], {}, market)
+
+              tests = [
+                  (shares_value(None) is None, "Missing shares"),
+                  (shares_value(0) is None, "Zero shares"),
+                  (shares_value(-1) is None, "Negative shares"),
+                  (shares_value(True) is None, "Boolean shares"),
+                  (shares_value(1.5) is None, "Fractional shares"),
+                  (shares_value("NaN") is None, "NaN protection"),
+                  (valid_date("2999-01-01") is None, "Future date"),
+                  (valid_date("2026-02-30") is None, "Invalid date"),
+                  (short_filter(0) == "SHORT_RANGE_CANDIDATE",
+                   "Short zero"),
+                  (short_filter(10000) == "SHORT_RANGE_CANDIDATE",
+                   "Short upper boundary"),
+                  (short_filter(10001) == "OUTSIDE_SHORT_RANGE",
+                   "Short outside range"),
+                  (short_filter(None) == "SHORT_DATA_MISSING_OR_INVALID",
+                   "Missing short is not zero"),
+                  (short_filter(-1) == "SHORT_DATA_MISSING_OR_INVALID",
+                   "Negative short"),
+                  (cap_filter(4999999) == "BELOW_CAP_LIMIT",
+                   "Below cap limit"),
+                  (cap_filter(5000000) == "OUTSIDE_CAP_LIMIT",
+                   "Exact cap limit"),
+                  (reconcile([], {}, market)["shares"] is None,
+                   "Missing shares not replaced by provider"),
+                  (agreement["provider_share_agreement"] is True,
+                   "Provider share agreement"),
+                  (agreement["verified"] is False,
+                   "Agreement is not verification"),
+                  (reconcile(
+                      [candidate, {**candidate, "shares": 2000000}],
+                      {}, market
+                   )["shares"] is None,
+                   "Same date conflict"),
+                  (reconcile(
+                      [{**candidate, "shares_date": "2000-01-01"}],
+                      {}, market
+                   )["status"] == "RECOVERED_BUT_STALE",
+                   "Stale evidence"),
+                  (reconcile(
+                      [candidate],
+                      {"status": "LATEST_DATE_VALUE_CONFLICT"},
+                      market
+                   )["shares"] is None,
+                   "Inherited conflict preserved"),
+                  (reconcile(
+                      [candidate], {},
+                      {**market, "provider_shares_outstanding": 2000000}
+                   )["status"] == "PROVIDER_SHARE_VALUE_DIFFERENCE",
+                   "Provider disagreement"),
+                  (review_cap(agreement, market)["status"]
+                   == "PRELIMINARY_CAP_AGREEMENT",
+                   "Preliminary cap agreement"),
+                  (review_cap(agreement, market)["verified"] is False,
+                   "No automatic cap verification"),
+                  (review_cap(agreement, market)["calculated_market_cap"]
+                   is None, "Official cap remains blocked"),
+                  (review_cap(
+                      agreement, {**market, "currency": "EUR"}
+                   )["illustrative_market_cap"] is None,
+                   "Currency protection"),
+                  (review_cap(
+                      agreement, {**market, "price_date": "2000-01-01"}
+                   )["illustrative_market_cap"] is None,
+                   "Stale price protection"),
+                  (review_cap(
+                      agreement,
+                      {**market, "provider_market_cap": 1000000}
+                   )["status"] == "MARKET_CAP_VALUE_CONFLICT",
+                   "Market cap disagreement"),
+                  (fingerprint({"a": 1, "b": 2})
+                   == fingerprint({"b": 2, "a": 1}),
+                   "Stable fingerprint")
+              ]
+
+              for passed, name in tests:
+                  require(passed, "SELF TEST FAILED: " + name)
+                  print("PASS:", name)
+
+              return len(tests)
+
+          def main():
+              print(VERSION)
+
+              new_tests = run_self_tests()
+
+              report = load_file("capital-intelligence-v204.json")
+              diagnostic = load_file("capital-diagnostic-v204.json")
+              memory = load_file("capital-memory-v204.json")
+              manifest = load_file("capital-source-manifest-v204.json")
+
+              for field in (
+                  "test_passed",
+                  "capital_protection_ok",
+                  "missing_is_not_zero",
+                  "canonical_timeline_preserved",
+                  "inherited_memory_preserved"
+              ):
+                  require(
+                      diagnostic.get(field) is True,
+                      "Inherited protection failed: " + field
+                  )
+
+              require(
+                  diagnostic.get("final_verified_matches") == 0,
+                  "Unexpected inherited verified matches"
+              )
+
+              hashes = {
+                  "report": fingerprint(report),
+                  "diagnostic": fingerprint(diagnostic),
+                  "memory": fingerprint(memory),
+                  "manifest": fingerprint(manifest)
+              }
+
+              previous = report.get("results")
+
+              require(
+                  isinstance(previous, list) and len(previous) > 0,
+                  "Unsupported V2.0.4 report schema"
+              )
+
+              candidates = collect_candidates(report, diagnostic)
+
+              results = []
+
+              for old in previous:
+                  symbol = old["symbol"]
+
+                  market = old.get("market_data", {})
+                  previous_review = old.get("inherited_share_review", {})
+
+                  evidence = candidates.get(symbol, [])
+
+                  review = reconcile(
+                      evidence,
+                      previous_review,
+                      market
+                  )
+
+                  cap = review_cap(review, market)
+
+                  row = {
+                      "symbol": symbol,
+                      "inherited_share_review": previous_review,
+                      "share_candidates": evidence,
+                      "share_reconciliation": review,
+                      "market_data": market,
+                      "market_cap_review": cap,
+                      "provider_cap_filter": cap_filter(
+                          market.get("provider_market_cap")
+                      ),
+                      "short_shares_available": None,
+                      "short_status": short_filter(None),
+                      "reverse_split_verified": False,
+                      "share_issuance_verified": False,
+                      "common_stock_verified": False,
+                      "capital_adjustment_applied": False,
+                      "final_verified": False
+                  }
+
+                  results.append(row)
+
+                  print("=" * 60)
+                  print("CAPITAL RECONCILIATION:", symbol)
+                  print(json.dumps({
+                      "symbol": symbol,
+                      "candidate_count": len(evidence),
+                      "share_reconciliation": review,
+                      "market_cap_review": cap
+                  }, indent=2))
+
+                  save_file(
+                      "capital-progress-v205.json",
+                      {
+                          "version": VERSION,
+                          "processed_symbols": len(results),
+                          "target_symbols": len(previous),
+                          "results": results
+                      }
+                  )
+
+              require(
+                  hashes == {
+                      "report": fingerprint(report),
+                      "diagnostic": fingerprint(diagnostic),
+                      "memory": fingerprint(memory),
+                      "manifest": fingerprint(manifest)
+                  },
+                  "Inherited data changed"
+              )
+
+              require(
+                  len(results) == len(previous),
+                  "Incomplete symbol processing"
+              )
+
+              require(
+                  len({row["symbol"] for row in results}) == len(results),
+                  "Duplicate symbols"
+              )
+
+              require(
+                  all(
+                      row["final_verified"] is False
+                      and row["share_reconciliation"]["verified"] is False
+                      and row["market_cap_review"]["verified"] is False
+                      and row["capital_adjustment_applied"] is False
+                      for row in results
+                  ),
+                  "Unverified capital promotion detected"
+              )
+
+              inherited_tests = diagnostic.get("self_tests_passed")
+
+              require(
+                  isinstance(inherited_tests, int)
+                  and inherited_tests > 0,
+                  "Inherited test count unavailable"
+              )
+
+              recovered = sum(
+                  bool(row["share_candidates"])
+                  for row in results
+                  if not row["inherited_share_review"]
+              )
+
+              candidate_count = sum(
+                  len(row["share_candidates"])
+                  for row in results
+              )
+
+              summary = {
+                  "version": VERSION,
+                  "checked_at": datetime.now(timezone.utc).isoformat(),
+                  "inherited_run_id": os.environ["INHERITED_RUN_ID"],
+                  "test_scope": "INHERITED_CAPITAL_RECONCILIATION",
+                  "previous_versions_preserved": True,
+                  "inherited_self_tests_passed": inherited_tests,
+                  "new_self_tests_passed": new_tests,
+                  "self_tests_passed": inherited_tests + new_tests,
+                  "symbols_inherited": diagnostic.get("symbols_inherited"),
+                  "market_symbols_processed": len(results),
+                  "documents_inherited": diagnostic.get(
+                      "documents_inherited"
+                  ),
+                  "effect_documents_preserved": diagnostic.get(
+                      "effect_documents_preserved"
+                  ),
+                  "canonical_timeline_preserved": True,
+                  "inherited_memory_preserved": True,
+                  "inherited_hashes": hashes,
+                  "historical_hash_differences_unresolved": diagnostic.get(
+                      "historical_hash_differences_unresolved"
+                  ),
+                  "historical_change_cause_proven": False,
+                  "all_hash_differences_resolved": False,
+                  "share_candidates_recovered": candidate_count,
+                  "previously_empty_reviews_with_candidates": recovered,
+                  "share_reconciliation_counts": dict(Counter(
+                      row["share_reconciliation"]["status"]
+                      for row in results
+                  )),
+                  "market_cap_status_counts": dict(Counter(
+                      row["market_cap_review"]["status"]
+                      for row in results
+                  )),
+                  "preliminary_cap_agreements": sum(
+                      row["market_cap_review"]["status"]
+                      == "PRELIMINARY_CAP_AGREEMENT"
+                      for row in results
+                  ),
+                  "market_data_refreshed": False,
+                  "inherited_market_data_used": True,
+                  "independent_market_source_connected": False,
+                  "capital_reconciliation_completed": False,
+                  "historical_submissions_review_completed": False,
+                  "exhibits_review_completed": False,
+                  "full_document_review_completed": False,
+                  "market_cap_limit_usd": MARKET_CAP_LIMIT,
+                  "maximum_share_age_days": MAX_SHARE_AGE,
+                  "maximum_price_age_days": MAX_PRICE_AGE,
+                  "maximum_cap_difference_pct": MAX_CAP_DIFFERENCE,
+                  "short_minimum": SHORT_MIN,
+                  "short_maximum": SHORT_MAX,
+                  "short_filter_self_tested": True,
+                  "live_short_discovery_completed": False,
+                  "reverse_split_verified": False,
+                  "share_issuance_verified": False,
+                  "timeline_event_dates_verified": False,
+                  "share_recovery_verified": False,
+                  "common_stock_verified": False,
+                  "market_cap_independently_verified": False,
+                  "automatic_split_adjustment_applied": False,
+                  "automatic_issuance_adjustment_applied": False,
+                  "missing_is_not_zero": True,
+                  "final_verified_matches": 0,
+                  "capital_protection_ok": True,
+                  "test_passed": candidate_count > 0
+              }
+
+              save_file(
+                  "capital-intelligence-v205.json",
+                  {
+                      "summary": summary,
+                      "results": results,
+                      "inherited_report": report
+                  }
+              )
+
+              save_file(
+                  "capital-diagnostic-v205.json",
+                  summary
+              )
+
+              save_file(
+                  "capital-memory-v205.json",
+                  {
+                      "version": VERSION,
+                      "inherited_memory": memory,
+                      "inherited_memory_sha256": hashes["memory"],
+                      "reconciliation_results": results
+                  }
+              )
+
+              save_file(
+                  "capital-source-manifest-v205.json",
+                  {
+                      "version": VERSION,
+                      "inherited_manifest": manifest,
+                      "inherited_manifest_sha256": hashes["manifest"],
+                      "new_external_sources": [],
+                      "source_scope": "INHERITED_EVIDENCE_ONLY"
+                  }
+              )
+
+              print("=" * 70)
+              print("FINAL V2.0.5 COMPACT DIAGNOSTIC")
+              print(json.dumps(summary, indent=2))
+              print("=" * 70)
+
+              require(
+                  summary["test_passed"],
+                  "V2.0.5 EVIDENCE SCHEMA REVIEW REQUIRED"
+              )
+
+              print("V2.0.5 RECONCILIATION TEST PASSED")
+              print("INHERITED MEMORY PRESERVED")
+              print("HISTORICAL CONFLICTS PRESERVED")
+              print("SHORT RANGE 0-10000 PRESERVED")
+              print("NO UNVERIFIED SHARE PROMOTION")
+              print("NO UNVERIFIED MARKET CAP PROMOTION")
+              print("NO AUTOMATIC CAPITAL ADJUSTMENTS")
+              print("NO LIVE SHORT DISCOVERY CLAIM")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Run Capital Intelligence V2.0.5
+        env:
+          INHERITED_RUN_ID: ${{ inputs.inherited_run_id }}
+        run: |
+          python -u capital-engine-v205.py
+
+      - name: Validate final V2.0.5 report
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "capital-diagnostic-v205.json",
+              encoding="utf-8"
+          ) as f:
+              data = json.load(f)
+
+          assert data["test_passed"] is True
+          assert data["capital_protection_ok"] is True
+          assert data["missing_is_not_zero"] is True
+          assert data["canonical_timeline_preserved"] is True
+          assert data["inherited_memory_preserved"] is True
+          assert data["share_candidates_recovered"] > 0
+          assert data["short_minimum"] == 0
+          assert data["short_maximum"] == 10000
+          assert data["market_cap_limit_usd"] == 5000000
+          assert data["maximum_share_age_days"] == 45
+          assert data["final_verified_matches"] == 0
+          assert data["market_cap_independently_verified"] is False
+          assert data["automatic_split_adjustment_applied"] is False
+          assert data["automatic_issuance_adjustment_applied"] is False
+          assert data["live_short_discovery_completed"] is False
+
+          print("V2.0.5 FINAL VALIDATION PASSED")
+          PY
+
+      - name: Upload V2.0.5 reports and memory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v205-report
+          retention-days: 90
+          if-no-files-found: error
+          path: |
+            capital-engine-v205.py
+            capital-intelligence-v205.json
+            capital-diagnostic-v205.json
+            capital-memory-v205.json
+            capital-source-manifest-v205.json
+            capital-progress-v205.json
+            inherited-v204/
