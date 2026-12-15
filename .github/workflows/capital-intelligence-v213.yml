@@ -1,0 +1,1764 @@
+name: Abu Hisham Capital Intelligence V2.1.3
+
+on:
+  workflow_dispatch:
+    inputs:
+      inherited_run_id:
+        description: "Successful V2.1.2 Run ID"
+        required: true
+        default: "49603288437"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v213
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Download V2.1.2 reports
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v212-report
+          run-id: ${{ inputs.inherited_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: inherited-v212
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install document parser
+        run: |
+          python -m pip install beautifulsoup4==4.13.4
+
+      - name: Build Capital Intelligence V2.1.3
+        shell: bash
+        run: |
+          cat > capital-engine-v213.py <<'PY'
+          import os
+          import re
+          import json
+          import hashlib
+          import importlib.util
+
+          from pathlib import Path
+          from collections import Counter, defaultdict
+          from datetime import datetime, timezone
+
+          VERSION = "CAPITAL-INTELLIGENCE-V2.1.3"
+          ROOT = Path("inherited-v212")
+
+          TARGETS = {
+              "CHGA", "DBGI", "DRMA",
+              "JTAI", "NXL", "TRNR"
+          }
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def sha256(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def load(path):
+              return Path(path).read_text(
+                  encoding="utf-8"
+              )
+
+          def read_json(path):
+              return json.loads(load(path))
+
+          def save(path, value):
+              path = Path(path)
+              temp = path.with_suffix(".tmp")
+              temp.write_text(
+                  json.dumps(
+                      value,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False
+                  ),
+                  encoding="utf-8"
+              )
+              temp.replace(path)
+
+          def load_previous_engine():
+              path = ROOT / "capital-engine-v212.py"
+
+              require(
+                  path.is_file(),
+                  "Previous engine missing"
+              )
+
+              spec = importlib.util.spec_from_file_location(
+                  "capital_v212",
+                  path
+              )
+
+              module = importlib.util.module_from_spec(
+                  spec
+              )
+
+              spec.loader.exec_module(module)
+
+              require(
+                  module.VERSION
+                  == "CAPITAL-INTELLIGENCE-V2.1.2",
+                  "Previous engine version mismatch"
+              )
+
+              return module
+
+          PREVIOUS = load_previous_engine()
+
+          EXECUTION = re.compile(
+              r"\b(?:issued|were issued|was issued|"
+              r"has issued|completed the issuance|"
+              r"consummated|closed the offering|"
+              r"completed the offering|"
+              r"effected|implemented|became effective|"
+              r"was effected|were effected)\b",
+              re.I
+          )
+
+          FUTURE = re.compile(
+              r"\b(?:will|would|may|might|"
+              r"expects? to|intends? to|"
+              r"proposed|subject to|"
+              r"to be issued|issuable|"
+              r"upon exercise|upon conversion)\b",
+              re.I
+          )
+
+          NEGATION = re.compile(
+              r"\b(?:not issued|never issued|"
+              r"no shares were issued|"
+              r"did not issue|not completed|"
+              r"not effected|not implemented|"
+              r"has not issued|have not issued|"
+              r"was not issued|were not issued|"
+              r"did not occur)\b",
+              re.I
+          )
+
+          APPROVAL = re.compile(
+              r"\b(?:approved|authorized|"
+              r"approval|authorization|"
+              r"board resolution|"
+              r"shareholder approval)\b",
+              re.I
+          )
+
+          AGREEMENT = re.compile(
+              r"\b(?:entered into|agreed to|"
+              r"purchase agreement|"
+              r"subscription agreement|"
+              r"placement agreement)\b",
+              re.I
+          )
+
+          COMMON = re.compile(
+              r"\b(?:common stock|common shares|"
+              r"shares of common stock)\b",
+              re.I
+          )
+
+          ORDINARY = re.compile(
+              r"\b(?:ordinary shares|"
+              r"ordinary stock)\b",
+              re.I
+          )
+
+          PREFERRED = re.compile(
+              r"\b(?:preferred stock|"
+              r"preferred shares|"
+              r"preference shares)\b",
+              re.I
+          )
+
+          DERIVATIVE = re.compile(
+              r"\b(?:warrants?|options?|"
+              r"convertible notes?|"
+              r"convertible securities|"
+              r"pre-funded warrants?)\b",
+              re.I
+          )
+
+          OUTSTANDING = re.compile(
+              r"\b(?:shares outstanding|"
+              r"issued and outstanding|"
+              r"outstanding shares)\b",
+              re.I
+          )
+
+          SPLIT = re.compile(
+              r"\b(?:reverse stock split|"
+              r"reverse split|"
+              r"share consolidation|"
+              r"stock consolidation)\b",
+              re.I
+          )
+
+          ISSUANCE = re.compile(
+              r"\b(?:issued|issuance|"
+              r"allotted|allotment|"
+              r"delivered shares)\b",
+              re.I
+          )
+
+          CLOSING = re.compile(
+              r"\b(?:closed|closing|"
+              r"consummated|completed)\b",
+              re.I
+          )
+
+          RESTATEMENT = re.compile(
+              r"\b(?:retroactively adjusted|"
+              r"retroactive effect|"
+              r"give effect to|"
+              r"adjusted to reflect|"
+              r"restated to reflect|"
+              r"split-adjusted)\b",
+              re.I
+          )
+
+          DATE_ROLE_RISK = re.compile(
+              r"\b(?:record date|"
+              r"filing date|"
+              r"announcement date|"
+              r"approval date|"
+              r"agreement date|"
+              r"expiration date|"
+              r"trading date|"
+              r"registration statement)\b",
+              re.I
+          )
+
+          def normalize(value):
+              return PREVIOUS.normalize(value)
+
+          def security_classes(text):
+              classes = []
+
+              if COMMON.search(text):
+                  classes.append("COMMON")
+
+              if ORDINARY.search(text):
+                  classes.append("ORDINARY")
+
+              if PREFERRED.search(text):
+                  classes.append("PREFERRED")
+
+              for value in re.findall(
+                  r"\bclass\s+([A-Z])\b",
+                  text,
+                  re.I
+              ):
+                  classes.append(
+                      "CLASS_" + value.upper()
+                  )
+
+              return sorted(set(classes))
+
+          def semantic_flags(text):
+              text = normalize(text)
+
+              patterns = {
+                  "execution": EXECUTION,
+                  "future": FUTURE,
+                  "negation": NEGATION,
+                  "approval": APPROVAL,
+                  "agreement": AGREEMENT,
+                  "derivative": DERIVATIVE,
+                  "outstanding": OUTSTANDING,
+                  "restatement": RESTATEMENT,
+                  "date_role_risk": DATE_ROLE_RISK
+              }
+
+              return {
+                  key: bool(pattern.search(text))
+                  for key, pattern in patterns.items()
+              }
+
+          def event_matches(event_type, text):
+              event_type = str(
+                  event_type or ""
+              ).upper()
+
+              if event_type in {
+                  "REVERSE_SPLIT", "SPLIT"
+              }:
+                  return bool(SPLIT.search(text))
+
+              if event_type in {
+                  "ISSUANCE", "SHARE_ISSUANCE",
+                  "STOCK_ISSUANCE"
+              }:
+                  return bool(ISSUANCE.search(text))
+
+              if event_type in {
+                  "OFFERING_CLOSING",
+                  "OFFERING_CLOSE"
+              }:
+                  return bool(
+                      CLOSING.search(text)
+                      and re.search(
+                          r"\boffering\b",
+                          text,
+                          re.I
+                      )
+                  )
+
+              return False
+
+          def sentence_units(text):
+              text = normalize(text)
+
+              return [
+                  part.strip()
+                  for part in re.split(
+                      r"(?<=[.!?;])\s+",
+                      text
+                  )
+                  if part.strip()
+              ]
+
+          def analyze_unit(
+              text,
+              event_type,
+              event_date,
+              values
+          ):
+              text = normalize(text)
+
+              flags = semantic_flags(text)
+              classes = security_classes(text)
+
+              single_value = len(values) == 1
+
+              value_found = (
+                  single_value
+                  and PREVIOUS.value_present(
+                      values[0],
+                      text
+                  )
+              )
+
+              date_found = PREVIOUS.date_present(
+                  event_date,
+                  text
+              )
+
+              issues = []
+
+              if not flags["execution"]:
+                  issues.append(
+                      "EXECUTION_LANGUAGE_MISSING"
+                  )
+
+              if not event_matches(
+                  event_type,
+                  text
+              ):
+                  issues.append(
+                      "EVENT_TYPE_NOT_LINKED"
+                  )
+
+              if not value_found:
+                  issues.append(
+                      "VALUE_NOT_LINKED"
+                  )
+
+              if not date_found:
+                  issues.append(
+                      "DATE_NOT_LINKED"
+                  )
+
+              if flags["future"]:
+                  issues.append(
+                      "FUTURE_OR_CONDITIONAL_LANGUAGE"
+                  )
+
+              if flags["negation"]:
+                  issues.append(
+                      "NEGATED_EXECUTION"
+                  )
+
+              if flags["approval"]:
+                  issues.append(
+                      "APPROVAL_CONTEXT"
+                  )
+
+              if flags["agreement"]:
+                  issues.append(
+                      "AGREEMENT_CONTEXT"
+                  )
+
+              if flags["derivative"]:
+                  issues.append(
+                      "DERIVATIVE_CONTEXT"
+                  )
+
+              if flags["outstanding"]:
+                  issues.append(
+                      "OUTSTANDING_BALANCE_CONTEXT"
+                  )
+
+              if flags["restatement"]:
+                  issues.append(
+                      "RESTATEMENT_CONTEXT"
+                  )
+
+              if flags["date_role_risk"]:
+                  issues.append(
+                      "DATE_ROLE_REVIEW_REQUIRED"
+                  )
+
+              if not (
+                  "COMMON" in classes
+                  or "ORDINARY" in classes
+              ):
+                  issues.append(
+                      "COMMON_OR_ORDINARY_CLASS_MISSING"
+                  )
+
+              if "PREFERRED" in classes:
+                  issues.append(
+                      "PREFERRED_CLASS_CONTEXT"
+                  )
+
+              if (
+                  "COMMON" in classes
+                  and "ORDINARY" in classes
+              ):
+                  issues.append(
+                      "MULTIPLE_SECURITY_TYPES"
+                  )
+
+              if sum(
+                  value.startswith("CLASS_")
+                  for value in classes
+              ) > 1:
+                  issues.append(
+                      "MULTIPLE_SHARE_CLASSES"
+                  )
+
+              return {
+                  "text": text,
+                  "flags": flags,
+                  "security_classes": classes,
+                  "value_present": bool(value_found),
+                  "date_present": bool(date_found),
+                  "issues": issues,
+                  "strict_language_candidate":
+                      not issues,
+                  "execution_verified": False,
+                  "event_date_verified": False,
+                  "security_class_verified": False,
+                  "verified": False
+              }
+
+          def audit_record(record):
+              event_type = record.get(
+                  "event_type"
+              )
+
+              event_date = record.get(
+                  "event_date_candidate"
+              )
+
+              values = PREVIOUS.unique_values(
+                  record.get("value_candidates")
+              )
+
+              evidence = normalize(
+                  record.get("evidence")
+              )
+
+              source = record["source_match"]
+
+              contexts = [evidence]
+
+              for location in source.get(
+                  "locations", []
+              ):
+                  context = normalize(
+                      location.get("context")
+                  )
+
+                  if context:
+                      contexts.append(context)
+
+              units = []
+
+              for context in contexts:
+                  units.extend(
+                      sentence_units(context)
+                  )
+
+              units = list(
+                  dict.fromkeys(units)
+              )
+
+              relevant = [
+                  text
+                  for text in units
+                  if (
+                      event_matches(
+                          event_type,
+                          text
+                      )
+                      or PREVIOUS.date_present(
+                          event_date,
+                          text
+                      )
+                      or any(
+                          PREVIOUS.value_present(
+                              value,
+                              text
+                          )
+                          for value in values
+                      )
+                  )
+              ]
+
+              analyzed = [
+                  analyze_unit(
+                      text,
+                      event_type,
+                      event_date,
+                      values
+                  )
+                  for text in relevant
+              ]
+
+              strict = [
+                  item
+                  for item in analyzed
+                  if item[
+                      "strict_language_candidate"
+                  ]
+              ]
+
+              inherited_issues = list(
+                  record.get(
+                      "review_reasons", []
+                  )
+              )
+
+              blocking = []
+
+              if not source.get("text_match"):
+                  blocking.append(
+                      "ORIGINAL_TEXT_NOT_LOCATED"
+                  )
+
+              if source.get("status") == (
+                  "MULTIPLE_BLOCK_MATCHES"
+              ):
+                  blocking.append(
+                      "SOURCE_LOCATION_AMBIGUOUS"
+                  )
+
+              if record.get("date_relation") == (
+                  "SAME_DATE_ORDER_UNRESOLVED"
+              ):
+                  blocking.append(
+                      "SAME_DATE_ORDER_UNRESOLVED"
+                  )
+
+              if record.get("date_relation") == (
+                  "DATE_UNRESOLVED"
+              ):
+                  blocking.append(
+                      "DATE_UNRESOLVED"
+                  )
+
+              if inherited_issues:
+                  blocking.append(
+                      "INHERITED_ISSUES_RETAINED"
+                  )
+
+              if len(strict) > 1:
+                  blocking.append(
+                      "MULTIPLE_STRICT_CONTEXTS"
+                  )
+
+              if len(strict) == 1 and not blocking:
+                  status = (
+                      "TRANSACTION_LANGUAGE_CANDIDATE"
+                  )
+              elif strict:
+                  status = (
+                      "STRICT_CONTEXT_REVIEW_REQUIRED"
+                  )
+              else:
+                  status = (
+                      "TRANSACTION_LINKAGE_UNRESOLVED"
+                  )
+
+              return {
+                  "symbol": record["symbol"],
+                  "candidate_identity":
+                      record.get("candidate_identity"),
+                  "event_type": event_type,
+                  "event_date_candidate": event_date,
+                  "baseline_date":
+                      record.get("baseline_date"),
+                  "date_relation":
+                      record.get("date_relation"),
+                  "value_candidates": values,
+                  "accession":
+                      record.get("accession"),
+                  "source_url":
+                      record.get("source_url"),
+                  "document_sha256":
+                      record.get("document_sha256"),
+                  "evidence_fingerprint":
+                      record.get(
+                          "evidence_fingerprint"
+                      ),
+                  "inherited_review_status":
+                      record.get("review_status"),
+                  "inherited_review_reasons":
+                      inherited_issues,
+                  "original_evidence": evidence,
+                  "source_match": source,
+                  "analyzed_units": analyzed,
+                  "strict_context_count":
+                      len(strict),
+                  "strict_contexts": strict,
+                  "blocking_reasons": blocking,
+                  "review_status": status,
+                  "execution_verified": False,
+                  "event_date_verified": False,
+                  "security_class_verified": False,
+                  "capital_adjustment_applied": False,
+                  "verified": False
+              }
+
+          def identity_key(value):
+              if not isinstance(
+                  value,
+                  (list, tuple)
+              ):
+                  return None
+
+              return json.dumps(
+                  value,
+                  sort_keys=True
+              )
+
+          def audit_groups(groups, records):
+              indexed = defaultdict(list)
+
+              for record in records:
+                  key = identity_key(
+                      record.get(
+                          "candidate_identity"
+                      )
+                  )
+
+                  if key is not None:
+                      indexed[key].append(record)
+
+              output = []
+
+              for group in groups:
+                  key = identity_key(
+                      group.get(
+                          "candidate_identity"
+                      )
+                  )
+
+                  related = indexed.get(
+                      key, []
+                  )
+
+                  strict = [
+                      record
+                      for record in related
+                      if record["review_status"] == (
+                          "TRANSACTION_LANGUAGE_CANDIDATE"
+                      )
+                  ]
+
+                  accessions = sorted({
+                      record["accession"]
+                      for record in strict
+                      if record.get("accession")
+                  })
+
+                  hashes = sorted({
+                      record["document_sha256"]
+                      for record in strict
+                      if record.get("document_sha256")
+                  })
+
+                  cross_filing = (
+                      len(accessions) > 1
+                      and len(hashes) > 1
+                  )
+
+                  output.append({
+                      "symbol": group["symbol"],
+                      "candidate_identity":
+                          group["candidate_identity"],
+                      "inherited_group": group,
+                      "related_record_count":
+                          len(related),
+                      "strict_candidate_count":
+                          len(strict),
+                      "strict_accessions":
+                          accessions,
+                      "strict_document_hashes":
+                          hashes,
+                      "multiple_filing_language_candidate":
+                          cross_filing,
+                      "transaction_identity_verified":
+                          False,
+                      "independent_confirmation":
+                          False,
+                      "capital_adjustment_applied":
+                          False,
+                      "verified": False
+                  })
+
+              return output
+
+          def conflict_scope(conflict):
+              current = conflict
+              result = {}
+
+              for _ in range(8):
+                  if not isinstance(
+                      current, dict
+                  ):
+                      break
+
+                  for key in (
+                      "symbol",
+                      "event_type",
+                      "event_date_candidate",
+                      "accession"
+                  ):
+                      if (
+                          key not in result
+                          and current.get(key)
+                      ):
+                          result[key] = current[key]
+
+                  current = current.get(
+                      "inherited_conflict"
+                  )
+
+              return result
+
+          def audit_conflicts(conflicts, records):
+              output = []
+
+              for conflict in conflicts:
+                  scope = conflict_scope(
+                      conflict
+                  )
+
+                  complete = all(
+                      scope.get(key)
+                      for key in (
+                          "symbol",
+                          "event_type",
+                          "event_date_candidate",
+                          "accession"
+                      )
+                  )
+
+                  related = []
+
+                  if complete:
+                      related = [
+                          record
+                          for record in records
+                          if all(
+                              record.get(key)
+                              == scope[key]
+                              for key in (
+                                  "symbol",
+                                  "event_type",
+                                  "event_date_candidate",
+                                  "accession"
+                              )
+                          )
+                      ]
+
+                  strict_values = []
+
+                  for record in related:
+                      if record["review_status"] == (
+                          "TRANSACTION_LANGUAGE_CANDIDATE"
+                      ):
+                          strict_values.extend(
+                              record["value_candidates"]
+                          )
+
+                  strict_values = (
+                      PREVIOUS.unique_values(
+                          strict_values
+                      )
+                  )
+
+                  if not complete:
+                      status = (
+                          "CONFLICT_SCOPE_INCOMPLETE"
+                      )
+                  elif not related:
+                      status = (
+                          "CONFLICT_EVIDENCE_NOT_LINKED"
+                      )
+                  elif len(strict_values) > 1:
+                      status = (
+                          "MULTIPLE_TRANSACTION_VALUES"
+                      )
+                  elif len(strict_values) == 1:
+                      status = (
+                          "ONE_VALUE_CANDIDATE_NOT_RESOLVED"
+                      )
+                  else:
+                      status = (
+                          "CONFLICT_REQUIRES_DOCUMENT_REVIEW"
+                      )
+
+                  output.append({
+                      "symbol": conflict["symbol"],
+                      "inherited_conflict": conflict,
+                      "scope": scope,
+                      "scope_available": bool(complete),
+                      "related_record_count":
+                          len(related),
+                      "related_records": related,
+                      "strict_value_candidates":
+                          strict_values,
+                      "review_status": status,
+                      "selected_value": None,
+                      "conflict_resolved": False,
+                      "verified": False
+                  })
+
+              return output
+
+          def self_tests():
+              tests = []
+
+              def check(condition, name):
+                  require(
+                      condition,
+                      "SELF TEST FAILED: " + name
+                  )
+
+                  tests.append(name)
+                  print("PASS:", name)
+
+              def analyze(text):
+                  return analyze_unit(
+                      text,
+                      "ISSUANCE",
+                      "2025-01-15",
+                      [500]
+                  )
+
+              good = (
+                  "On January 15, 2025, "
+                  "the company issued "
+                  "500 shares of common stock."
+              )
+
+              check(
+                  analyze(good)[
+                      "strict_language_candidate"
+                  ],
+                  "Explicit issuance language"
+              )
+
+              check(
+                  not analyze(
+                      good.replace(
+                          "issued", "will issue"
+                      )
+                  )["strict_language_candidate"],
+                  "Future issuance blocked"
+              )
+
+              check(
+                  not analyze(
+                      good.replace(
+                          "issued", "did not issue"
+                      )
+                  )["strict_language_candidate"],
+                  "Negated issuance blocked"
+              )
+
+              check(
+                  not analyze(
+                      good.replace("500", "1500")
+                  )["strict_language_candidate"],
+                  "Wrong quantity blocked"
+              )
+
+              check(
+                  not analyze(
+                      good.replace(
+                          "January 15",
+                          "January 16"
+                      )
+                  )["strict_language_candidate"],
+                  "Wrong date blocked"
+              )
+
+              check(
+                  not analyze(
+                      good.replace(
+                          "common", "preferred"
+                      )
+                  )["strict_language_candidate"],
+                  "Preferred stock blocked"
+              )
+
+              check(
+                  not analyze(
+                      good.replace(
+                          "common stock",
+                          "stock"
+                      )
+                  )["strict_language_candidate"],
+                  "Unspecified security blocked"
+              )
+
+              check(
+                  not analyze(
+                      good + " Warrants were issued."
+                  )["strict_language_candidate"],
+                  "Derivative context blocked"
+              )
+
+              check(
+                  not analyze(
+                      good + " Subject to approval."
+                  )["strict_language_candidate"],
+                  "Conditional context blocked"
+              )
+
+              check(
+                  not analyze(
+                      good + " Shares outstanding."
+                  )["strict_language_candidate"],
+                  "Outstanding balance separated"
+              )
+
+              check(
+                  not analyze(
+                      good + " Retroactively adjusted."
+                  )["strict_language_candidate"],
+                  "Restatement separated"
+              )
+
+              check(
+                  not analyze(
+                      good + " Record date."
+                  )["strict_language_candidate"],
+                  "Date role ambiguity blocked"
+              )
+
+              check(
+                  not analyze(
+                      good + " Preferred stock."
+                  )["strict_language_candidate"],
+                  "Mixed security types blocked"
+              )
+
+              check(
+                  not analyze(
+                      good + " Class A and Class B."
+                  )["strict_language_candidate"],
+                  "Multiple classes blocked"
+              )
+
+              check(
+                  analyze_unit(
+                      "On January 15, 2025, "
+                      "the company effected a "
+                      "1-for-20 reverse split "
+                      "of its common stock.",
+                      "REVERSE_SPLIT",
+                      "2025-01-15",
+                      ["1:20"]
+                  )["strict_language_candidate"],
+                  "Reverse split language candidate"
+              )
+
+              check(
+                  not analyze_unit(
+                      good,
+                      "UNKNOWN",
+                      "2025-01-15",
+                      [500]
+                  )["strict_language_candidate"],
+                  "Unknown event type blocked"
+              )
+
+              check(
+                  not analyze_unit(
+                      good,
+                      "ISSUANCE",
+                      "2025-01-15",
+                      [500, 1000]
+                  )["strict_language_candidate"],
+                  "Multiple values blocked"
+              )
+
+              check(
+                  not analyze(good)[
+                      "execution_verified"
+                  ],
+                  "Language is not execution proof"
+              )
+
+              check(
+                  not analyze(good)[
+                      "security_class_verified"
+                  ],
+                  "Security class remains unverified"
+              )
+
+              check(
+                  len(sentence_units(
+                      "First sentence. Second sentence."
+                  )) == 2,
+                  "Sentence separation"
+              )
+
+              check(
+                  identity_key(None) is None,
+                  "Missing identity protected"
+              )
+
+              check(
+                  audit_groups([], []) == [],
+                  "Empty groups handled"
+              )
+
+              check(
+                  audit_conflicts([], []) == [],
+                  "Empty conflicts handled"
+              )
+
+              conflict = {
+                  "symbol": "CHGA",
+                  "inherited_conflict": {
+                      "event_type": "ISSUANCE",
+                      "event_date_candidate":
+                          "2025-01-15",
+                      "accession": "test"
+                  }
+              }
+
+              check(
+                  conflict_scope(conflict).get(
+                      "accession"
+                  ) == "test",
+                  "Nested conflict scope recovered"
+              )
+
+              result = audit_conflicts(
+                  [conflict], []
+              )[0]
+
+              check(
+                  result["selected_value"] is None,
+                  "No conflicting value assumed"
+              )
+
+              check(
+                  not result["conflict_resolved"],
+                  "Automatic conflict resolution blocked"
+              )
+
+              check(
+                  PREVIOUS.MARKET_CAP_LIMIT
+                  == 5000000,
+                  "Market cap limit preserved"
+              )
+
+              check(
+                  PREVIOUS.SHORT_MINIMUM == 0
+                  and PREVIOUS.SHORT_MAXIMUM == 10000,
+                  "Short availability range preserved"
+              )
+
+              return tests
+
+          def main():
+              print(VERSION)
+
+              tests = self_tests()
+
+              require(
+                  len(tests) == 28,
+                  "Unexpected test count"
+              )
+
+              filenames = {
+                  "report":
+                      "capital-intelligence-v212.json",
+                  "diagnostic":
+                      "capital-diagnostic-v212.json",
+                  "memory":
+                      "capital-memory-v212.json",
+                  "manifest":
+                      "capital-source-manifest-v212.json",
+                  "engine":
+                      "capital-engine-v212.py"
+              }
+
+              hashes = {}
+              inherited = {}
+
+              for key, filename in filenames.items():
+                  path = ROOT / filename
+
+                  require(
+                      path.is_file(),
+                      "Missing inherited file: "
+                      + filename
+                  )
+
+                  hashes[key] = sha256(
+                      path.read_bytes()
+                  )
+
+                  if key != "engine":
+                      inherited[key] = read_json(path)
+
+              report = inherited["report"]
+              diagnostic = inherited["diagnostic"]
+
+              require(
+                  diagnostic["version"]
+                  == "CAPITAL-INTELLIGENCE-V2.1.2",
+                  "Incorrect inherited version"
+              )
+
+              require(
+                  diagnostic["self_tests_passed"] == 496,
+                  "Inherited test count mismatch"
+              )
+
+              for key in (
+                  "test_passed",
+                  "capital_protection_ok",
+                  "document_hashes_verified",
+                  "inherited_memory_preserved",
+                  "canonical_timeline_preserved",
+                  "missing_is_not_zero"
+              ):
+                  require(
+                      diagnostic.get(key) is True,
+                      "Inherited protection failed: "
+                      + key
+                  )
+
+              require(
+                  diagnostic["final_verified_matches"] == 0,
+                  "Unexpected inherited verified match"
+              )
+
+              source_records = report[
+                  "source_evidence_reviews"
+              ]
+
+              groups = report[
+                  "candidate_identity_groups"
+              ]
+
+              conflicts = report["conflict_reviews"]
+              documents = report["document_reviews"]
+              rows = report["results"]
+
+              require(
+                  len(source_records) == 67,
+                  "Inherited evidence mismatch"
+              )
+
+              require(
+                  len(groups) == 40,
+                  "Inherited group mismatch"
+              )
+
+              require(
+                  len(conflicts) == 4,
+                  "Inherited conflict mismatch"
+              )
+
+              require(
+                  len(documents) == 64,
+                  "Inherited document mismatch"
+              )
+
+              require(
+                  len(rows) == 14,
+                  "Inherited market rows mismatch"
+              )
+
+              require(
+                  sum(
+                      item["review_status"]
+                      == "DETAILED_REVIEW_REQUIRED"
+                      for item in source_records
+                  ) == 7,
+                  "Detailed review count mismatch"
+              )
+
+              require(
+                  sum(
+                      item["multiple_filing_candidate"]
+                      for item in groups
+                  ) == 2,
+                  "Multiple filing count mismatch"
+              )
+
+              document_index = {}
+
+              for item in documents:
+                  expected = item[
+                      "document_sha256"
+                  ]
+
+                  require(
+                      PREVIOUS.valid_hash(expected),
+                      "Invalid document hash"
+                  )
+
+                  require(
+                      PREVIOUS.official_url(
+                          item["source_url"]
+                      ),
+                      "Non-official document source"
+                  )
+
+                  paths = sorted(
+                      ROOT.rglob(
+                          expected + ".html"
+                      )
+                  )
+
+                  require(
+                      bool(paths),
+                      "Original document missing: "
+                      + expected
+                  )
+
+                  for path in paths:
+                      require(
+                          sha256(path.read_bytes())
+                          == expected,
+                          "Original document changed"
+                      )
+
+                  key = PREVIOUS.document_key(item)
+
+                  require(
+                      key not in document_index,
+                      "Duplicate document identity"
+                  )
+
+                  document_index[key] = paths[0]
+
+              records = []
+              views_cache = {}
+
+              for index, record in enumerate(
+                  source_records,
+                  start=1
+              ):
+                  require(
+                      record["symbol"] in TARGETS,
+                      "Unexpected target"
+                  )
+
+                  require(
+                      record["verified"] is False,
+                      "Unexpected verified record"
+                  )
+
+                  key = PREVIOUS.document_key(record)
+
+                  require(
+                      key in document_index,
+                      "Evidence source missing"
+                  )
+
+                  expected = record[
+                      "document_sha256"
+                  ]
+
+                  if expected not in views_cache:
+                      views_cache[expected] = (
+                          PREVIOUS.document_views(
+                              document_index[
+                                  key
+                              ].read_bytes()
+                          )
+                      )
+
+                  refreshed_match = (
+                      PREVIOUS.match_original_evidence(
+                          record["evidence"],
+                          views_cache[expected]
+                      )
+                  )
+
+                  require(
+                      refreshed_match["text_match"],
+                      "Original evidence no longer found"
+                  )
+
+                  refreshed = {
+                      **record,
+                      "source_match": refreshed_match
+                  }
+
+                  audited = audit_record(
+                      refreshed
+                  )
+
+                  records.append(audited)
+
+                  print(
+                      "TRANSACTION REVIEW",
+                      index,
+                      "/",
+                      len(source_records),
+                      record["symbol"],
+                      audited["review_status"]
+                  )
+
+              group_reviews = audit_groups(
+                  groups,
+                  records
+              )
+
+              conflict_reviews = audit_conflicts(
+                  conflicts,
+                  records
+              )
+
+              detailed_reviews = [
+                  item
+                  for item in records
+                  if item[
+                      "inherited_review_status"
+                  ] == "DETAILED_REVIEW_REQUIRED"
+              ]
+
+              multiple_filing_reviews = [
+                  item
+                  for item in group_reviews
+                  if item["inherited_group"][
+                      "multiple_filing_candidate"
+                  ]
+              ]
+
+              per_symbol = []
+
+              for symbol in sorted(TARGETS):
+                  selected = [
+                      item
+                      for item in records
+                      if item["symbol"] == symbol
+                  ]
+
+                  item = {
+                      "symbol": symbol,
+                      "records_reviewed":
+                          len(selected),
+                      "strict_language_candidates":
+                          sum(
+                              record["review_status"]
+                              == "TRANSACTION_LANGUAGE_CANDIDATE"
+                              for record in selected
+                          ),
+                      "detailed_records_reviewed":
+                          sum(
+                              record["symbol"] == symbol
+                              for record in detailed_reviews
+                          ),
+                      "conflicts_reviewed":
+                          sum(
+                              record["symbol"] == symbol
+                              for record in conflict_reviews
+                          ),
+                      "post_baseline_candidates":
+                          sum(
+                              record["date_relation"]
+                              == "POST_BASELINE"
+                              for record in selected
+                          ),
+                      "event_identity_verified": False,
+                      "capital_reconciliation_completed":
+                          False,
+                      "verified": False
+                  }
+
+                  per_symbol.append(item)
+
+                  print("=" * 65)
+                  print(
+                      "TRANSACTION REVIEW:",
+                      symbol
+                  )
+                  print(json.dumps(
+                      item,
+                      indent=2
+                  ))
+
+              updated_rows = []
+
+              for original in rows:
+                  row = dict(original)
+
+                  if row.get("symbol") in TARGETS:
+                      row["transaction_review"] = next(
+                          item
+                          for item in per_symbol
+                          if item["symbol"]
+                          == row["symbol"]
+                      )
+
+                  updated_rows.append(row)
+
+              inherited_unchanged = all(
+                  sha256(
+                      (ROOT / filename).read_bytes()
+                  ) == hashes[key]
+                  for key, filename
+                  in filenames.items()
+              )
+
+              protection_ok = (
+                  inherited_unchanged
+                  and all(
+                      not item["verified"]
+                      and not item["execution_verified"]
+                      and not item["event_date_verified"]
+                      and not item["security_class_verified"]
+                      and not item["capital_adjustment_applied"]
+                      for item in records
+                  )
+                  and all(
+                      not item["verified"]
+                      and not item["conflict_resolved"]
+                      and item["selected_value"] is None
+                      for item in conflict_reviews
+                  )
+                  and all(
+                      not item["verified"]
+                      and not item["capital_adjustment_applied"]
+                      for item in group_reviews
+                  )
+              )
+
+              coverage_ok = (
+                  len(records) == 67
+                  and len(detailed_reviews) == 7
+                  and len(group_reviews) == 40
+                  and len(multiple_filing_reviews) == 2
+                  and len(conflict_reviews) == 4
+                  and len(document_index) == 64
+                  and len(per_symbol) == 6
+                  and len(updated_rows) == 14
+              )
+
+              status_counts = Counter(
+                  item["review_status"]
+                  for item in records
+              )
+
+              issue_counts = Counter(
+                  issue
+                  for record in records
+                  for unit in record["analyzed_units"]
+                  for issue in unit["issues"]
+              )
+
+              summary = {
+                  **diagnostic,
+                  "version": VERSION,
+                  "checked_at":
+                      datetime.now(
+                          timezone.utc
+                      ).isoformat(),
+                  "inherited_run_id":
+                      os.environ["INHERITED_RUN_ID"],
+                  "test_scope":
+                      "TRANSACTION_LANGUAGE_AND_CONFLICT_AUDIT",
+                  "inherited_self_tests_passed": 496,
+                  "new_self_tests_passed": len(tests),
+                  "self_tests_passed": 496 + len(tests),
+                  "inherited_source_hashes": hashes,
+                  "inherited_memory_preserved":
+                      inherited_unchanged,
+                  "inherited_files_unchanged":
+                      inherited_unchanged,
+                  "documents_hash_verified":
+                      len(document_index),
+                  "documents_reparsed":
+                      len(views_cache),
+                  "transaction_records_reviewed":
+                      len(records),
+                  "detailed_records_reviewed":
+                      len(detailed_reviews),
+                  "candidate_identity_groups":
+                      len(group_reviews),
+                  "multiple_filing_groups_reviewed":
+                      len(multiple_filing_reviews),
+                  "strict_language_candidates":
+                      status_counts.get(
+                          "TRANSACTION_LANGUAGE_CANDIDATE",
+                          0
+                      ),
+                  "transaction_status_counts":
+                      dict(status_counts),
+                  "semantic_issue_counts":
+                      dict(issue_counts),
+                  "conflicts_reviewed":
+                      len(conflict_reviews),
+                  "conflicts_resolved": 0,
+                  "conflict_status_counts":
+                      dict(Counter(
+                          item["review_status"]
+                          for item in conflict_reviews
+                      )),
+                  "multiple_filing_language_candidates":
+                      sum(
+                          item[
+                              "multiple_filing_language_candidate"
+                          ]
+                          for item in group_reviews
+                      ),
+                  "bounded_transaction_review_completed":
+                      coverage_ok,
+                  "transaction_identity_verified":
+                      False,
+                  "execution_verified": False,
+                  "capital_reconciliation_completed":
+                      False,
+                  "new_live_document_downloads": 0,
+                  "source_errors": 0,
+                  "market_data_refreshed": False,
+                  "live_short_discovery_completed":
+                      False,
+                  "final_verified_matches": 0,
+                  "capital_protection_ok":
+                      protection_ok,
+                  "test_passed":
+                      coverage_ok and protection_ok
+              }
+
+              output = {
+                  **report,
+                  "summary": summary,
+                  "results": updated_rows,
+                  "transaction_reviews": records,
+                  "transaction_symbol_reviews":
+                      per_symbol,
+                  "transaction_group_reviews":
+                      group_reviews,
+                  "transaction_conflict_reviews":
+                      conflict_reviews,
+                  "detailed_transaction_reviews":
+                      detailed_reviews,
+                  "multiple_filing_transaction_reviews":
+                      multiple_filing_reviews
+              }
+
+              save(
+                  "capital-intelligence-v213.json",
+                  output
+              )
+
+              save(
+                  "capital-diagnostic-v213.json",
+                  summary
+              )
+
+              save(
+                  "capital-memory-v213.json",
+                  {
+                      "version": VERSION,
+                      "inherited_memory":
+                          inherited["memory"],
+                      "transaction_reviews":
+                          records,
+                      "group_reviews":
+                          group_reviews,
+                      "conflict_reviews":
+                          conflict_reviews
+                  }
+              )
+
+              save(
+                  "capital-source-manifest-v213.json",
+                  {
+                      "version": VERSION,
+                      "inherited_manifest":
+                          inherited["manifest"],
+                      "inherited_source_hashes":
+                          hashes,
+                      "reviewed_documents":
+                          documents,
+                      "new_external_sources": [],
+                      "source_scope":
+                          "PRESERVED_ORIGINAL_SEC_DOCUMENTS"
+                  }
+              )
+
+              save(
+                  "capital-transaction-review-v213.json",
+                  {
+                      "version": VERSION,
+                      "detailed_reviews":
+                          detailed_reviews,
+                      "conflicts":
+                          conflict_reviews,
+                      "multiple_filing_reviews":
+                          multiple_filing_reviews,
+                      "all_transaction_reviews":
+                          records
+                  }
+              )
+
+              save(
+                  "capital-progress-v213.json",
+                  {
+                      "version": VERSION,
+                      "stage":
+                          "TRANSACTION_AUDIT_COMPLETED",
+                      "summary": summary
+                  }
+              )
+
+              print("=" * 70)
+              print("FINAL V2.1.3 COMPACT DIAGNOSTIC")
+              print(json.dumps(summary, indent=2))
+              print("=" * 70)
+
+              require(
+                  summary["test_passed"],
+                  "V2.1.3 COVERAGE OR PROTECTION FAILED"
+              )
+
+              print("V2.1.3 TRANSACTION AUDIT PASSED")
+              print("ALL 67 RECORDS REVIEWED")
+              print("ALL 7 DETAILED RECORDS REVIEWED")
+              print("ALL 40 IDENTITIES PRESERVED")
+              print("BOTH MULTIPLE FILING GROUPS REVIEWED")
+              print("ALL 4 CONFLICTS PRESERVED")
+              print("ALL 64 DOCUMENT HASHES VERIFIED")
+              print("NO AUTOMATIC CAPITAL ADJUSTMENTS")
+              print("NO UNVERIFIED TRANSACTION PROMOTION")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Run Capital Intelligence V2.1.3
+        env:
+          INHERITED_RUN_ID: ${{ inputs.inherited_run_id }}
+        run: |
+          python -u capital-engine-v213.py
+
+      - name: Validate V2.1.3 results
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "capital-diagnostic-v213.json",
+              encoding="utf-8"
+          ) as f:
+              data = json.load(f)
+
+          assert data["version"] == (
+              "CAPITAL-INTELLIGENCE-V2.1.3"
+          )
+
+          assert data["test_passed"] is True
+          assert data["capital_protection_ok"] is True
+
+          assert data["inherited_self_tests_passed"] == 496
+          assert data["new_self_tests_passed"] == 28
+          assert data["self_tests_passed"] == 524
+
+          assert data["transaction_records_reviewed"] == 67
+          assert data["detailed_records_reviewed"] == 7
+          assert data["candidate_identity_groups"] == 40
+          assert data["multiple_filing_groups_reviewed"] == 2
+
+          assert data["conflicts_reviewed"] == 4
+          assert data["conflicts_resolved"] == 0
+          assert data["documents_hash_verified"] == 64
+
+          assert data["inherited_memory_preserved"] is True
+          assert data["inherited_files_unchanged"] is True
+          assert data["canonical_timeline_preserved"] is True
+
+          assert data["historical_hash_differences_unresolved"] == 57
+          assert data["unresolved_evidence_preserved"] == 1055
+
+          assert data["market_cap_limit_usd"] == 5000000
+          assert data["short_minimum"] == 0
+          assert data["short_maximum"] == 10000
+          assert data["missing_is_not_zero"] is True
+
+          assert data["event_identity_verified"] is False
+          assert data["transaction_identity_verified"] is False
+          assert data["execution_verified"] is False
+          assert data["reverse_split_verified"] is False
+          assert data["share_issuance_verified"] is False
+          assert data["capital_reconciliation_completed"] is False
+
+          assert data["automatic_split_adjustment_applied"] is False
+          assert data["automatic_issuance_adjustment_applied"] is False
+          assert data["market_cap_independently_verified"] is False
+
+          assert data["new_live_document_downloads"] == 0
+          assert data["source_errors"] == 0
+          assert data["live_short_discovery_completed"] is False
+          assert data["final_verified_matches"] == 0
+
+          print("V2.1.3 FINAL VALIDATION PASSED")
+          PY
+
+      - name: Upload V2.1.3 reports and memory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v213-report
+          retention-days: 90
+          if-no-files-found: error
+          path: |
+            capital-engine-v213.py
+            capital-intelligence-v213.json
+            capital-diagnostic-v213.json
+            capital-memory-v213.json
+            capital-source-manifest-v213.json
+            capital-transaction-review-v213.json
+            capital-progress-v213.json
+            inherited-v212/
