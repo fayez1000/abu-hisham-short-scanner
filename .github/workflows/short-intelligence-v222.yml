@@ -1,0 +1,727 @@
+
+name: Abu Hisham Short Intelligence V2.2.2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-short-v222
+  cancel-in-progress: false
+
+jobs:
+  short-v222:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download successful V2.2.1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN_ID=$(gh run list \
+            --workflow short-intelligence-v221.yml \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId')
+
+          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+            echo "::error::No successful V2.2.1 run found"
+            exit 1
+          fi
+
+          echo "Inherited run: $RUN_ID"
+
+          gh run download "$RUN_ID" \
+            --name short-intelligence-v221-report \
+            --dir inherited-v221
+
+          echo "INHERITED_RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install requests==2.32.5
+          pip install beautifulsoup4==4.13.4
+          pip install yfinance
+
+      - name: Build Integration Engine V2.2.2
+        run: |
+          cat > short-engine-v222.py <<'PY'
+          import os
+          import json
+          import math
+          import time
+          import hashlib
+          import shutil
+          import subprocess
+          import sys
+          from pathlib import Path
+          from datetime import datetime, timezone
+
+          import yfinance as yf
+
+          VERSION = "SHORT-MARKET-INTEGRATION-V2.2.2"
+
+          ROOT = Path("inherited-v221")
+          WORK = Path("working-v222")
+
+          MAX_CAP = 5_000_000
+          MAX_SHORT = 10_000
+          MAX_SHORT_AGE = 3600
+          MAX_MARKET_AGE = 900
+
+          EXCHANGES = {
+              "NMS": "NASDAQ",
+              "NGM": "NASDAQ",
+              "NCM": "NASDAQ",
+              "NASDAQ": "NASDAQ",
+              "NYQ": "NYSE",
+              "NYSE": "NYSE",
+              "ASE": "NYSEAMERICAN",
+              "NYSE AMERICAN": "NYSEAMERICAN",
+              "NYSEAMERICAN": "NYSEAMERICAN"
+          }
+
+          def now():
+              return datetime.now(timezone.utc)
+
+          def save(name, data):
+              Path(name).write_text(
+                  json.dumps(
+                      data,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False
+                  ),
+                  encoding="utf-8"
+              )
+
+          def load(path):
+              return json.loads(
+                  Path(path).read_text(encoding="utf-8")
+              )
+
+          def digest(path):
+              return hashlib.sha256(
+                  Path(path).read_bytes()
+              ).hexdigest()
+
+          def snapshot(root):
+              return {
+                  str(p.relative_to(root)): digest(p)
+                  for p in root.rglob("*")
+                  if p.is_file()
+              }
+
+          def number(value):
+              if isinstance(value, bool):
+                  return None
+              try:
+                  value = float(value)
+                  if math.isfinite(value):
+                      return value
+              except (TypeError, ValueError):
+                  pass
+              return None
+
+          def positive(value):
+              value = number(value)
+              return value if value is not None and value > 0 else None
+
+          def cap_match(value):
+              value = positive(value)
+              return value is not None and value < MAX_CAP
+
+          def short_match(value):
+              return (
+                  isinstance(value, int)
+                  and not isinstance(value, bool)
+                  and 0 <= value <= MAX_SHORT
+              )
+
+          def normalize_exchange(value):
+              return EXCHANGES.get(
+                  str(value or "").strip().upper()
+              )
+
+          def age_seconds(value):
+              try:
+                  stamp = datetime.fromisoformat(
+                      str(value).replace("Z", "+00:00")
+                  )
+                  if stamp.tzinfo is None:
+                      return None
+                  return (now() - stamp).total_seconds()
+              except (TypeError, ValueError):
+                  return None
+
+          def fresh(value, limit):
+              age = age_seconds(value)
+              return age is not None and 0 <= age <= limit
+
+          def eligible(exchange, quote_type, currency):
+              return (
+                  normalize_exchange(exchange) is not None
+                  and quote_type == "EQUITY"
+                  and currency == "USD"
+              )
+
+          def market_data(symbol):
+              result = {
+                  "symbol": symbol,
+                  "source": "Yahoo Finance via yfinance",
+                  "source_url":
+                      f"https://finance.yahoo.com/quote/{symbol}/",
+                  "retrieved_at": None,
+                  "market_cap": None,
+                  "shares_outstanding": None,
+                  "price": None,
+                  "price_timestamp": None,
+                  "exchange": None,
+                  "normalized_exchange": None,
+                  "quote_type": None,
+                  "currency": None,
+                  "provider_cap_below_limit": False,
+                  "eligible_equity": False,
+                  "calculated_cap_indicative": None,
+                  "cap_difference_pct": None,
+                  "provider_internal_agreement": False,
+                  "market_cap_independently_verified": False,
+                  "status": "MARKET_DATA_MISSING",
+                  "error": None
+              }
+
+              try:
+                  info = yf.Ticker(symbol).get_info()
+
+                  result["retrieved_at"] = now().isoformat()
+
+                  if str(info.get("symbol", "")).upper() != symbol:
+                      result["status"] = "SYMBOL_IDENTITY_REVIEW"
+                      return result
+
+                  cap = positive(info.get("marketCap"))
+                  shares = positive(info.get("sharesOutstanding"))
+                  price = positive(info.get("regularMarketPrice"))
+
+                  exchange = info.get("exchange")
+                  quote_type = info.get("quoteType")
+                  currency = info.get("currency")
+
+                  result.update({
+                      "market_cap": cap,
+                      "shares_outstanding": shares,
+                      "price": price,
+                      "exchange": exchange,
+                      "normalized_exchange":
+                          normalize_exchange(exchange),
+                      "quote_type": quote_type,
+                      "currency": currency,
+                      "provider_cap_below_limit": cap_match(cap),
+                      "eligible_equity":
+                          eligible(exchange, quote_type, currency)
+                  })
+
+                  stamp = positive(info.get("regularMarketTime"))
+
+                  if stamp:
+                      result["price_timestamp"] = (
+                          datetime.fromtimestamp(
+                              stamp, timezone.utc
+                          ).isoformat()
+                      )
+
+                  if price and shares:
+                      calculated = price * shares
+
+                      if math.isfinite(calculated):
+                          result["calculated_cap_indicative"] = calculated
+
+                          if cap:
+                              difference = abs(calculated-cap)/cap*100
+
+                              result["cap_difference_pct"] = round(
+                                  difference, 4
+                              )
+
+                              result["provider_internal_agreement"] = (
+                                  difference <= 5
+                              )
+
+                  if cap is None:
+                      result["status"] = "MARKET_CAP_MISSING"
+
+                  elif not result["eligible_equity"]:
+                      result["status"] = "EQUITY_IDENTITY_REVIEW"
+
+                  elif not fresh(
+                      result["price_timestamp"],
+                      MAX_MARKET_AGE
+                  ):
+                      result["status"] = "MARKET_PRICE_STALE_OR_MISSING"
+
+                  elif not cap_match(cap):
+                      result["status"] = "MARKET_CAP_OUTSIDE_LIMIT"
+
+                  elif not result["provider_internal_agreement"]:
+                      result["status"] = "CAP_CONSISTENCY_REVIEW"
+
+                  else:
+                      result["status"] = "RECENT_PROVIDER_CAP_CANDIDATE"
+
+              except Exception as exc:
+                  result["status"] = "MARKET_SOURCE_ERROR"
+                  result["error"] = str(exc)
+
+              return result
+
+          def integrate(short, market):
+              available = short.get("short_shares_available")
+              fee = number(short.get("borrow_fee_pct"))
+
+              short_recent = (
+                  short.get("status") == "RECENT_IB_CANDIDATE"
+                  and fresh(
+                      short.get("source_timestamp"),
+                      MAX_SHORT_AGE
+                  )
+              )
+
+              short_ok = (
+                  short_recent
+                  and short_match(available)
+                  and fee is not None
+              )
+
+              market_ok = (
+                  market.get("status") ==
+                  "RECENT_PROVIDER_CAP_CANDIDATE"
+                  and cap_match(market.get("market_cap"))
+                  and fresh(
+                      market.get("price_timestamp"),
+                      MAX_MARKET_AGE
+                  )
+              )
+
+              same_exchange = (
+                  market.get("normalized_exchange") is not None
+                  and market.get("normalized_exchange") ==
+                  short.get("market_context", {}).get(
+                      "normalized_exchange"
+                  )
+              )
+
+              combined = (
+                  short_ok
+                  and market_ok
+                  and same_exchange
+              )
+
+              if combined:
+                  status = "PRELIMINARY_COMBINED_MATCH"
+              elif not short_recent or available is None:
+                  status = "SHORT_DATA_REVIEW"
+              elif not short_match(available):
+                  status = "SHORT_OUTSIDE_RANGE"
+              elif fee is None:
+                  status = "BORROW_FEE_MISSING"
+              elif not market_ok:
+                  status = "MARKET_CAP_REVIEW"
+              elif not same_exchange:
+                  status = "EXCHANGE_CONFLICT"
+              else:
+                  status = "REVIEW_REQUIRED"
+
+              return {
+                  "symbol": short["symbol"],
+                  "market_cap": market.get("market_cap"),
+                  "price": market.get("price"),
+                  "exchange": market.get("normalized_exchange"),
+                  "short_shares_available": available,
+                  "borrow_fee_pct": fee,
+                  "short_timestamp": short.get("source_timestamp"),
+                  "market_timestamp": market.get("price_timestamp"),
+                  "short_source_url": short.get("source_url"),
+                  "market_source_url": market.get("source_url"),
+                  "short_range_candidate": short_ok,
+                  "market_cap_candidate": market_ok,
+                  "exchange_agreement": same_exchange,
+                  "preliminary_combined_candidate": combined,
+                  "short_data_verified": False,
+                  "market_cap_verified": False,
+                  "final_verified": False,
+                  "status": status,
+                  "market_evidence": market,
+                  "short_evidence": short
+              }
+
+          def tests():
+              checks = [
+                  short_match(0),
+                  short_match(1),
+                  short_match(10000),
+                  not short_match(10001),
+                  not short_match(-1),
+                  not short_match(None),
+                  not short_match(False),
+                  not short_match("0"),
+                  not short_match(0.0),
+                  cap_match(4999999),
+                  not cap_match(5000000),
+                  not cap_match(5000001),
+                  not cap_match(0),
+                  not cap_match(-1),
+                  not cap_match(None),
+                  not cap_match(True),
+                  not cap_match(float("nan")),
+                  not cap_match(float("inf")),
+                  normalize_exchange("NCM") == "NASDAQ",
+                  normalize_exchange("NYQ") == "NYSE",
+                  normalize_exchange("ASE") == "NYSEAMERICAN",
+                  normalize_exchange("OTC") is None,
+                  eligible("NCM", "EQUITY", "USD"),
+                  not eligible("NCM", "ETF", "USD"),
+                  not eligible("NCM", "EQUITY", "EUR"),
+                  not eligible("OTC", "EQUITY", "USD"),
+                  fresh(now().isoformat(), 3600),
+                  not fresh(None, 3600),
+                  not fresh("invalid", 3600),
+                  not fresh("2020-01-01T00:00:00+00:00", 3600),
+                  number(0) == 0,
+                  number(None) is None,
+                  number(False) is None
+              ]
+
+              stamp = now().isoformat()
+
+              short = {
+                  "symbol": "TEST",
+                  "short_shares_available": 0,
+                  "borrow_fee_pct": 25,
+                  "source_timestamp": stamp,
+                  "status": "RECENT_IB_CANDIDATE",
+                  "market_context": {
+                      "normalized_exchange": "NASDAQ"
+                  }
+              }
+
+              market = {
+                  "market_cap": 1000000,
+                  "price_timestamp": stamp,
+                  "normalized_exchange": "NASDAQ",
+                  "status": "RECENT_PROVIDER_CAP_CANDIDATE"
+              }
+
+              row = integrate(short, market)
+
+              checks.extend([
+                  row["preliminary_combined_candidate"],
+                  not row["final_verified"],
+                  not row["market_cap_verified"],
+                  not row["short_data_verified"],
+                  not integrate(
+                      {**short, "short_shares_available": None},
+                      market
+                  )["preliminary_combined_candidate"],
+                  not integrate(
+                      {**short, "short_shares_available": 10001},
+                      market
+                  )["preliminary_combined_candidate"],
+                  not integrate(
+                      short,
+                      {**market, "market_cap": 5000000}
+                  )["preliminary_combined_candidate"],
+                  not integrate(
+                      short,
+                      {**market, "normalized_exchange": "NYSE"}
+                  )["preliminary_combined_candidate"],
+                  not integrate(
+                      {**short, "borrow_fee_pct": None},
+                      market
+                  )["preliminary_combined_candidate"],
+                  not integrate(
+                      {**short, "source_timestamp": None},
+                      market
+                  )["preliminary_combined_candidate"],
+                  not integrate(
+                      short,
+                      {**market, "price_timestamp": None}
+                  )["preliminary_combined_candidate"]
+              ])
+
+              for i, passed in enumerate(checks, 1):
+                  assert passed, f"SELF TEST FAILED: {i}"
+                  print(f"PASS {i:02d}")
+
+              return len(checks)
+
+          def main():
+              new_tests = tests()
+
+              original_hashes = snapshot(ROOT)
+
+              previous = load(
+                  ROOT / "short-diagnostic-v221.json"
+              )
+
+              assert previous["test_passed"] is True
+              assert previous["capital_protection_ok"] is True
+              assert previous["missing_is_not_zero"] is True
+              assert previous["final_verified_matches"] == 0
+
+              inherited_tests = previous["self_tests_passed"]
+
+              assert inherited_tests == 842
+
+              WORK.mkdir(exist_ok=True)
+
+              shutil.copy2(
+                  ROOT / "short-engine-v221.py",
+                  WORK / "short-engine-v221.py"
+              )
+
+              shutil.copytree(
+                  ROOT / "inherited-v220",
+                  WORK / "inherited-v220"
+              )
+
+              print("Refreshing ChartExchange data")
+
+              subprocess.run(
+                  [sys.executable, "short-engine-v221.py"],
+                  cwd=WORK,
+                  check=True
+              )
+
+              live = load(
+                  WORK / "short-intelligence-v221.json"
+              )
+
+              assert live["summary"]["test_passed"] is True
+              assert live["summary"]["new_source_hashes_verified"]
+              assert live["summary"]["capital_protection_ok"]
+
+              results = []
+
+              for short in live["results"]:
+                  symbol = short["symbol"]
+
+                  print(f"Refreshing market data: {symbol}")
+
+                  market = market_data(symbol)
+                  row = integrate(short, market)
+
+                  results.append(row)
+
+                  print(
+                      symbol,
+                      row["status"],
+                      "CAP:", row["market_cap"],
+                      "SHORT:", row["short_shares_available"],
+                      "CTB:", row["borrow_fee_pct"]
+                  )
+
+                  time.sleep(2)
+
+              for row in results:
+                  short = row["short_evidence"]
+                  market = row["market_evidence"]
+
+                  updated = integrate(short, market)
+
+                  row.update(updated)
+
+              assert snapshot(ROOT) == original_hashes
+
+              assert len(results) == 14
+
+              assert all(
+                  not row["final_verified"]
+                  for row in results
+              )
+
+              assert all(
+                  short_match(row["short_shares_available"])
+                  and cap_match(row["market_cap"])
+                  and row["exchange_agreement"]
+                  for row in results
+                  if row["preliminary_combined_candidate"]
+              )
+
+              matches = [
+                  row for row in results
+                  if row["preliminary_combined_candidate"]
+              ]
+
+              matches.sort(
+                  key=lambda row: (
+                      row["short_shares_available"],
+                      -row["borrow_fee_pct"]
+                  )
+              )
+
+              compact_fields = [
+                  "symbol",
+                  "market_cap",
+                  "price",
+                  "exchange",
+                  "short_shares_available",
+                  "borrow_fee_pct",
+                  "short_timestamp",
+                  "market_timestamp",
+                  "short_range_candidate",
+                  "market_cap_candidate",
+                  "preliminary_combined_candidate",
+                  "final_verified",
+                  "status"
+              ]
+
+              compact = [
+                  {key: row.get(key) for key in compact_fields}
+                  for row in results
+              ]
+
+              summary = {
+                  "version": VERSION,
+                  "checked_at": now().isoformat(),
+                  "inherited_run_id":
+                      os.environ.get("INHERITED_RUN_ID"),
+                  "inherited_self_tests_passed": inherited_tests,
+                  "new_self_tests_passed": new_tests,
+                  "cumulative_self_tests_passed":
+                      inherited_tests + new_tests,
+                  "inherited_tests_rerun": False,
+                  "v221_engine_tests_rerun": True,
+                  "previous_versions_preserved": True,
+                  "inherited_files_unchanged": True,
+                  "inherited_memory_preserved": True,
+                  "market_cap_limit_usd": MAX_CAP,
+                  "short_minimum": 0,
+                  "short_maximum": MAX_SHORT,
+                  "missing_is_not_zero": True,
+                  "target_symbols": len(results),
+                  "control_symbols": len(live["control_results"]),
+                  "short_values_received": sum(
+                      row["short_shares_available"] is not None
+                      for row in results
+                  ),
+                  "market_caps_received": sum(
+                      row["market_cap"] is not None
+                      for row in results
+                  ),
+                  "recent_short_range_candidates": sum(
+                      row["short_range_candidate"]
+                      for row in results
+                  ),
+                  "recent_market_cap_candidates": sum(
+                      row["market_cap_candidate"]
+                      for row in results
+                  ),
+                  "explicit_zero_candidates": sum(
+                      row["short_shares_available"] == 0
+                      and row["short_range_candidate"]
+                      for row in results
+                  ),
+                  "missing_short_values": sum(
+                      row["short_shares_available"] is None
+                      for row in results
+                  ),
+                  "preliminary_combined_candidates": len(matches),
+                  "market_cap_independently_verified": False,
+                  "capital_reconciliation_completed": False,
+                  "full_market_discovery_completed": False,
+                  "final_verified_matches": 0,
+                  "capital_protection_ok": True,
+                  "test_passed": True
+              }
+
+              report = {
+                  "version": VERSION,
+                  "summary": summary,
+                  "results": results,
+                  "preliminary_matches": matches,
+                  "control_results": live["control_results"]
+              }
+
+              save("short-intelligence-v222.json", report)
+
+              save("short-diagnostic-v222.json", summary)
+
+              save("short-compact-evidence-v222.json", {
+                  "summary": summary,
+                  "results": compact,
+                  "preliminary_matches": [
+                      {
+                          key: row.get(key)
+                          for key in compact_fields
+                      }
+                      for row in matches
+                  ]
+              })
+
+              save("short-memory-v222.json", {
+                  "version": VERSION,
+                  "inherited_memory": load(
+                      ROOT / "short-memory-v221.json"
+                  ),
+                  "integration_review": report
+              })
+
+              save("short-source-manifest-v222.json", {
+                  "version": VERSION,
+                  "inherited_source_hashes": original_hashes,
+                  "refreshed_short_manifest": load(
+                      WORK / "short-source-manifest-v221.json"
+                  ),
+                  "market_sources": [
+                      row["market_evidence"]
+                      for row in results
+                  ]
+              })
+
+              print(json.dumps(summary, indent=2))
+              print("V2.2.2 SOFTWARE TESTS PASSED")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Run Short Intelligence V2.2.2
+        run: python short-engine-v222.py
+
+      - name: Show Integrated Scanner Results
+        run: |
+          cat short-compact-evidence-v222.json
+
+      - name: Upload Compact Evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-compact-evidence-v222
+          path: |
+            short-diagnostic-v222.json
+            short-compact-evidence-v222.json
+          retention-days: 90
+
+      - name: Upload Full Integration Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-intelligence-v222-report
+          path: |
+            short-engine-v222.py
+            short-*-v222.json
+            inherited-v221/
+            working-v222/short-*-v221.json
+            working-v222/short-source-documents-v221/
+          retention-days: 90
