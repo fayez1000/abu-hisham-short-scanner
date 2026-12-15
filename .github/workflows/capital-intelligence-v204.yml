@@ -1,0 +1,1001 @@
+name: Abu Hisham Capital Intelligence V2.0.4
+
+on:
+  workflow_dispatch:
+    inputs:
+      inherited_run_id:
+        description: "Successful V2.0.3 Run ID"
+        required: true
+        default: "49510448998"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v204
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download V2.0.3 report and memory
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v203-report
+          run-id: ${{ inputs.inherited_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: inherited-v203
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "yfinance>=0.2.65,<2"
+
+      - name: Build Capital Intelligence V2.0.4
+        shell: bash
+        run: |
+          cat > capital-engine-v204.py <<'PY'
+          import json
+          import os
+          import time
+          import math
+          import hashlib
+          from pathlib import Path
+          from datetime import datetime, timezone, date
+          from collections import Counter
+          from decimal import Decimal, InvalidOperation
+
+          import yfinance as yf
+
+          VERSION = "CAPITAL-INTELLIGENCE-V2.0.4"
+
+          ROOT = Path("inherited-v203")
+          MARKET_CAP_LIMIT = 5_000_000
+          SHORT_MIN = 0
+          SHORT_MAX = 10_000
+          MAX_SHARE_AGE = 45
+          MAX_PRICE_AGE = 5
+          MAX_CAP_DIFFERENCE = 10
+          TODAY = datetime.now(timezone.utc).date()
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def load_file(name):
+              files = list(ROOT.rglob(name))
+              require(
+                  len(files) == 1,
+                  f"Expected one inherited file: {name}"
+              )
+              return json.loads(
+                  files[0].read_text(encoding="utf-8")
+              )
+
+          def save_file(name, data):
+              path = Path(name)
+              temp = path.with_suffix(".tmp")
+              temp.write_text(
+                  json.dumps(
+                      data,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False
+                  ),
+                  encoding="utf-8"
+              )
+              temp.replace(path)
+
+          def fingerprint(data):
+              raw = json.dumps(
+                  data,
+                  sort_keys=True,
+                  ensure_ascii=False,
+                  separators=(",", ":")
+              ).encode("utf-8")
+              return hashlib.sha256(raw).hexdigest()
+
+          def positive_number(value):
+              if value is None or isinstance(value, bool):
+                  return None
+              try:
+                  number = Decimal(str(value))
+                  if not number.is_finite() or number <= 0:
+                      return None
+                  return number
+              except (
+                  InvalidOperation,
+                  ValueError,
+                  TypeError
+              ):
+                  return None
+
+          def positive_shares(value):
+              number = positive_number(value)
+              if number is None:
+                  return None
+              if number != number.to_integral_value():
+                  return None
+              return int(number)
+
+          def parse_date(value):
+              if not isinstance(value, str):
+                  return None
+              try:
+                  parsed = date.fromisoformat(value)
+                  if parsed > TODAY:
+                      return None
+                  return parsed
+              except ValueError:
+                  return None
+
+          def date_age(value):
+              parsed = parse_date(value)
+              if parsed is None:
+                  return None
+              return (TODAY - parsed).days
+
+          def short_filter(value):
+              if value is None or isinstance(value, bool):
+                  return "SHORT_DATA_MISSING_OR_INVALID"
+
+              try:
+                  number = Decimal(str(value))
+                  if not number.is_finite():
+                      return "SHORT_DATA_MISSING_OR_INVALID"
+                  if number != number.to_integral_value():
+                      return "SHORT_DATA_MISSING_OR_INVALID"
+                  if number < 0:
+                      return "SHORT_DATA_MISSING_OR_INVALID"
+                  if SHORT_MIN <= number <= SHORT_MAX:
+                      return "SHORT_RANGE_CANDIDATE"
+                  return "OUTSIDE_SHORT_RANGE"
+              except (
+                  InvalidOperation,
+                  ValueError,
+                  TypeError
+              ):
+                  return "SHORT_DATA_MISSING_OR_INVALID"
+
+          def cap_filter(value):
+              number = positive_number(value)
+              if number is None:
+                  return "CAP_MISSING_OR_INVALID"
+              if number < MARKET_CAP_LIMIT:
+                  return "BELOW_CAP_LIMIT"
+              return "OUTSIDE_CAP_LIMIT"
+
+          def calculate_cap(shares, price):
+              shares = positive_shares(shares)
+              price = positive_number(price)
+
+              if shares is None or price is None:
+                  return None
+
+              value = Decimal(shares) * price
+
+              try:
+                  result = float(value)
+              except (OverflowError, ValueError):
+                  return None
+
+              if not math.isfinite(result):
+                  return None
+
+              return round(result, 2)
+
+          def difference_pct(calculated, reference):
+              first = positive_number(calculated)
+              second = positive_number(reference)
+
+              if first is None or second is None:
+                  return None
+
+              result = float(
+                  abs(first - second) / second * 100
+              )
+
+              if not math.isfinite(result):
+                  return None
+
+              return round(result, 4)
+
+          def classify_share_evidence(review):
+              if not isinstance(review, dict):
+                  return "SHARE_EVIDENCE_MISSING"
+
+              status = review.get("status")
+
+              if status == "LATEST_DATE_VALUE_CONFLICT":
+                  return "SHARE_VALUE_CONFLICT"
+
+              shares = positive_shares(review.get("shares"))
+              age = date_age(review.get("shares_date"))
+
+              if shares is None:
+                  return "SHARES_UNRESOLVED"
+
+              if age is None:
+                  return "SHARE_DATE_INVALID"
+
+              if age > MAX_SHARE_AGE:
+                  return "SHARES_STALE"
+
+              if review.get(
+                  "security_class_review_required"
+              ) is not False:
+                  return "SECURITY_CLASS_REVIEW_REQUIRED"
+
+              if review.get(
+                  "capital_events_review_required"
+              ) is not False:
+                  return "CAPITAL_EVENTS_REVIEW_REQUIRED"
+
+              if review.get("verified") is not True:
+                  return "SHARES_NOT_VERIFIED"
+
+              return "SHARE_EVIDENCE_ELIGIBLE"
+
+          def fetch_market_data(symbol):
+              result = {
+                  "symbol": symbol,
+                  "source": "Yahoo Finance via yfinance",
+                  "source_url":
+                      f"https://finance.yahoo.com/quote/{symbol}/",
+                  "retrieved_at": datetime.now(
+                      timezone.utc
+                  ).isoformat(),
+                  "price": None,
+                  "price_date": None,
+                  "price_age_days": None,
+                  "currency": None,
+                  "provider_market_cap": None,
+                  "provider_shares_outstanding": None,
+                  "quote_type": None,
+                  "exchange": None,
+                  "price_status": "PRICE_NOT_AVAILABLE",
+                  "errors": []
+              }
+
+              ticker = yf.Ticker(symbol)
+
+              try:
+                  history = ticker.history(
+                      period="10d",
+                      interval="1d",
+                      auto_adjust=False,
+                      actions=False,
+                      timeout=15
+                  )
+
+                  if not history.empty:
+                      history = history.dropna(
+                          subset=["Close"]
+                      )
+
+                      if not history.empty:
+                          last = history.iloc[-1]
+                          price = positive_number(last["Close"])
+                          price_date = (
+                              history.index[-1]
+                              .date()
+                              .isoformat()
+                          )
+
+                          age = date_age(price_date)
+
+                          if price is not None:
+                              result["price"] = float(price)
+                              result["price_date"] = price_date
+                              result["price_age_days"] = age
+
+                              if age is None:
+                                  result["price_status"] = (
+                                      "PRICE_DATE_INVALID"
+                                  )
+                              elif age > MAX_PRICE_AGE:
+                                  result["price_status"] = (
+                                      "PRICE_STALE"
+                                  )
+                              else:
+                                  result["price_status"] = (
+                                      "RECENT_DAILY_PRICE"
+                                  )
+
+              except Exception as exc:
+                  result["errors"].append({
+                      "stage": "price_history",
+                      "error": str(exc)[:500]
+                  })
+
+              time.sleep(1)
+
+              try:
+                  info = ticker.get_info()
+
+                  result["currency"] = info.get("currency")
+                  result["quote_type"] = info.get("quoteType")
+                  result["exchange"] = info.get("exchange")
+
+                  cap = positive_number(info.get("marketCap"))
+
+                  if cap is not None:
+                      result["provider_market_cap"] = float(cap)
+
+                  result["provider_shares_outstanding"] = (
+                      positive_shares(
+                          info.get("sharesOutstanding")
+                      )
+                  )
+
+              except Exception as exc:
+                  result["errors"].append({
+                      "stage": "provider_metadata",
+                      "error": str(exc)[:500]
+                  })
+
+              return result
+
+          def review_market_cap(review, market):
+              share_status = classify_share_evidence(review)
+
+              result = {
+                  "share_status": share_status,
+                  "calculated_market_cap": None,
+                  "provider_market_cap":
+                      market.get("provider_market_cap"),
+                  "difference_pct": None,
+                  "market_cap_status": "CAP_REVIEW_REQUIRED",
+                  "cap_filter_status": "CAP_MISSING_OR_INVALID",
+                  "independent_confirmation": False,
+                  "verified": False
+              }
+
+              if market.get("currency") != "USD":
+                  result["market_cap_status"] = (
+                      "USD_CURRENCY_NOT_CONFIRMED"
+                  )
+                  return result
+
+              if market.get("price_status") != "RECENT_DAILY_PRICE":
+                  result["market_cap_status"] = (
+                      "RECENT_PRICE_NOT_AVAILABLE"
+                  )
+                  return result
+
+              if share_status != "SHARE_EVIDENCE_ELIGIBLE":
+                  result["market_cap_status"] = (
+                      "BLOCKED_BY_" + share_status
+                  )
+                  return result
+
+              cap = calculate_cap(
+                  review.get("shares"),
+                  market.get("price")
+              )
+
+              result["calculated_market_cap"] = cap
+              result["cap_filter_status"] = cap_filter(cap)
+
+              difference = difference_pct(
+                  cap,
+                  market.get("provider_market_cap")
+              )
+
+              result["difference_pct"] = difference
+
+              if cap is None:
+                  result["market_cap_status"] = (
+                      "CAP_CALCULATION_UNAVAILABLE"
+                  )
+
+              elif difference is None:
+                  result["market_cap_status"] = (
+                      "PROVIDER_CAP_NOT_AVAILABLE"
+                  )
+
+              elif difference > MAX_CAP_DIFFERENCE:
+                  result["market_cap_status"] = (
+                      "MARKET_CAP_VALUE_CONFLICT"
+                  )
+
+              else:
+                  result["market_cap_status"] = (
+                      "PRELIMINARY_CAP_AGREEMENT"
+                  )
+
+              return result
+
+          def run_self_tests():
+              recent = TODAY.isoformat()
+
+              eligible = {
+                  "shares": 1000000,
+                  "shares_date": recent,
+                  "verified": True,
+                  "security_class_review_required": False,
+                  "capital_events_review_required": False
+              }
+
+              market = {
+                  "price": 2,
+                  "currency": "USD",
+                  "price_status": "RECENT_DAILY_PRICE",
+                  "provider_market_cap": 2000000
+              }
+
+              tests = [
+                  (positive_number(None) is None,
+                   "Missing numeric data"),
+                  (positive_number(True) is None,
+                   "Boolean protection"),
+                  (positive_number("NaN") is None,
+                   "NaN protection"),
+                  (positive_number("Infinity") is None,
+                   "Infinity protection"),
+                  (positive_number(-1) is None,
+                   "Negative number protection"),
+                  (positive_shares(1.5) is None,
+                   "Fractional shares protection"),
+                  (positive_shares(0) is None,
+                   "Zero outstanding shares protection"),
+                  (parse_date("2999-01-01") is None,
+                   "Future date protection"),
+                  (parse_date("2026-02-30") is None,
+                   "Invalid date protection"),
+                  (calculate_cap(1000000, 2) == 2000000,
+                   "Market cap calculation"),
+                  (calculate_cap(None, 2) is None,
+                   "Missing shares blocks calculation"),
+                  (calculate_cap(1000, None) is None,
+                   "Missing price blocks calculation"),
+                  (cap_filter(4999999) == "BELOW_CAP_LIMIT",
+                   "Below market cap limit"),
+                  (cap_filter(5000000) == "OUTSIDE_CAP_LIMIT",
+                   "Exact market cap limit"),
+                  (cap_filter(None) == "CAP_MISSING_OR_INVALID",
+                   "Missing market cap"),
+                  (difference_pct(100, 100) == 0,
+                   "Exact agreement"),
+                  (difference_pct(120, 100) == 20,
+                   "Market cap difference"),
+                  (difference_pct(100, None) is None,
+                   "Missing comparison"),
+                  (short_filter(0) == "SHORT_RANGE_CANDIDATE",
+                   "Short zero"),
+                  (short_filter(10000) == "SHORT_RANGE_CANDIDATE",
+                   "Short upper boundary"),
+                  (short_filter(10001) == "OUTSIDE_SHORT_RANGE",
+                   "Short above boundary"),
+                  (short_filter(None) == "SHORT_DATA_MISSING_OR_INVALID",
+                   "Missing short is not zero"),
+                  (short_filter(-1) == "SHORT_DATA_MISSING_OR_INVALID",
+                   "Negative short"),
+                  (classify_share_evidence(eligible)
+                   == "SHARE_EVIDENCE_ELIGIBLE",
+                   "Eligible synthetic evidence"),
+                  (classify_share_evidence({
+                      **eligible,
+                      "shares_date": "2000-01-01"
+                   }) == "SHARES_STALE",
+                   "Stale shares blocked"),
+                  (classify_share_evidence({
+                      **eligible,
+                      "status": "LATEST_DATE_VALUE_CONFLICT"
+                   }) == "SHARE_VALUE_CONFLICT",
+                   "Conflicting shares blocked"),
+                  (classify_share_evidence({
+                      **eligible,
+                      "verified": False
+                   }) == "SHARES_NOT_VERIFIED",
+                   "Unverified shares blocked"),
+                  (classify_share_evidence({
+                      **eligible,
+                      "security_class_review_required": True
+                   }) == "SECURITY_CLASS_REVIEW_REQUIRED",
+                   "Security class protection"),
+                  (classify_share_evidence({
+                      **eligible,
+                      "capital_events_review_required": True
+                   }) == "CAPITAL_EVENTS_REVIEW_REQUIRED",
+                   "Capital events protection"),
+                  (review_market_cap(
+                      eligible,
+                      {**market, "currency": "EUR"}
+                   )["calculated_market_cap"] is None,
+                   "Currency protection"),
+                  (review_market_cap(
+                      eligible,
+                      {**market, "price_status": "PRICE_STALE"}
+                   )["calculated_market_cap"] is None,
+                   "Stale price protection"),
+                  (review_market_cap(
+                      eligible,
+                      market
+                   )["market_cap_status"]
+                   == "PRELIMINARY_CAP_AGREEMENT",
+                   "Preliminary agreement"),
+                  (review_market_cap(
+                      eligible,
+                      {**market, "provider_market_cap": 1000000}
+                   )["market_cap_status"]
+                   == "MARKET_CAP_VALUE_CONFLICT",
+                   "Cap disagreement"),
+                  (review_market_cap(
+                      eligible,
+                      market
+                   )["verified"] is False,
+                   "No automatic verification"),
+                  (review_market_cap(
+                      eligible,
+                      market
+                   )["independent_confirmation"] is False,
+                   "No false independence claim")
+              ]
+
+              for passed, name in tests:
+                  require(
+                      passed,
+                      f"SELF TEST FAILED: {name}"
+                  )
+                  print("PASS:", name)
+
+              return len(tests)
+
+          def main():
+              print(VERSION)
+
+              new_tests = run_self_tests()
+
+              inherited = load_file(
+                  "capital-intelligence-v203.json"
+              )
+
+              diagnostic = load_file(
+                  "capital-diagnostic-v203.json"
+              )
+
+              memory = load_file(
+                  "capital-memory-v203.json"
+              )
+
+              manifest = load_file(
+                  "capital-source-manifest-v203.json"
+              )
+
+              require(
+                  diagnostic.get("test_passed") is True,
+                  "Inherited V2.0.3 test failed"
+              )
+
+              require(
+                  diagnostic.get("capital_protection_ok") is True,
+                  "Inherited capital protection failed"
+              )
+
+              require(
+                  diagnostic.get("missing_is_not_zero") is True,
+                  "Inherited missing data protection failed"
+              )
+
+              require(
+                  diagnostic.get(
+                      "canonical_timeline_preserved"
+                  ) is True,
+                  "Inherited timeline protection failed"
+              )
+
+              require(
+                  diagnostic.get("final_verified_matches") == 0,
+                  "Unexpected inherited verified matches"
+              )
+
+              original_hashes = {
+                  "report": fingerprint(inherited),
+                  "diagnostic": fingerprint(diagnostic),
+                  "memory": fingerprint(memory),
+                  "manifest": fingerprint(manifest)
+              }
+
+              previous_results = inherited.get("results")
+
+              require(
+                  isinstance(previous_results, list)
+                  and len(previous_results) > 0,
+                  "Unsupported V2.0.3 result schema"
+              )
+
+              review_map = {
+                  row["symbol"]: row.get("review", {})
+                  for row in previous_results
+                  if isinstance(row, dict)
+                  and isinstance(row.get("symbol"), str)
+              }
+
+              preliminary = diagnostic.get(
+                  "preliminary_candidates", []
+              )
+
+              preliminary_map = {
+                  row["symbol"]: row
+                  for row in preliminary
+                  if isinstance(row, dict)
+                  and isinstance(row.get("symbol"), str)
+              }
+
+              symbols = sorted(
+                  set(review_map) | set(preliminary_map)
+              )
+
+              require(
+                  len(symbols) > 0,
+                  "No symbols available for review"
+              )
+
+              results = []
+
+              for symbol in symbols:
+                  print("=" * 60)
+                  print("MARKET DATA REVIEW:", symbol)
+
+                  review = review_map.get(symbol, {})
+                  market = fetch_market_data(symbol)
+                  cap_review = review_market_cap(
+                      review,
+                      market
+                  )
+
+                  row = {
+                      "symbol": symbol,
+                      "inherited_share_review": review,
+                      "inherited_preliminary_market_cap":
+                          preliminary_map.get(
+                              symbol, {}
+                          ).get("market_cap"),
+                      "market_data": market,
+                      "market_cap_review": cap_review,
+                      "provider_cap_filter":
+                          cap_filter(
+                              market.get("provider_market_cap")
+                          ),
+                      "short_shares_available": None,
+                      "short_status": short_filter(None),
+                      "reverse_split_verified": False,
+                      "share_issuance_verified": False,
+                      "common_stock_verified": False,
+                      "capital_adjustment_applied": False,
+                      "final_verified": False
+                  }
+
+                  results.append(row)
+
+                  print(json.dumps(
+                      row,
+                      indent=2,
+                      ensure_ascii=False
+                  ))
+
+                  save_file(
+                      "capital-progress-v204.json",
+                      {
+                          "version": VERSION,
+                          "results": results,
+                          "processed_symbols": len(results),
+                          "target_symbols": len(symbols)
+                      }
+                  )
+
+                  time.sleep(2)
+
+              current_hashes = {
+                  "report": fingerprint(inherited),
+                  "diagnostic": fingerprint(diagnostic),
+                  "memory": fingerprint(memory),
+                  "manifest": fingerprint(manifest)
+              }
+
+              require(
+                  current_hashes == original_hashes,
+                  "Inherited evidence changed"
+              )
+
+              require(
+                  len(results) == len(symbols),
+                  "Incomplete symbol processing"
+              )
+
+              require(
+                  all(
+                      row["final_verified"] is False
+                      and row["capital_adjustment_applied"] is False
+                      and row["market_cap_review"]["verified"] is False
+                      for row in results
+                  ),
+                  "Unverified promotion detected"
+              )
+
+              recent_prices = sum(
+                  row["market_data"]["price_status"]
+                  == "RECENT_DAILY_PRICE"
+                  for row in results
+              )
+
+              provider_caps = sum(
+                  row["market_data"]["provider_market_cap"]
+                  is not None
+                  for row in results
+              )
+
+              source_errors = sum(
+                  len(row["market_data"]["errors"])
+                  for row in results
+              )
+
+              cap_counts = Counter(
+                  row["market_cap_review"]["market_cap_status"]
+                  for row in results
+              )
+
+              share_counts = Counter(
+                  row["market_cap_review"]["share_status"]
+                  for row in results
+              )
+
+              price_counts = Counter(
+                  row["market_data"]["price_status"]
+                  for row in results
+              )
+
+              inherited_tests = (
+                  int(diagnostic.get(
+                      "inherited_self_tests_passed", 0
+                  ))
+                  + int(diagnostic.get(
+                      "new_self_tests_passed", 0
+                  ))
+              )
+
+              compact_rows = [
+                  {
+                      "symbol": row["symbol"],
+                      "price": row["market_data"]["price"],
+                      "price_date":
+                          row["market_data"]["price_date"],
+                      "currency":
+                          row["market_data"]["currency"],
+                      "provider_market_cap":
+                          row["market_data"]["provider_market_cap"],
+                      "provider_shares_outstanding":
+                          row["market_data"][
+                              "provider_shares_outstanding"
+                          ],
+                      "share_status":
+                          row["market_cap_review"]["share_status"],
+                      "calculated_market_cap":
+                          row["market_cap_review"][
+                              "calculated_market_cap"
+                          ],
+                      "market_cap_status":
+                          row["market_cap_review"][
+                              "market_cap_status"
+                          ],
+                      "difference_pct":
+                          row["market_cap_review"]["difference_pct"],
+                      "final_verified": False
+                  }
+                  for row in results
+              ]
+
+              summary = {
+                  "version": VERSION,
+                  "checked_at": datetime.now(
+                      timezone.utc
+                  ).isoformat(),
+                  "inherited_run_id":
+                      os.environ["INHERITED_RUN_ID"],
+                  "test_scope":
+                      "MARKET_DATA_AND_CAPITAL_ELIGIBILITY",
+                  "previous_versions_preserved": True,
+                  "inherited_self_tests_passed": inherited_tests,
+                  "new_self_tests_passed": new_tests,
+                  "self_tests_passed":
+                      inherited_tests + new_tests,
+                  "symbols_inherited":
+                      diagnostic.get("symbols_tested"),
+                  "market_symbols_targeted": len(symbols),
+                  "market_symbols_processed": len(results),
+                  "documents_inherited":
+                      diagnostic.get("documents_inherited"),
+                  "effect_documents_preserved":
+                      diagnostic.get("effect_documents_preserved"),
+                  "share_candidates_inherited":
+                      diagnostic.get("share_candidates_reviewed"),
+                  "canonical_timeline_preserved": True,
+                  "historical_hash_differences_unresolved":
+                      diagnostic.get(
+                          "historical_hash_differences_unresolved"
+                      ),
+                  "historical_change_cause_proven": False,
+                  "all_hash_differences_resolved": False,
+                  "inherited_memory_preserved": True,
+                  "inherited_hashes": original_hashes,
+                  "market_source":
+                      "Yahoo Finance via yfinance",
+                  "recent_price_count": recent_prices,
+                  "provider_market_cap_count": provider_caps,
+                  "market_source_errors": source_errors,
+                  "market_price_status_counts":
+                      dict(price_counts),
+                  "share_eligibility_status_counts":
+                      dict(share_counts),
+                  "market_cap_status_counts":
+                      dict(cap_counts),
+                  "market_data_partially_refreshed":
+                      recent_prices > 0,
+                  "market_data_refreshed":
+                      recent_prices == len(symbols),
+                  "provider_data_available":
+                      recent_prices > 0 or provider_caps > 0,
+                  "independent_market_source_connected": False,
+                  "capital_reconciliation_completed": False,
+                  "market_cap_limit_usd": MARKET_CAP_LIMIT,
+                  "maximum_share_age_days": MAX_SHARE_AGE,
+                  "maximum_price_age_days": MAX_PRICE_AGE,
+                  "maximum_cap_difference_pct":
+                      MAX_CAP_DIFFERENCE,
+                  "short_minimum": SHORT_MIN,
+                  "short_maximum": SHORT_MAX,
+                  "short_filter_self_tested": True,
+                  "live_short_discovery_completed": False,
+                  "historical_submissions_review_completed": False,
+                  "exhibits_review_completed": False,
+                  "full_document_review_completed": False,
+                  "reverse_split_verified": False,
+                  "share_issuance_verified": False,
+                  "timeline_event_dates_verified": False,
+                  "share_recovery_verified": False,
+                  "common_stock_verified": False,
+                  "market_cap_independently_verified": False,
+                  "automatic_split_adjustment_applied": False,
+                  "automatic_issuance_adjustment_applied": False,
+                  "missing_is_not_zero": True,
+                  "final_verified_matches": 0,
+                  "capital_protection_ok": True,
+                  "market_reviews": compact_rows,
+                  "test_passed": recent_prices > 0
+              }
+
+              save_file(
+                  "capital-intelligence-v204.json",
+                  {
+                      "summary": summary,
+                      "results": results,
+                      "inherited_report": inherited
+                  }
+              )
+
+              save_file(
+                  "capital-diagnostic-v204.json",
+                  summary
+              )
+
+              save_file(
+                  "capital-memory-v204.json",
+                  {
+                      "version": VERSION,
+                      "inherited_memory": memory,
+                      "market_reviews": results,
+                      "inherited_memory_sha256":
+                          original_hashes["memory"]
+                  }
+              )
+
+              save_file(
+                  "capital-source-manifest-v204.json",
+                  {
+                      "version": VERSION,
+                      "inherited_manifest": manifest,
+                      "market_sources": [
+                          {
+                              "symbol": row["symbol"],
+                              "source_url":
+                                  row["market_data"]["source_url"],
+                              "retrieved_at":
+                                  row["market_data"]["retrieved_at"],
+                              "price_date":
+                                  row["market_data"]["price_date"],
+                              "errors":
+                                  row["market_data"]["errors"]
+                          }
+                          for row in results
+                      ]
+                  }
+              )
+
+              print("=" * 70)
+              print("FINAL V2.0.4 COMPACT DIAGNOSTIC")
+              print(json.dumps(summary, indent=2))
+              print("=" * 70)
+
+              require(
+                  summary["test_passed"],
+                  "V2.0.4 MARKET DATA REVIEW REQUIRED"
+              )
+
+              print("V2.0.4 MARKET DATA TEST PASSED")
+              print("INHERITED MEMORY PRESERVED")
+              print("CAPITAL ELIGIBILITY PROTECTION PASSED")
+              print("SHORT RANGE 0-10000 PRESERVED")
+              print("NO UNVERIFIED SHARE PROMOTION")
+              print("NO UNVERIFIED MARKET CAP PROMOTION")
+              print("NO AUTOMATIC CAPITAL ADJUSTMENTS")
+              print("NO LIVE SHORT DISCOVERY CLAIM")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Run Capital Intelligence V2.0.4
+        env:
+          INHERITED_RUN_ID: ${{ inputs.inherited_run_id }}
+        run: |
+          python -u capital-engine-v204.py
+
+      - name: Validate final V2.0.4 report
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "capital-diagnostic-v204.json",
+              encoding="utf-8"
+          ) as f:
+              data = json.load(f)
+
+          assert data["test_passed"] is True
+          assert data["capital_protection_ok"] is True
+          assert data["missing_is_not_zero"] is True
+          assert data["inherited_memory_preserved"] is True
+          assert data["canonical_timeline_preserved"] is True
+          assert data["short_minimum"] == 0
+          assert data["short_maximum"] == 10000
+          assert data["market_cap_limit_usd"] == 5000000
+          assert data["maximum_share_age_days"] == 45
+          assert data["recent_price_count"] > 0
+          assert data["market_symbols_processed"] == data["market_symbols_targeted"]
+          assert data["final_verified_matches"] == 0
+          assert data["market_cap_independently_verified"] is False
+          assert data["automatic_split_adjustment_applied"] is False
+          assert data["automatic_issuance_adjustment_applied"] is False
+
+          print("V2.0.4 FINAL VALIDATION PASSED")
+          PY
+
+      - name: Upload V2.0.4 reports and memory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v204-report
+          retention-days: 90
+          if-no-files-found: error
+          path: |
+            capital-engine-v204.py
+            capital-intelligence-v204.json
+            capital-diagnostic-v204.json
+            capital-memory-v204.json
+            capital-source-manifest-v204.json
+            capital-progress-v204.json
+            inherited-v203/
