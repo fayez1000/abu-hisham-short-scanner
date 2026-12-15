@@ -1,0 +1,1511 @@
+name: Abu Hisham Capital Intelligence V2.0.6
+
+on:
+  workflow_dispatch:
+    inputs:
+      inherited_run_id:
+        description: "Successful V2.0.5 Run ID"
+        required: true
+        default: "49518061719"
+        type: string
+      historical_run_id:
+        description: "Historical V1.9.3 Run ID"
+        required: true
+        default: "49239036490"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v206
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Download V2.0.5 report and memory
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v205-report
+          run-id: ${{ inputs.inherited_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: inherited-v205
+
+      - name: Download historical V1.9.3 evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v193-report
+          run-id: ${{ inputs.historical_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: historical-v193
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Historical Evidence Recovery Engine
+        shell: bash
+        run: |
+          cat > capital-engine-v206.py <<'PY'
+          import json
+          import os
+          import hashlib
+          from pathlib import Path
+          from datetime import datetime, timezone, date
+          from decimal import Decimal, InvalidOperation
+          from collections import Counter
+
+          VERSION = "CAPITAL-INTELLIGENCE-V2.0.6"
+
+          TODAY = datetime.now(timezone.utc).date()
+
+          TARGETS = {
+              "CHGA",
+              "DBGI",
+              "DRMA",
+              "JTAI",
+              "NXL",
+              "TRNR"
+          }
+
+          MARKET_CAP_LIMIT = 5000000
+          MAX_SHARE_AGE = 45
+          MAX_PRICE_AGE = 5
+          MAX_CAP_DIFFERENCE = 10
+
+          SHORT_MIN = 0
+          SHORT_MAX = 10000
+
+          SHARE_FIELDS = (
+              "shares",
+              "reported_shares",
+              "shares_outstanding",
+              "sharesOutstanding",
+              "shares_value",
+              "share_count",
+              "common_shares_outstanding"
+          )
+
+          DATE_FIELDS = (
+              "shares_date",
+              "share_date",
+              "as_of_date",
+              "as_of",
+              "asOfDate",
+              "reported_date",
+              "report_date",
+              "measurement_date",
+              "period_end",
+              "end",
+              "date"
+          )
+
+          EVIDENCE_FIELDS = (
+              "reported_shares",
+              "share_recovery",
+              "review",
+              "inherited_share_review",
+              "share_reconciliation",
+              "share_candidates",
+              "candidates",
+              "latest_candidate",
+              "selected_candidate",
+              "evidence"
+          )
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def fingerprint(value):
+              return hashlib.sha256(
+                  json.dumps(
+                      value,
+                      sort_keys=True,
+                      ensure_ascii=False,
+                      separators=(",", ":"),
+                      allow_nan=False
+                  ).encode("utf-8")
+              ).hexdigest()
+
+          def file_hash(path):
+              digest = hashlib.sha256()
+
+              with path.open("rb") as handle:
+                  for block in iter(
+                      lambda: handle.read(1048576), b""
+                  ):
+                      digest.update(block)
+
+              return digest.hexdigest()
+
+          def load_file(root, name):
+              direct = Path(root) / name
+
+              if direct.is_file():
+                  path = direct
+              else:
+                  matches = list(Path(root).rglob(name))
+
+                  require(
+                      len(matches) == 1,
+                      f"Missing or ambiguous file: {name}"
+                  )
+
+                  path = matches[0]
+
+              return json.loads(
+                  path.read_text(encoding="utf-8")
+              ), path
+
+          def save_file(name, value):
+              path = Path(name)
+              temporary = path.with_suffix(".tmp")
+
+              temporary.write_text(
+                  json.dumps(
+                      value,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False
+                  ),
+                  encoding="utf-8"
+              )
+
+              temporary.replace(path)
+
+          def number(value):
+              if value is None or isinstance(value, bool):
+                  return None
+
+              try:
+                  value = Decimal(str(value))
+
+                  if not value.is_finite() or value <= 0:
+                      return None
+
+                  return value
+
+              except (
+                  InvalidOperation,
+                  ValueError,
+                  TypeError
+              ):
+                  return None
+
+          def shares_value(value):
+              value = number(value)
+
+              if value is None:
+                  return None
+
+              if value != value.to_integral_value():
+                  return None
+
+              return int(value)
+
+          def valid_date(value):
+              if not isinstance(value, str):
+                  return None
+
+              try:
+                  parsed = date.fromisoformat(value)
+
+                  if parsed > TODAY:
+                      return None
+
+                  return parsed
+
+              except ValueError:
+                  return None
+
+          def age_days(value):
+              parsed = valid_date(value)
+
+              if parsed is None:
+                  return None
+
+              return (TODAY - parsed).days
+
+          def short_filter(value):
+              if value is None or isinstance(value, bool):
+                  return "SHORT_DATA_MISSING_OR_INVALID"
+
+              try:
+                  value = Decimal(str(value))
+
+                  if not value.is_finite():
+                      return "SHORT_DATA_MISSING_OR_INVALID"
+
+                  if value < 0:
+                      return "SHORT_DATA_MISSING_OR_INVALID"
+
+                  if value != value.to_integral_value():
+                      return "SHORT_DATA_MISSING_OR_INVALID"
+
+                  if SHORT_MIN <= value <= SHORT_MAX:
+                      return "SHORT_RANGE_CANDIDATE"
+
+                  return "OUTSIDE_SHORT_RANGE"
+
+              except (
+                  InvalidOperation,
+                  ValueError,
+                  TypeError
+              ):
+                  return "SHORT_DATA_MISSING_OR_INVALID"
+
+          def cap_filter(value):
+              value = number(value)
+
+              if value is None:
+                  return "CAP_MISSING_OR_INVALID"
+
+              if value < MARKET_CAP_LIMIT:
+                  return "BELOW_CAP_LIMIT"
+
+              return "OUTSIDE_CAP_LIMIT"
+
+          def normalize_symbol(value):
+              if not isinstance(value, str):
+                  return None
+
+              value = value.strip().upper()
+
+              return value if value else None
+
+          def source_url(node):
+              for key in (
+                  "source_url",
+                  "filing_url",
+                  "document_url",
+                  "url"
+              ):
+                  value = node.get(key)
+
+                  if isinstance(value, str) and value:
+                      return value
+
+              return None
+
+          def official_sec_url(value):
+              if not isinstance(value, str):
+                  return False
+
+              from urllib.parse import urlparse
+
+              parsed = urlparse(value)
+
+              return (
+                  parsed.scheme == "https"
+                  and parsed.hostname in (
+                      "www.sec.gov",
+                      "sec.gov",
+                      "data.sec.gov"
+                  )
+                  and parsed.username is None
+                  and parsed.password is None
+              )
+
+          def extract_candidate(node, symbol, origin, path):
+              if not isinstance(node, dict):
+                  return None
+
+              share_pairs = []
+
+              for field in SHARE_FIELDS:
+                  value = shares_value(node.get(field))
+
+                  if value is not None:
+                      share_pairs.append((field, value))
+
+              if not share_pairs:
+                  return None
+
+              values = {
+                  value for field, value in share_pairs
+              }
+
+              if len(values) != 1:
+                  return None
+
+              date_pairs = []
+
+              for field in DATE_FIELDS:
+                  parsed = valid_date(node.get(field))
+
+                  if parsed is not None:
+                      date_pairs.append(
+                          (field, parsed.isoformat())
+                      )
+
+              dates = {
+                  value for field, value in date_pairs
+              }
+
+              if len(dates) != 1:
+                  return None
+
+              shares = next(iter(values))
+              share_date = next(iter(dates))
+
+              url = source_url(node)
+
+              return {
+                  "symbol": symbol,
+                  "shares": shares,
+                  "shares_date": share_date,
+                  "age_days": age_days(share_date),
+                  "share_fields": [
+                      field for field, value in share_pairs
+                  ],
+                  "date_fields": [
+                      field for field, value in date_pairs
+                  ],
+                  "origin": origin,
+                  "json_path": path,
+                  "source_url": url,
+                  "official_sec_url_present":
+                      official_sec_url(url),
+                  "accession": node.get("accession"),
+                  "form": node.get("form"),
+                  "filing_date": node.get("filing_date"),
+                  "source_type": node.get("source_type"),
+                  "security_class_review_required": True,
+                  "capital_events_review_required": True,
+                  "date_semantics_review_required": True,
+                  "verified": False,
+                  "evidence_sha256": fingerprint(node),
+                  "original_evidence": node
+              }
+
+          def collect_evidence(data, origin):
+              output = {
+                  symbol: [] for symbol in TARGETS
+              }
+
+              seen = set()
+
+              def visit(node, path="$", symbol=None,
+                        evidence_scope=False):
+
+                  if isinstance(node, dict):
+
+                      explicit = normalize_symbol(
+                          node.get("symbol")
+                          or node.get("ticker")
+                      )
+
+                      if explicit is not None:
+                          symbol = explicit
+
+                      if (
+                          symbol in TARGETS
+                          and evidence_scope
+                      ):
+                          candidate = extract_candidate(
+                              node,
+                              symbol,
+                              origin,
+                              path
+                          )
+
+                          if candidate is not None:
+
+                              key = (
+                                  symbol,
+                                  candidate["shares"],
+                                  candidate["shares_date"],
+                                  candidate["evidence_sha256"]
+                              )
+
+                              if key not in seen:
+                                  seen.add(key)
+
+                                  output[symbol].append(
+                                      candidate
+                                  )
+
+                      for field, value in node.items():
+
+                          next_symbol = symbol
+
+                          if field.upper() in TARGETS:
+                              next_symbol = field.upper()
+
+                          next_scope = (
+                              evidence_scope
+                              or field in EVIDENCE_FIELDS
+                              or field in (
+                                  "results",
+                                  "preliminary_candidates"
+                              )
+                          )
+
+                          if field in (
+                              "market_data",
+                              "market_cap_review",
+                              "provider_data",
+                              "inherited_market_data"
+                          ):
+                              continue
+
+                          visit(
+                              value,
+                              path + "." + field,
+                              next_symbol,
+                              next_scope
+                          )
+
+                  elif isinstance(node, list):
+
+                      for index, value in enumerate(node):
+                          visit(
+                              value,
+                              f"{path}[{index}]",
+                              symbol,
+                              evidence_scope
+                          )
+
+              visit(data)
+
+              return output
+
+          def merge_evidence(*collections):
+              merged = {
+                  symbol: [] for symbol in TARGETS
+              }
+
+              seen = set()
+
+              for collection in collections:
+
+                  for symbol, candidates in collection.items():
+
+                      for candidate in candidates:
+
+                          key = (
+                              symbol,
+                              candidate["shares"],
+                              candidate["shares_date"],
+                              candidate["evidence_sha256"]
+                          )
+
+                          if key in seen:
+                              continue
+
+                          seen.add(key)
+
+                          merged[symbol].append(candidate)
+
+              return merged
+
+          def reconcile(symbol, candidates, market):
+              provider_shares = shares_value(
+                  market.get("provider_shares_outstanding")
+              )
+
+              result = {
+                  "symbol": symbol,
+                  "status": "HISTORICAL_EVIDENCE_NOT_FOUND",
+                  "candidate_count": len(candidates),
+                  "shares": None,
+                  "shares_date": None,
+                  "age_days": None,
+                  "latest_candidate_values": [],
+                  "historical_conflicts": [],
+                  "provider_shares": provider_shares,
+                  "provider_share_agreement": False,
+                  "official_sec_url_present": False,
+                  "security_class_review_required": True,
+                  "capital_events_review_required": True,
+                  "date_semantics_review_required": True,
+                  "verified": False
+              }
+
+              groups = {}
+
+              for candidate in candidates:
+
+                  groups.setdefault(
+                      candidate["shares_date"], set()
+                  ).add(candidate["shares"])
+
+              result["historical_conflicts"] = [
+                  {
+                      "shares_date": day,
+                      "values": sorted(values)
+                  }
+                  for day, values in sorted(groups.items())
+                  if len(values) > 1
+              ]
+
+              if not groups:
+                  return result
+
+              latest = max(groups)
+              values = sorted(groups[latest])
+
+              result["shares_date"] = latest
+              result["age_days"] = age_days(latest)
+              result["latest_candidate_values"] = values
+
+              if len(values) != 1:
+                  result["status"] = (
+                      "HISTORICAL_LATEST_DATE_CONFLICT"
+                  )
+
+                  return result
+
+              shares = values[0]
+
+              result["shares"] = shares
+
+              result["official_sec_url_present"] = any(
+                  item.get("official_sec_url_present", False)
+                  for item in candidates
+                  if item["shares_date"] == latest
+                  and item["shares"] == shares
+              )
+
+              result["provider_share_agreement"] = (
+                  provider_shares is not None
+                  and provider_shares == shares
+              )
+
+              if result["age_days"] > MAX_SHARE_AGE:
+                  result["status"] = (
+                      "HISTORICAL_RECOVERED_BUT_STALE"
+                  )
+
+              elif provider_shares is None:
+                  result["status"] = (
+                      "HISTORICAL_PROVIDER_SHARES_MISSING"
+                  )
+
+              elif provider_shares != shares:
+                  result["status"] = (
+                      "HISTORICAL_PROVIDER_VALUE_DIFFERENCE"
+                  )
+
+              else:
+                  result["status"] = (
+                      "HISTORICAL_RECENT_AGREEMENT_REVIEW_REQUIRED"
+                  )
+
+              return result
+
+          def review_cap(review, market):
+              output = {
+                  "illustrative_market_cap": None,
+                  "calculated_market_cap": None,
+                  "provider_market_cap":
+                      market.get("provider_market_cap"),
+                  "difference_pct": None,
+                  "status": "CAPITAL_REVIEW_REQUIRED",
+                  "independent_confirmation": False,
+                  "verified": False
+              }
+
+              if market.get("currency") != "USD":
+                  output["status"] = "CURRENCY_NOT_CONFIRMED"
+                  return output
+
+              price_age = age_days(market.get("price_date"))
+
+              if price_age is None or price_age > MAX_PRICE_AGE:
+                  output["status"] = "PRICE_MISSING_OR_STALE"
+                  return output
+
+              if review["status"] != (
+                  "HISTORICAL_RECENT_AGREEMENT_REVIEW_REQUIRED"
+              ):
+                  output["status"] = (
+                      "BLOCKED_BY_" + review["status"]
+                  )
+
+                  return output
+
+              shares = shares_value(review.get("shares"))
+              price = number(market.get("price"))
+
+              if shares is None or price is None:
+                  return output
+
+              cap = Decimal(shares) * price
+
+              output["illustrative_market_cap"] = round(
+                  float(cap), 2
+              )
+
+              provider_cap = number(
+                  market.get("provider_market_cap")
+              )
+
+              if provider_cap is None:
+                  output["status"] = "PROVIDER_CAP_MISSING"
+                  return output
+
+              difference = (
+                  abs(cap - provider_cap)
+                  / provider_cap * 100
+              )
+
+              output["difference_pct"] = round(
+                  float(difference), 4
+              )
+
+              if difference > MAX_CAP_DIFFERENCE:
+                  output["status"] = "MARKET_CAP_VALUE_CONFLICT"
+                  return output
+
+              output["status"] = (
+                  "HISTORICAL_PRELIMINARY_CAP_AGREEMENT"
+              )
+
+              output["preliminary_cap_filter"] = cap_filter(cap)
+
+              return output
+
+          def run_self_tests():
+
+              today = TODAY.isoformat()
+
+              sample = {
+                  "results": [
+                      {
+                          "symbol": "TRNR",
+                          "reported_shares": {
+                              "shares": 1000000,
+                              "shares_date": today,
+                              "source_url":
+                                  "https://www.sec.gov/Archives/test"
+                          }
+                      }
+                  ]
+              }
+
+              market = {
+                  "provider_shares_outstanding": 1000000,
+                  "provider_market_cap": 2000000,
+                  "price": 2,
+                  "price_date": today,
+                  "currency": "USD"
+              }
+
+              evidence = collect_evidence(
+                  sample, "SELF_TEST"
+              )
+
+              candidate = evidence["TRNR"][0]
+
+              agreement = reconcile(
+                  "TRNR", [candidate], market
+              )
+
+              tests = []
+
+              def check(condition, name):
+                  require(
+                      condition,
+                      "SELF TEST FAILED: " + name
+                  )
+
+                  tests.append(name)
+                  print("PASS:", name)
+
+              check(
+                  len(evidence["TRNR"]) == 1,
+                  "Nested reported shares recovery"
+              )
+
+              check(
+                  candidate["shares"] == 1000000,
+                  "Recovered share value"
+              )
+
+              check(
+                  candidate["shares_date"] == today,
+                  "Recovered share date"
+              )
+
+              check(
+                  candidate["official_sec_url_present"],
+                  "SEC URL identification"
+              )
+
+              check(
+                  not official_sec_url(
+                      "https://www.sec.gov.example.com/test"
+                  ),
+                  "False SEC domain rejected"
+              )
+
+              check(
+                  not official_sec_url(
+                      "http://www.sec.gov/test"
+                  ),
+                  "Insecure source rejected"
+              )
+
+              check(
+                  candidate["verified"] is False,
+                  "Historical candidate not verified"
+              )
+
+              check(
+                  shares_value(None) is None,
+                  "Missing shares not zero"
+              )
+
+              check(
+                  shares_value(0) is None,
+                  "Zero outstanding shares rejected"
+              )
+
+              check(
+                  shares_value(-1) is None,
+                  "Negative shares rejected"
+              )
+
+              check(
+                  shares_value(True) is None,
+                  "Boolean shares rejected"
+              )
+
+              check(
+                  shares_value(1.5) is None,
+                  "Fractional shares rejected"
+              )
+
+              check(
+                  shares_value("NaN") is None,
+                  "Invalid number rejected"
+              )
+
+              check(
+                  valid_date("2999-01-01") is None,
+                  "Future date rejected"
+              )
+
+              check(
+                  extract_candidate(
+                      {
+                          "shares": 100,
+                          "filing_date": today
+                      },
+                      "TRNR", "TEST", "$"
+                  ) is None,
+                  "Filing date not substituted for share date"
+              )
+
+              check(
+                  extract_candidate(
+                      {
+                          "shares": 100,
+                          "shares_outstanding": 200,
+                          "shares_date": today
+                      },
+                      "TRNR", "TEST", "$"
+                  ) is None,
+                  "Conflicting share fields rejected"
+              )
+
+              check(
+                  extract_candidate(
+                      {
+                          "shares": 100,
+                          "shares_date": today,
+                          "as_of_date": "2000-01-01"
+                      },
+                      "TRNR", "TEST", "$"
+                  ) is None,
+                  "Conflicting date fields rejected"
+              )
+
+              check(
+                  len(merge_evidence(
+                      evidence, evidence
+                  )["TRNR"]) == 1,
+                  "Duplicate evidence removed"
+              )
+
+              check(
+                  len(collect_evidence(
+                      {
+                          "results": [
+                              {
+                                  "symbol": "OTHER",
+                                  "reported_shares": {
+                                      "shares": 100,
+                                      "shares_date": today
+                                  }
+                              }
+                          ]
+                      },
+                      "TEST"
+                  )["TRNR"]) == 0,
+                  "Cross-symbol contamination rejected"
+              )
+
+              check(
+                  len(collect_evidence(
+                      {
+                          "results": [
+                              {
+                                  "symbol": "TRNR",
+                                  "market_data": {
+                                      "shares": 100,
+                                      "shares_date": today
+                                  }
+                              }
+                          ]
+                      },
+                      "TEST"
+                  )["TRNR"]) == 0,
+                  "Provider data not historical evidence"
+              )
+
+              check(
+                  agreement["provider_share_agreement"],
+                  "Provider share agreement detected"
+              )
+
+              check(
+                  agreement["verified"] is False,
+                  "Agreement not verification"
+              )
+
+              check(
+                  reconcile(
+                      "TRNR", [], market
+                  )["shares"] is None,
+                  "Provider cannot replace missing evidence"
+              )
+
+              check(
+                  reconcile(
+                      "TRNR",
+                      [
+                          candidate,
+                          {**candidate, "shares": 2000000}
+                      ],
+                      market
+                  )["shares"] is None,
+                  "Same-date conflict blocks selection"
+              )
+
+              check(
+                  reconcile(
+                      "TRNR",
+                      [{
+                          **candidate,
+                          "shares_date": "2000-01-01"
+                      }],
+                      market
+                  )["status"]
+                  == "HISTORICAL_RECOVERED_BUT_STALE",
+                  "Stale historical evidence blocked"
+              )
+
+              check(
+                  reconcile(
+                      "TRNR",
+                      [candidate],
+                      {
+                          **market,
+                          "provider_shares_outstanding": 2000000
+                      }
+                  )["status"]
+                  == "HISTORICAL_PROVIDER_VALUE_DIFFERENCE",
+                  "Provider disagreement preserved"
+              )
+
+              check(
+                  review_cap(
+                      agreement, market
+                  )["status"]
+                  == "HISTORICAL_PRELIMINARY_CAP_AGREEMENT",
+                  "Preliminary market cap agreement"
+              )
+
+              check(
+                  review_cap(
+                      agreement, market
+                  )["calculated_market_cap"] is None,
+                  "Official market cap remains blocked"
+              )
+
+              check(
+                  review_cap(
+                      agreement, market
+                  )["verified"] is False,
+                  "No automatic market cap verification"
+              )
+
+              check(
+                  review_cap(
+                      agreement,
+                      {**market, "currency": "EUR"}
+                  )["illustrative_market_cap"] is None,
+                  "Currency protection"
+              )
+
+              check(
+                  review_cap(
+                      agreement,
+                      {**market, "price_date": "2000-01-01"}
+                  )["illustrative_market_cap"] is None,
+                  "Price freshness protection"
+              )
+
+              check(
+                  cap_filter(4999999) == "BELOW_CAP_LIMIT",
+                  "Market cap below five million"
+              )
+
+              check(
+                  cap_filter(5000000) == "OUTSIDE_CAP_LIMIT",
+                  "Exact market cap limit excluded"
+              )
+
+              check(
+                  short_filter(0) == "SHORT_RANGE_CANDIDATE",
+                  "Short zero accepted"
+              )
+
+              check(
+                  short_filter(10000)
+                  == "SHORT_RANGE_CANDIDATE",
+                  "Short upper boundary accepted"
+              )
+
+              check(
+                  short_filter(10001) == "OUTSIDE_SHORT_RANGE",
+                  "Short upper boundary enforced"
+              )
+
+              check(
+                  short_filter(None)
+                  == "SHORT_DATA_MISSING_OR_INVALID",
+                  "Missing short is not zero"
+              )
+
+              check(
+                  short_filter(-1)
+                  == "SHORT_DATA_MISSING_OR_INVALID",
+                  "Negative short rejected"
+              )
+
+              check(
+                  fingerprint({"a": 1, "b": 2})
+                  == fingerprint({"b": 2, "a": 1}),
+                  "Stable evidence fingerprint"
+              )
+
+              return len(tests)
+
+          def main():
+
+              print(VERSION)
+
+              new_tests = run_self_tests()
+
+              previous, previous_path = load_file(
+                  "inherited-v205",
+                  "capital-intelligence-v205.json"
+              )
+
+              diagnostic, diagnostic_path = load_file(
+                  "inherited-v205",
+                  "capital-diagnostic-v205.json"
+              )
+
+              memory, memory_path = load_file(
+                  "inherited-v205",
+                  "capital-memory-v205.json"
+              )
+
+              manifest, manifest_path = load_file(
+                  "inherited-v205",
+                  "capital-source-manifest-v205.json"
+              )
+
+              historical, historical_path = load_file(
+                  "historical-v193",
+                  "capital-intelligence-v193.json"
+              )
+
+              historical_diag, historical_diag_path = load_file(
+                  "historical-v193",
+                  "capital-diagnostic-v193.json"
+              )
+
+              require(
+                  diagnostic.get("version")
+                  == "CAPITAL-INTELLIGENCE-V2.0.5",
+                  "Incorrect inherited version"
+              )
+
+              require(
+                  historical.get("summary", {}).get("version")
+                  == "CAPITAL-INTELLIGENCE-V1.9.3",
+                  "Incorrect historical version"
+              )
+
+              for field in (
+                  "test_passed",
+                  "capital_protection_ok",
+                  "missing_is_not_zero",
+                  "canonical_timeline_preserved",
+                  "inherited_memory_preserved"
+              ):
+                  require(
+                      diagnostic.get(field) is True,
+                      "Inherited protection failed: " + field
+                  )
+
+              require(
+                  diagnostic.get("final_verified_matches") == 0,
+                  "Unexpected inherited verified matches"
+              )
+
+              source_files = {
+                  "v205_report": previous_path,
+                  "v205_diagnostic": diagnostic_path,
+                  "v205_memory": memory_path,
+                  "v205_manifest": manifest_path,
+                  "v193_report": historical_path,
+                  "v193_diagnostic": historical_diag_path
+              }
+
+              original_hashes = {
+                  name: file_hash(path)
+                  for name, path in source_files.items()
+              }
+
+              historical_evidence = merge_evidence(
+                  collect_evidence(
+                      historical, "V193_REPORT"
+                  ),
+                  collect_evidence(
+                      historical_diag, "V193_DIAGNOSTIC"
+                  )
+              )
+
+              inherited_evidence = merge_evidence(
+                  collect_evidence(
+                      previous, "V205_REPORT"
+                  ),
+                  collect_evidence(
+                      memory, "V205_MEMORY"
+                  )
+              )
+
+              evidence = merge_evidence(
+                  historical_evidence,
+                  inherited_evidence
+              )
+
+              old_rows = previous.get("results")
+
+              require(
+                  isinstance(old_rows, list)
+                  and len(old_rows) == 14,
+                  "Unexpected V205 market symbol count"
+              )
+
+              require(
+                  len({
+                      row["symbol"] for row in old_rows
+                  }) == len(old_rows),
+                  "Duplicate inherited symbols"
+              )
+
+              require(
+                  TARGETS.issubset({
+                      row["symbol"] for row in old_rows
+                  }),
+                  "Historical target symbols missing"
+              )
+
+              results = []
+              recovery_results = []
+
+              for old in old_rows:
+
+                  symbol = old["symbol"]
+
+                  row = dict(old)
+
+                  if symbol in TARGETS:
+
+                      candidates = evidence[symbol]
+
+                      market = old.get("market_data", {})
+
+                      review = reconcile(
+                          symbol,
+                          candidates,
+                          market
+                      )
+
+                      cap = review_cap(review, market)
+
+                      recovery = {
+                          "symbol": symbol,
+                          "historical_candidates":
+                              len(historical_evidence[symbol]),
+                          "inherited_candidates":
+                              len(inherited_evidence[symbol]),
+                          "unique_candidates":
+                              len(candidates),
+                          "recovery": review,
+                          "market_cap_review": cap,
+                          "verified": False
+                      }
+
+                      row["historical_recovery"] = recovery
+
+                      row["historical_share_candidates"] = (
+                          candidates
+                      )
+
+                      recovery_results.append(recovery)
+
+                      print("=" * 65)
+                      print("HISTORICAL RECOVERY:", symbol)
+
+                      print(
+                          json.dumps(
+                              recovery,
+                              indent=2,
+                              ensure_ascii=False
+                          )
+                      )
+
+                  row["final_verified"] = False
+
+                  results.append(row)
+
+                  save_file(
+                      "capital-progress-v206.json",
+                      {
+                          "version": VERSION,
+                          "processed_symbols": len(results),
+                          "recovery_results": recovery_results
+                      }
+                  )
+
+              require(
+                  original_hashes == {
+                      name: file_hash(path)
+                      for name, path in source_files.items()
+                  },
+                  "Inherited source files changed"
+              )
+
+              require(
+                  len(recovery_results) == len(TARGETS),
+                  "Incomplete historical target processing"
+              )
+
+              require(
+                  all(
+                      row["final_verified"] is False
+                      for row in results
+                  ),
+                  "Unexpected verified match"
+              )
+
+              require(
+                  all(
+                      item["recovery"]["verified"] is False
+                      and item["market_cap_review"]["verified"]
+                          is False
+                      for item in recovery_results
+                  ),
+                  "Unverified capital promotion"
+              )
+
+              recovered = [
+                  item["symbol"]
+                  for item in recovery_results
+                  if item["recovery"]["shares"] is not None
+              ]
+
+              historical_found = [
+                  item["symbol"]
+                  for item in recovery_results
+                  if item["historical_candidates"] > 0
+              ]
+
+              missing = sorted(
+                  TARGETS - set(recovered)
+              )
+
+              inherited_tests = diagnostic.get(
+                  "self_tests_passed"
+              )
+
+              require(
+                  isinstance(inherited_tests, int)
+                  and inherited_tests == 177,
+                  "Unexpected inherited test count"
+              )
+
+              summary = {
+                  "version": VERSION,
+                  "checked_at": datetime.now(
+                      timezone.utc
+                  ).isoformat(),
+                  "inherited_run_id":
+                      os.environ["INHERITED_RUN_ID"],
+                  "historical_run_id":
+                      os.environ["HISTORICAL_RUN_ID"],
+                  "test_scope":
+                      "HISTORICAL_EVIDENCE_RECOVERY",
+                  "previous_versions_preserved": True,
+                  "inherited_self_tests_passed":
+                      inherited_tests,
+                  "new_self_tests_passed": new_tests,
+                  "self_tests_passed":
+                      inherited_tests + new_tests,
+                  "symbols_inherited":
+                      diagnostic.get("symbols_inherited"),
+                  "market_symbols_preserved": len(results),
+                  "documents_inherited":
+                      diagnostic.get("documents_inherited"),
+                  "effect_documents_preserved":
+                      diagnostic.get(
+                          "effect_documents_preserved"
+                      ),
+                  "canonical_timeline_preserved": True,
+                  "inherited_memory_preserved": True,
+                  "historical_source_hashes":
+                      original_hashes,
+                  "historical_hash_differences_unresolved":
+                      diagnostic.get(
+                          "historical_hash_differences_unresolved"
+                      ),
+                  "historical_change_cause_proven": False,
+                  "all_hash_differences_resolved": False,
+                  "recovery_targets": len(TARGETS),
+                  "recovery_targets_processed":
+                      len(recovery_results),
+                  "historical_source_symbols_found":
+                      len(historical_found),
+                  "historical_source_symbols":
+                      sorted(historical_found),
+                  "recovered_target_count": len(recovered),
+                  "recovered_target_symbols":
+                      sorted(recovered),
+                  "unresolved_target_count": len(missing),
+                  "unresolved_target_symbols": missing,
+                  "historical_candidates_found": sum(
+                      len(items)
+                      for items in historical_evidence.values()
+                  ),
+                  "unique_target_candidates": sum(
+                      len(items)
+                      for items in evidence.values()
+                  ),
+                  "recovery_status_counts": dict(
+                      Counter(
+                          item["recovery"]["status"]
+                          for item in recovery_results
+                      )
+                  ),
+                  "provider_share_agreements": sum(
+                      item["recovery"][
+                          "provider_share_agreement"
+                      ]
+                      for item in recovery_results
+                  ),
+                  "preliminary_cap_agreements": sum(
+                      item["market_cap_review"]["status"]
+                      == "HISTORICAL_PRELIMINARY_CAP_AGREEMENT"
+                      for item in recovery_results
+                  ),
+                  "historical_recovery_goal_met":
+                      len(recovered) == len(TARGETS),
+                  "historical_recovery_completed":
+                      len(recovery_results) == len(TARGETS),
+                  "market_data_refreshed": False,
+                  "independent_market_source_connected": False,
+                  "capital_reconciliation_completed": False,
+                  "market_cap_limit_usd": MARKET_CAP_LIMIT,
+                  "maximum_share_age_days": MAX_SHARE_AGE,
+                  "maximum_price_age_days": MAX_PRICE_AGE,
+                  "maximum_cap_difference_pct":
+                      MAX_CAP_DIFFERENCE,
+                  "short_minimum": SHORT_MIN,
+                  "short_maximum": SHORT_MAX,
+                  "short_filter_self_tested": True,
+                  "live_short_discovery_completed": False,
+                  "historical_submissions_review_completed":
+                      False,
+                  "exhibits_review_completed": False,
+                  "full_document_review_completed": False,
+                  "reverse_split_verified": False,
+                  "share_issuance_verified": False,
+                  "timeline_event_dates_verified": False,
+                  "share_recovery_verified": False,
+                  "common_stock_verified": False,
+                  "market_cap_independently_verified": False,
+                  "automatic_split_adjustment_applied": False,
+                  "automatic_issuance_adjustment_applied": False,
+                  "missing_is_not_zero": True,
+                  "final_verified_matches": 0,
+                  "capital_protection_ok": True,
+                  "test_passed": True
+              }
+
+              save_file(
+                  "capital-intelligence-v206.json",
+                  {
+                      "summary": summary,
+                      "results": results,
+                      "recovery_results": recovery_results,
+                      "historical_evidence": evidence
+                  }
+              )
+
+              save_file(
+                  "capital-diagnostic-v206.json",
+                  summary
+              )
+
+              save_file(
+                  "capital-memory-v206.json",
+                  {
+                      "version": VERSION,
+                      "inherited_memory": memory,
+                      "historical_evidence": evidence,
+                      "recovery_results": recovery_results,
+                      "source_hashes": original_hashes
+                  }
+              )
+
+              save_file(
+                  "capital-source-manifest-v206.json",
+                  {
+                      "version": VERSION,
+                      "inherited_manifest": manifest,
+                      "historical_source":
+                          "CAPITAL-INTELLIGENCE-V1.9.3",
+                      "historical_run_id":
+                          os.environ["HISTORICAL_RUN_ID"],
+                      "source_hashes": original_hashes,
+                      "new_live_external_sources": [],
+                      "source_scope":
+                          "HISTORICAL_AND_INHERITED_ARTIFACTS"
+                  }
+              )
+
+              print("=" * 70)
+              print("FINAL V2.0.6 COMPACT DIAGNOSTIC")
+
+              print(
+                  json.dumps(
+                      summary,
+                      indent=2,
+                      ensure_ascii=False
+                  )
+              )
+
+              print("=" * 70)
+
+              print("V2.0.6 TECHNICAL TEST PASSED")
+              print("INHERITED MEMORY PRESERVED")
+              print("HISTORICAL SOURCE FILES PRESERVED")
+
+              if summary["historical_recovery_goal_met"]:
+                  print("ALL SIX TARGET VALUES RECOVERED")
+                  print("RECOVERED VALUES REQUIRE REVIEW")
+              else:
+                  print("HISTORICAL RECOVERY GOAL NOT MET")
+                  print("UNRESOLVED TARGETS:", missing)
+
+              print("SHORT RANGE 0-10000 PRESERVED")
+              print("NO UNVERIFIED SHARE PROMOTION")
+              print("NO UNVERIFIED MARKET CAP PROMOTION")
+              print("NO AUTOMATIC CAPITAL ADJUSTMENTS")
+              print("NO LIVE SHORT DISCOVERY CLAIM")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Run Capital Intelligence V2.0.6
+        env:
+          INHERITED_RUN_ID: ${{ inputs.inherited_run_id }}
+          HISTORICAL_RUN_ID: ${{ inputs.historical_run_id }}
+        run: |
+          python -u capital-engine-v206.py
+
+      - name: Validate final V2.0.6 report
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "capital-diagnostic-v206.json",
+              encoding="utf-8"
+          ) as f:
+              data = json.load(f)
+
+          assert data["test_passed"] is True
+          assert data["capital_protection_ok"] is True
+          assert data["missing_is_not_zero"] is True
+          assert data["inherited_memory_preserved"] is True
+          assert data["canonical_timeline_preserved"] is True
+          assert data["recovery_targets"] == 6
+          assert data["recovery_targets_processed"] == 6
+          assert data["market_symbols_preserved"] == 14
+
+          assert (
+              data["recovered_target_count"]
+              + data["unresolved_target_count"]
+          ) == 6
+
+          assert data["historical_recovery_goal_met"] == (
+              data["recovered_target_count"] == 6
+          )
+
+          assert data["market_cap_limit_usd"] == 5000000
+          assert data["short_minimum"] == 0
+          assert data["short_maximum"] == 10000
+          assert data["final_verified_matches"] == 0
+
+          assert data["share_recovery_verified"] is False
+          assert data["market_cap_independently_verified"] is False
+          assert data["automatic_split_adjustment_applied"] is False
+          assert data["automatic_issuance_adjustment_applied"] is False
+          assert data["live_short_discovery_completed"] is False
+
+          print("V2.0.6 FINAL VALIDATION PASSED")
+          PY
+
+      - name: Upload V2.0.6 reports and memory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v206-report
+          retention-days: 90
+          if-no-files-found: error
+          path: |
+            capital-engine-v206.py
+            capital-intelligence-v206.json
+            capital-diagnostic-v206.json
+            capital-memory-v206.json
+            capital-source-manifest-v206.json
+            capital-progress-v206.json
+            inherited-v205/
+            historical-v193/
