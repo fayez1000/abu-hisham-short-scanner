@@ -1,0 +1,1158 @@
+name: Abu Hisham Capital Intelligence V2.0.7.1
+
+on:
+  workflow_dispatch:
+    inputs:
+      failed_run_id:
+        description: "Previous V2.0.7 Run ID"
+        required: true
+        default: "49527175128"
+        type: string
+
+      inherited_run_id:
+        description: "Successful V2.0.6 Run ID"
+        required: true
+        default: "49521973674"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v2071
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Download previous V2.0.7 results
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v207-report
+          run-id: ${{ inputs.failed_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: previous-v207
+
+      - name: Download successful V2.0.6 memory
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v206-report
+          run-id: ${{ inputs.inherited_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: inherited-v206
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install requests==2.32.5 beautifulsoup4==4.13.4
+
+      - name: Build SEC Document Path Intelligence
+        shell: bash
+        run: |
+          cat > capital-engine-v2071.py <<'PY'
+          import os
+          import re
+          import json
+          import hashlib
+          import importlib.util
+          from pathlib import Path
+          from collections import Counter
+          from urllib.parse import (
+              urlparse,
+              unquote,
+              quote
+          )
+
+          VERSION = "CAPITAL-INTELLIGENCE-V2.0.7.1"
+
+          PREVIOUS = Path("previous-v207")
+
+          CACHE = {}
+
+          PATH_LOG = []
+
+          CACHE_HITS = 0
+          LIVE_DOCUMENT_DOWNLOADS = 0
+          INDEX_REQUESTS = 0
+
+          EXPECTED_TARGETS = {
+              "CHGA", "DBGI", "DRMA",
+              "JTAI", "NXL", "TRNR"
+          }
+
+          EXPECTED_FAILED_SYMBOLS = {
+              "DRMA", "NXL"
+          }
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def sha256(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def locate(root, name):
+
+              direct = root / name
+
+              if direct.is_file():
+                  return direct
+
+              matches = list(root.rglob(name))
+
+              require(
+                  len(matches) == 1,
+                  "Missing or ambiguous file: " + name
+              )
+
+              return matches[0]
+
+          def load_json(root, name):
+
+              path = locate(root, name)
+
+              return json.loads(
+                  path.read_text(encoding="utf-8")
+              )
+
+          def save_json(name, data):
+
+              path = Path(name)
+              temporary = path.with_suffix(".tmp")
+
+              temporary.write_text(
+                  json.dumps(
+                      data,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False
+                  ),
+                  encoding="utf-8"
+              )
+
+              temporary.replace(path)
+
+          def safe_relative_path(value):
+
+              if not isinstance(value, str):
+                  raise ValueError("Path must be a string")
+
+              if not value or value != value.strip():
+                  raise ValueError("Empty or malformed path")
+
+              if len(value) > 1000:
+                  raise ValueError("Path too long")
+
+              decoded = unquote(value)
+
+              if "%" in decoded:
+                  raise ValueError(
+                      "Ambiguous encoded path rejected"
+                  )
+
+              if any(
+                  ord(character) < 32
+                  or ord(character) == 127
+                  for character in decoded
+              ):
+                  raise ValueError(
+                      "Control character rejected"
+                  )
+
+              if any(
+                  character in decoded
+                  for character in ("\\", "?", "#", ":")
+              ):
+                  raise ValueError(
+                      "Unsafe path character rejected"
+                  )
+
+              if decoded.startswith("/"):
+                  raise ValueError(
+                      "Absolute path rejected"
+                  )
+
+              parts = decoded.split("/")
+
+              if any(
+                  part in ("", ".", "..")
+                  for part in parts
+              ):
+                  raise ValueError(
+                      "Path traversal rejected"
+                  )
+
+              if len(parts) > 10:
+                  raise ValueError(
+                      "Excessive path depth"
+                  )
+
+              return "/".join(
+                  quote(part, safe="-_.~")
+                  for part in parts
+              )
+
+          def accession_base(cik, accession):
+
+              require(
+                  isinstance(cik, str)
+                  and re.fullmatch(r"\d{1,10}", cik)
+                  is not None
+                  and int(cik) > 0,
+                  "Invalid CIK"
+              )
+
+              require(
+                  isinstance(accession, str)
+                  and re.fullmatch(
+                      r"\d{10}-\d{2}-\d{6}",
+                      accession
+                  ) is not None,
+                  "Invalid accession number"
+              )
+
+              return (
+                  "https://www.sec.gov/Archives/edgar/data/"
+                  + str(int(cik)) + "/"
+                  + accession.replace("-", "") + "/"
+              )
+
+          def direct_document_url(cik, accession, document):
+
+              return (
+                  accession_base(cik, accession)
+                  + safe_relative_path(document)
+              )
+
+          def canonical_url(url):
+
+              parsed = urlparse(url)
+
+              require(
+                  parsed.scheme == "https"
+                  and parsed.hostname == "www.sec.gov"
+                  and parsed.username is None
+                  and parsed.password is None
+                  and parsed.port in (None, 443)
+                  and not parsed.query
+                  and not parsed.fragment,
+                  "Unsafe SEC document URL"
+              )
+
+              prefix = "/Archives/edgar/data/"
+
+              require(
+                  parsed.path.startswith(prefix),
+                  "Invalid SEC archive path"
+              )
+
+              relative = parsed.path[len(prefix):]
+
+              return (
+                  "https://www.sec.gov"
+                  + prefix
+                  + safe_relative_path(relative)
+              )
+
+          def prepare_cache():
+
+              global CACHE
+
+              report = load_json(
+                  PREVIOUS,
+                  "capital-intelligence-v207.json"
+              )
+
+              diagnostic = load_json(
+                  PREVIOUS,
+                  "capital-diagnostic-v207.json"
+              )
+
+              require(
+                  diagnostic.get("version")
+                  == "CAPITAL-INTELLIGENCE-V2.0.7",
+                  "Incorrect previous version"
+              )
+
+              require(
+                  diagnostic.get("self_tests_passed") == 242,
+                  "Previous self-test count mismatch"
+              )
+
+              require(
+                  diagnostic.get("capital_protection_ok")
+                  is True,
+                  "Previous capital protection failed"
+              )
+
+              require(
+                  diagnostic.get("inherited_memory_preserved")
+                  is True,
+                  "Previous memory protection failed"
+              )
+
+              require(
+                  diagnostic.get("final_verified_matches") == 0,
+                  "Unexpected previous verified matches"
+              )
+
+              require(
+                  diagnostic.get("new_documents_reviewed") == 30,
+                  "Expected 30 previous reviewed documents"
+              )
+
+              reviews = report.get(
+                  "capital_event_reviews", []
+              )
+
+              require(
+                  {row["symbol"] for row in reviews}
+                  == EXPECTED_TARGETS,
+                  "Previous target set mismatch"
+              )
+
+              failed_symbols = {
+                  row["symbol"]
+                  for row in reviews
+                  if row.get("source_errors")
+              }
+
+              require(
+                  failed_symbols == EXPECTED_FAILED_SYMBOLS,
+                  "Previous failed target set mismatch"
+              )
+
+              documents = [
+                  document
+                  for review in reviews
+                  for document in review.get("documents", [])
+              ]
+
+              require(
+                  len(documents) == 30,
+                  "Previous document manifest mismatch"
+              )
+
+              for document in documents:
+
+                  digest = document.get(
+                      "document_sha256", ""
+                  )
+
+                  require(
+                      re.fullmatch(
+                          r"[a-f0-9]{64}", digest
+                      ) is not None,
+                      "Invalid inherited document hash"
+                  )
+
+                  path = locate(
+                      PREVIOUS / "sec-documents-v207",
+                      digest + ".html"
+                  )
+
+                  raw = path.read_bytes()
+
+                  require(
+                      sha256(raw) == digest,
+                      "Inherited document hash mismatch"
+                  )
+
+                  url = canonical_url(
+                      document["source_url"]
+                  )
+
+                  if url in CACHE:
+                      require(
+                          CACHE[url]["sha256"] == digest,
+                          "Conflicting cached document hashes"
+                      )
+
+                  CACHE[url] = {
+                      "path": path,
+                      "sha256": digest,
+                      "symbol": document["symbol"],
+                      "accession": document["accession"]
+                  }
+
+              print("PREVIOUS DOCUMENTS VALIDATED:", len(documents))
+              print("UNIQUE CACHE ENTRIES:", len(CACHE))
+
+              return diagnostic
+
+          def import_previous_engine():
+
+              source = locate(
+                  PREVIOUS,
+                  "capital-engine-v207.py"
+              )
+
+              original = source.read_text(
+                  encoding="utf-8"
+              )
+
+              patched = original.replace(
+                  "CAPITAL-INTELLIGENCE-V2.0.7",
+                  VERSION
+              )
+
+              patched = patched.replace(
+                  "-v207.",
+                  "-v2071."
+              )
+
+              patched = patched.replace(
+                  "sec-documents-v207",
+                  "sec-documents-v2071"
+              )
+
+              patched = patched.replace(
+                  "V2.0.7 ",
+                  "V2.0.7.1 "
+              )
+
+              output = Path(
+                  "capital-engine-v2071-base.py"
+              )
+
+              output.write_text(
+                  patched,
+                  encoding="utf-8"
+              )
+
+              spec = importlib.util.spec_from_file_location(
+                  "capital_v2071_base",
+                  output
+              )
+
+              module = importlib.util.module_from_spec(spec)
+
+              spec.loader.exec_module(module)
+
+              require(
+                  module.VERSION == VERSION,
+                  "Patched version mismatch"
+              )
+
+              require(
+                  str(module.DOCUMENTS)
+                  == "sec-documents-v2071",
+                  "Patched document directory mismatch"
+              )
+
+              require(
+                  module.MARKET_CAP_LIMIT == 5000000
+                  and module.SHORT_MIN == 0
+                  and module.SHORT_MAX == 10000,
+                  "Inherited filter protection failed"
+              )
+
+              return module
+
+          def path_self_tests():
+
+              tests = []
+
+              def check(condition, name):
+
+                  require(
+                      condition,
+                      "PATH SELF TEST FAILED: " + name
+                  )
+
+                  tests.append(name)
+
+                  print("PASS:", name)
+
+              def rejected(value):
+
+                  try:
+                      safe_relative_path(value)
+                      return False
+                  except (ValueError, TypeError):
+                      return True
+
+              check(
+                  safe_relative_path("report.htm")
+                  == "report.htm",
+                  "Standard HTML document"
+              )
+
+              check(
+                  safe_relative_path("report.xml")
+                  == "report.xml",
+                  "Standard XML document"
+              )
+
+              check(
+                  safe_relative_path(
+                      "xslEFFECTX01/primary_doc.xml"
+                  ) == "xslEFFECTX01/primary_doc.xml",
+                  "SEC EFFECT subdirectory"
+              )
+
+              check(
+                  safe_relative_path(
+                      "xslFormDX01/primary_doc.xml"
+                  ) == "xslFormDX01/primary_doc.xml",
+                  "SEC XML presentation directory"
+              )
+
+              check(
+                  safe_relative_path(
+                      "folder/subfolder/report.htm"
+                  ) == "folder/subfolder/report.htm",
+                  "Nested relative path"
+              )
+
+              check(
+                  rejected("../report.htm"),
+                  "Parent directory rejected"
+              )
+
+              check(
+                  rejected("folder/../report.htm"),
+                  "Nested traversal rejected"
+              )
+
+              check(
+                  rejected("%2e%2e/report.htm"),
+                  "Encoded traversal rejected"
+              )
+
+              check(
+                  rejected("%252e%252e/report.htm"),
+                  "Double encoded traversal rejected"
+              )
+
+              check(
+                  rejected("/report.htm"),
+                  "Absolute path rejected"
+              )
+
+              check(
+                  rejected("//example.com/report.htm"),
+                  "External host path rejected"
+              )
+
+              check(
+                  rejected("https://example.com/report.htm"),
+                  "External URL rejected"
+              )
+
+              check(
+                  rejected("folder\\report.htm"),
+                  "Backslash rejected"
+              )
+
+              check(
+                  rejected("report.htm?redirect=1"),
+                  "Query string rejected"
+              )
+
+              check(
+                  rejected("report.htm#fragment"),
+                  "Fragment rejected"
+              )
+
+              check(
+                  rejected(""),
+                  "Missing document rejected"
+              )
+
+              check(
+                  rejected(None),
+                  "Null document rejected"
+              )
+
+              check(
+                  rejected("folder//report.htm"),
+                  "Empty path segment rejected"
+              )
+
+              check(
+                  rejected("report\n.htm"),
+                  "Control character rejected"
+              )
+
+              check(
+                  direct_document_url(
+                      "0000000123",
+                      "0000000123-26-000001",
+                      "xslEFFECTX01/primary_doc.xml"
+                  ).endswith(
+                      "/123/000000012326000001/"
+                      "xslEFFECTX01/primary_doc.xml"
+                  ),
+                  "Official nested SEC URL"
+              )
+
+              check(
+                  canonical_url(
+                      "https://www.sec.gov/Archives/edgar/"
+                      "data/123/000000012326000001/report.htm"
+                  ).endswith("/report.htm"),
+                  "Canonical SEC archive URL"
+              )
+
+              return len(tests)
+
+          def install_path_engine(engine):
+
+              original_fetch = engine.fetch
+
+              def cached_fetch(url):
+
+                  global CACHE_HITS
+                  global LIVE_DOCUMENT_DOWNLOADS
+
+                  key = None
+
+                  try:
+                      key = canonical_url(url)
+                  except Exception:
+                      pass
+
+                  if key is not None and key in CACHE:
+
+                      entry = CACHE[key]
+
+                      raw = entry["path"].read_bytes()
+
+                      require(
+                          sha256(raw) == entry["sha256"],
+                          "Cache integrity failed"
+                      )
+
+                      CACHE_HITS += 1
+
+                      print(
+                          "VERIFIED CACHE REUSE:",
+                          entry["symbol"],
+                          entry["accession"]
+                      )
+
+                      return raw
+
+                  raw = original_fetch(url)
+
+                  if key is not None:
+                      LIVE_DOCUMENT_DOWNLOADS += 1
+
+                  return raw
+
+              def index_fallback(cik, row):
+
+                  global INDEX_REQUESTS
+
+                  from bs4 import BeautifulSoup
+
+                  accession = row["accession"]
+
+                  base = accession_base(cik, accession)
+
+                  index_url = (
+                      base + accession + "-index.htm"
+                  )
+
+                  INDEX_REQUESTS += 1
+
+                  raw = original_fetch(index_url)
+
+                  soup = BeautifulSoup(
+                      raw, "html.parser"
+                  )
+
+                  matches = set()
+
+                  for table in soup.find_all("table"):
+
+                      if table.get("summary", "").lower() != (
+                          "document format files"
+                      ):
+                          continue
+
+                      for tr in table.find_all("tr"):
+
+                          cells = tr.find_all("td")
+
+                          if len(cells) < 4:
+                              continue
+
+                          document_type = cells[3].get_text(
+                              " ", strip=True
+                          ).upper()
+
+                          if document_type != row["form"].upper():
+                              continue
+
+                          anchor = cells[2].find(
+                              "a", href=True
+                          )
+
+                          if anchor is None:
+                              continue
+
+                          href = anchor["href"]
+
+                          if href.startswith(
+                              "/Archives/edgar/data/"
+                          ):
+                              candidate = (
+                                  "https://www.sec.gov" + href
+                              )
+
+                          elif href.startswith(
+                              "https://www.sec.gov/"
+                          ):
+                              candidate = href
+
+                          else:
+                              try:
+                                  candidate = (
+                                      base
+                                      + safe_relative_path(href)
+                                  )
+                              except ValueError:
+                                  continue
+
+                          try:
+                              candidate = canonical_url(
+                                  candidate
+                              )
+                          except Exception:
+                              continue
+
+                          if candidate.startswith(base):
+                              matches.add(candidate)
+
+                  require(
+                      len(matches) == 1,
+                      "Official index document missing "
+                      "or ambiguous"
+                  )
+
+                  return next(iter(matches))
+
+              def patched_filing_url(cik, row):
+
+                  accession = row.get("accession")
+
+                  primary = row.get(
+                      "primary_document"
+                  )
+
+                  entry = {
+                      "cik": cik,
+                      "accession": accession,
+                      "form": row.get("form"),
+                      "original_primary_document": primary,
+                      "resolved_url": None,
+                      "resolution": None,
+                      "error": None
+                  }
+
+                  try:
+
+                      url = direct_document_url(
+                          cik,
+                          accession,
+                          primary
+                      )
+
+                      entry["resolved_url"] = url
+
+                      if "/" in unquote(primary):
+                          entry["resolution"] = (
+                              "SAFE_NESTED_PATH"
+                          )
+                      else:
+                          entry["resolution"] = (
+                              "STANDARD_DOCUMENT_PATH"
+                          )
+
+                      return url
+
+                  except Exception as original_error:
+
+                      entry["original_path_error"] = str(
+                          original_error
+                      )
+
+                      try:
+
+                          url = index_fallback(
+                              cik, row
+                          )
+
+                          entry["resolved_url"] = url
+
+                          entry["resolution"] = (
+                              "OFFICIAL_INDEX_FALLBACK"
+                          )
+
+                          return url
+
+                      except Exception as fallback_error:
+
+                          entry["resolution"] = (
+                              "PATH_UNRESOLVED"
+                          )
+
+                          entry["error"] = str(
+                              fallback_error
+                          )
+
+                          raise RuntimeError(
+                              "SEC path resolution failed: "
+                              + str(fallback_error)
+                          )
+
+                  finally:
+
+                      PATH_LOG.append(entry)
+
+                      print(
+                          "SEC DOCUMENT PATH:",
+                          json.dumps(
+                              entry,
+                              ensure_ascii=False
+                          )
+                      )
+
+                      save_json(
+                          "capital-path-progress-v2071.json",
+                          {
+                              "version": VERSION,
+                              "path_resolutions": PATH_LOG,
+                              "cache_hits": CACHE_HITS,
+                              "live_document_downloads":
+                                  LIVE_DOCUMENT_DOWNLOADS
+                          }
+                      )
+
+              engine.fetch = cached_fetch
+
+              engine.filing_url = patched_filing_url
+
+          def finalize(engine, previous, path_tests, error):
+
+              diagnostic_path = Path(
+                  "capital-diagnostic-v2071.json"
+              )
+
+              if diagnostic_path.is_file():
+
+                  diagnostic = json.loads(
+                      diagnostic_path.read_text(
+                          encoding="utf-8"
+                      )
+                  )
+
+              else:
+
+                  diagnostic = {
+                      "version": VERSION,
+                      "test_passed": False,
+                      "capital_protection_ok": False,
+                      "final_verified_matches": 0
+                  }
+
+              base_tests = diagnostic.get(
+                  "self_tests_passed", 0
+              )
+
+              base_test_passed = (
+                  diagnostic.get("test_passed") is True
+              )
+
+              diagnostic.update({
+                  "version": VERSION,
+                  "previous_run_id": os.environ[
+                      "FAILED_RUN_ID"
+                  ],
+                  "previous_run_test_passed": previous.get(
+                      "test_passed"
+                  ),
+                  "previous_documents_preserved": 30,
+                  "previous_failed_symbols": sorted(
+                      EXPECTED_FAILED_SYMBOLS
+                  ),
+                  "previous_self_tests_passed": 242,
+                  "new_path_self_tests_passed": path_tests,
+                  "base_self_tests_passed": base_tests,
+                  "self_tests_passed": (
+                      base_tests + path_tests
+                  ),
+                  "cache_entries_validated": len(CACHE),
+                  "verified_document_cache_hits": CACHE_HITS,
+                  "new_live_document_downloads":
+                      LIVE_DOCUMENT_DOWNLOADS,
+                  "official_index_requests": INDEX_REQUESTS,
+                  "path_resolution_counts": dict(
+                      Counter(
+                          item["resolution"]
+                          for item in PATH_LOG
+                      )
+                  ),
+                  "unresolved_path_count": sum(
+                      item["resolution"] == "PATH_UNRESOLVED"
+                      for item in PATH_LOG
+                  ),
+                  "live_sec_requests_successful":
+                      engine.REQUESTS_SUCCESSFUL,
+                  "previous_document_cache_preserved": True,
+                  "base_test_passed": base_test_passed,
+                  "execution_error": str(error)
+                      if error else None
+              })
+
+              diagnostic["test_passed"] = (
+                  base_test_passed
+                  and error is None
+                  and diagnostic.get(
+                      "primary_document_coverage_count"
+                  ) == 6
+                  and diagnostic.get("sec_source_errors") == 0
+                  and diagnostic.get("unresolved_path_count") == 0
+                  and diagnostic.get("capital_protection_ok")
+                      is True
+                  and diagnostic.get("final_verified_matches") == 0
+                  and diagnostic.get("missing_is_not_zero")
+                      is True
+                  and diagnostic.get("new_documents_reviewed", 0)
+                      >= 32
+                  and base_tests == 242
+                  and path_tests == 21
+              )
+
+              save_json(
+                  "capital-diagnostic-v2071.json",
+                  diagnostic
+              )
+
+              report_path = Path(
+                  "capital-intelligence-v2071.json"
+              )
+
+              if report_path.is_file():
+
+                  report = json.loads(
+                      report_path.read_text(
+                          encoding="utf-8"
+                      )
+                  )
+
+                  report["summary"] = diagnostic
+
+                  report["document_path_resolutions"] = PATH_LOG
+
+                  save_json(
+                      "capital-intelligence-v2071.json",
+                      report
+                  )
+
+              save_json(
+                  "capital-path-report-v2071.json",
+                  {
+                      "version": VERSION,
+                      "path_resolutions": PATH_LOG,
+                      "cache_entries": [
+                          {
+                              "source_url": url,
+                              "sha256": entry["sha256"],
+                              "symbol": entry["symbol"],
+                              "accession": entry["accession"]
+                          }
+                          for url, entry in CACHE.items()
+                      ],
+                      "cache_hits": CACHE_HITS,
+                      "live_document_downloads":
+                          LIVE_DOCUMENT_DOWNLOADS,
+                      "official_index_requests":
+                          INDEX_REQUESTS
+                  }
+              )
+
+              memory_path = Path(
+                  "capital-memory-v2071.json"
+              )
+
+              if memory_path.is_file():
+
+                  memory = json.loads(
+                      memory_path.read_text(
+                          encoding="utf-8"
+                      )
+                  )
+
+                  memory["path_recovery"] = {
+                      "previous_run_id": os.environ[
+                          "FAILED_RUN_ID"
+                      ],
+                      "cache_hits": CACHE_HITS,
+                      "path_resolutions": PATH_LOG
+                  }
+
+                  save_json(
+                      "capital-memory-v2071.json",
+                      memory
+                  )
+
+              manifest_path = Path(
+                  "capital-source-manifest-v2071.json"
+              )
+
+              if manifest_path.is_file():
+
+                  manifest = json.loads(
+                      manifest_path.read_text(
+                          encoding="utf-8"
+                      )
+                  )
+
+                  manifest["previous_run_id"] = os.environ[
+                      "FAILED_RUN_ID"
+                  ]
+
+                  manifest["previous_cache_hashes"] = {
+                      url: entry["sha256"]
+                      for url, entry in CACHE.items()
+                  }
+
+                  manifest["path_resolutions"] = PATH_LOG
+
+                  save_json(
+                      "capital-source-manifest-v2071.json",
+                      manifest
+                  )
+
+              print("=" * 70)
+              print("FINAL V2.0.7.1 COMPACT DIAGNOSTIC")
+              print(json.dumps(diagnostic, indent=2))
+              print("=" * 70)
+
+              require(
+                  diagnostic["test_passed"],
+                  "V2.0.7.1 PATH OR COVERAGE REVIEW REQUIRED"
+              )
+
+              print("V2.0.7.1 PATH INTELLIGENCE TEST PASSED")
+              print("PREVIOUS DOCUMENT CACHE PRESERVED")
+              print("SEC DOCUMENT PATH COVERAGE PASSED")
+              print("NO UNVERIFIED CAPITAL PROMOTION")
+              print("NO AUTOMATIC SHARE ADJUSTMENTS")
+
+          def main():
+
+              print(VERSION)
+
+              previous = prepare_cache()
+
+              path_tests = path_self_tests()
+
+              engine = import_previous_engine()
+
+              install_path_engine(engine)
+
+              error = None
+
+              try:
+
+                  engine.main()
+
+              except Exception as exception:
+
+                  error = exception
+
+                  print(
+                      "BASE ENGINE REVIEW REQUIRED:",
+                      str(exception)
+                  )
+
+              finalize(
+                  engine,
+                  previous,
+                  path_tests,
+                  error
+              )
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Run Capital Intelligence V2.0.7.1
+        env:
+          FAILED_RUN_ID: ${{ inputs.failed_run_id }}
+          INHERITED_RUN_ID: ${{ inputs.inherited_run_id }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+        run: |
+          python -u capital-engine-v2071.py
+
+      - name: Validate V2.0.7.1 results
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "capital-diagnostic-v2071.json",
+              encoding="utf-8"
+          ) as f:
+              data = json.load(f)
+
+          assert data["test_passed"] is True
+          assert data["capital_protection_ok"] is True
+          assert data["self_tests_passed"] == 263
+          assert data["previous_documents_preserved"] == 30
+          assert data["previous_document_cache_preserved"] is True
+          assert data["primary_document_coverage_count"] == 6
+          assert data["new_documents_reviewed"] >= 32
+          assert data["sec_source_errors"] == 0
+          assert data["unresolved_path_count"] == 0
+          assert data["new_document_hashes_verified"] is True
+          assert data["inherited_memory_preserved"] is True
+          assert data["canonical_timeline_preserved"] is True
+          assert data["recovered_targets_preserved"] == 6
+          assert data["market_cap_limit_usd"] == 5000000
+          assert data["short_minimum"] == 0
+          assert data["short_maximum"] == 10000
+          assert data["missing_is_not_zero"] is True
+          assert data["final_verified_matches"] == 0
+          assert data["reverse_split_verified"] is False
+          assert data["share_issuance_verified"] is False
+          assert data["automatic_split_adjustment_applied"] is False
+          assert data["automatic_issuance_adjustment_applied"] is False
+          assert data["market_cap_independently_verified"] is False
+          assert data["live_short_discovery_completed"] is False
+
+          print("V2.0.7.1 FINAL VALIDATION PASSED")
+          PY
+
+      - name: Upload V2.0.7.1 reports and memory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v2071-report
+          retention-days: 90
+          if-no-files-found: error
+          path: |
+            capital-engine-v2071.py
+            capital-engine-v2071-base.py
+            capital-intelligence-v2071.json
+            capital-diagnostic-v2071.json
+            capital-memory-v2071.json
+            capital-source-manifest-v2071.json
+            capital-progress-v2071.json
+            capital-path-progress-v2071.json
+            capital-path-report-v2071.json
+            sec-documents-v2071/
+            previous-v207/
+            inherited-v206/
