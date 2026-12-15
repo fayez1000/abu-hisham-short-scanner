@@ -1,0 +1,1181 @@
+name: Abu Hisham Capital Intelligence V2.1.7
+
+on:
+  workflow_dispatch:
+    inputs:
+      inherited_run_id:
+        description: Successful V2.1.6 Run ID
+        required: true
+        default: "49612544758"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v217
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence-v217:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download V2.1.6 evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v216-report
+          path: inherited-v216
+          run-id: ${{ inputs.inherited_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install beautifulsoup4==4.13.4
+
+      - name: Build Post-Baseline Verification Engine
+        run: |
+          cat > capital-engine-v217.py <<'PYTHON'
+          import json
+          import re
+          import hashlib
+          import os
+          from pathlib import Path
+          from datetime import datetime, timezone, date
+          from urllib.parse import urlparse
+          from collections import Counter, defaultdict
+          from bs4 import BeautifulSoup
+
+          VERSION = "POST-BASELINE-CAPITAL-VERIFICATION-V2.1.7"
+
+          ROOT = Path("inherited-v216")
+          MAX_MARKET_CAP = 5_000_000
+          MIN_SHORT = 0
+          MAX_SHORT = 10_000
+          MAX_SHARE_AGE = 45
+
+          TARGETS = {
+              "CHGA", "DBGI", "DRMA",
+              "JTAI", "NXL", "TRNR"
+          }
+
+          PRIORITY_RELATIONS = {
+              "POST_BASELINE_CANDIDATE",
+              "AFTER_BASELINE_BOUNDARY",
+              "OPEN_INTERVAL_REVIEW",
+              "SAME_DATE_ORDER_UNRESOLVED"
+          }
+
+          EXPECTED_RELATIONS = {
+              "POST_BASELINE_CANDIDATE": 7,
+              "AFTER_BASELINE_BOUNDARY": 8,
+              "OPEN_INTERVAL_REVIEW": 11,
+              "SAME_DATE_ORDER_UNRESOLVED": 3
+          }
+
+          def normalize(value):
+              return re.sub(
+                  r"\s+", " ", str(value or "")
+              ).strip()
+
+          def digest(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def load(path):
+              return json.loads(
+                  path.read_text(encoding="utf-8")
+              )
+
+          def save(name, value):
+              path = Path(name)
+              temp = path.with_suffix(".tmp")
+              temp.write_text(
+                  json.dumps(
+                      value,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False
+                  ),
+                  encoding="utf-8"
+              )
+              temp.replace(path)
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def locate(name):
+              matches = list(ROOT.rglob(name))
+              require(
+                  len(matches) == 1,
+                  f"Expected one {name}, found {len(matches)}"
+              )
+              return matches[0]
+
+          def valid_date(value):
+              try:
+                  return date.fromisoformat(str(value))
+              except (ValueError, TypeError):
+                  return None
+
+          def valid_shares(value):
+              return (
+                  type(value) is int and value > 0
+              )
+
+          def valid_short(value):
+              return (
+                  type(value) is int
+                  and MIN_SHORT <= value <= MAX_SHORT
+              )
+
+          def valid_cap(value):
+              return (
+                  type(value) in (int, float)
+                  and 0 < value < MAX_MARKET_CAP
+              )
+
+          def official_url(value):
+              try:
+                  p = urlparse(str(value))
+                  return (
+                      p.scheme == "https"
+                      and p.netloc.lower() == "www.sec.gov"
+                      and p.path.startswith(
+                          "/Archives/edgar/data/"
+                      )
+                      and not p.query
+                      and not p.fragment
+                      and ".." not in p.path
+                      and "%" not in p.path
+                  )
+              except Exception:
+                  return False
+
+          def walk(value, path=()):
+              if isinstance(value, dict):
+                  yield path, value
+                  for key, item in value.items():
+                      yield from walk(item, path + (str(key),))
+              elif isinstance(value, list):
+                  for i, item in enumerate(value):
+                      yield from walk(item, path + (str(i),))
+
+          def event_relation(record):
+              for key in (
+                  "baseline_relation",
+                  "date_relation",
+                  "event_relation"
+              ):
+                  value = record.get(key)
+                  if isinstance(value, str):
+                      return value
+              return None
+
+          def evidence_text(record):
+              for key in (
+                  "original_evidence",
+                  "evidence",
+                  "text",
+                  "context",
+                  "block_text",
+                  "matched_text"
+              ):
+                  value = record.get(key)
+                  if isinstance(value, str) and value.strip():
+                      return normalize(value)
+              return ""
+
+          def extract_event_lists(data):
+              found = []
+
+              def visit(value, path=()):
+                  if isinstance(value, list):
+                      if value and all(
+                          isinstance(x, dict) for x in value
+                      ):
+                          rows = [
+                              x for x in value
+                              if event_relation(x)
+                              and evidence_text(x)
+                          ]
+                          if rows:
+                              found.append((path, rows))
+
+                      for i, item in enumerate(value):
+                          visit(item, path + (str(i),))
+
+                  elif isinstance(value, dict):
+                      for key, item in value.items():
+                          visit(item, path + (str(key),))
+
+              visit(data)
+              return found
+
+          def classify_instrument(text):
+              text = text.lower()
+
+              if re.search(
+                  r"pre[- ]?funded warrants?", text
+              ):
+                  return "PREFUNDED_WARRANT"
+
+              if re.search(
+                  r"\b(?:stock )?options?\s+to\s+"
+                  r"(?:purchase|acquire)", text
+              ):
+                  return "STOCK_OPTION"
+
+              if re.search(
+                  r"\bwarrants?\b", text
+              ):
+                  return "WARRANT_CONTEXT"
+
+              if re.search(
+                  r"reverse\s+(?:stock\s+)?split", text
+              ):
+                  return "REVERSE_SPLIT"
+
+              if re.search(
+                  r"preferred (?:stock|shares)", text
+              ):
+                  return "PREFERRED_STOCK_CONTEXT"
+
+              if re.search(
+                  r"common stock|common shares|ordinary shares",
+                  text
+              ):
+                  return "COMMON_STOCK_CONTEXT"
+
+              return "INSTRUMENT_UNRESOLVED"
+
+          def execution_status(text):
+              text = text.lower()
+
+              future = bool(re.search(
+                  r"\b(?:will|would|may|might|could|"
+                  r"expects? to|intends? to|"
+                  r"subject to|proposed|"
+                  r"to be issued|to be sold)\b",
+                  text
+              ))
+
+              negative = bool(re.search(
+                  r"\b(?:not issued|not sold|"
+                  r"no shares were issued|"
+                  r"has not issued|did not issue)\b",
+                  text
+              ))
+
+              completed = bool(re.search(
+                  r"\b(?:issued|sold|completed|"
+                  r"effected|became effective|"
+                  r"closed the offering)\b",
+                  text
+              ))
+
+              if negative:
+                  return "NEGATED_OR_MIXED_REVIEW"
+
+              if future and completed:
+                  return "MIXED_EXECUTION_LANGUAGE"
+
+              if future:
+                  return "FUTURE_OR_CONDITIONAL"
+
+              if completed:
+                  return "COMPLETED_LANGUAGE_CANDIDATE"
+
+              return "EXECUTION_UNRESOLVED"
+
+          def split_ratios(text):
+              results = []
+
+              for match in re.finditer(
+                  r"\b(\d+)\s*"
+                  r"(?:-for-| for |:|-to-| to )"
+                  r"\s*(\d+)\b",
+                  text,
+                  flags=re.I
+              ):
+                  left = int(match.group(1))
+                  right = int(match.group(2))
+
+                  tail = text[match.end():match.end()+12]
+
+                  if re.match(
+                      r"\s*(?:a\.?m\.?|p\.?m\.?)",
+                      tail,
+                      re.I
+                  ):
+                      continue
+
+                  context = text[
+                      max(0, match.start()-100):
+                      match.end()+100
+                  ]
+
+                  if not re.search(
+                      r"reverse\s+(?:stock\s+)?split",
+                      context,
+                      re.I
+                  ):
+                      continue
+
+                  if left == 1 and right > 1:
+                      results.append(f"1:{right}")
+
+              return sorted(set(results))
+
+          def extract_quantities(text):
+              results = []
+
+              for match in re.finditer(
+                  r"\b([\d,]+)\s+"
+                  r"(?:shares of (?:its |our |the )?"
+                  r"common stock|common shares|"
+                  r"ordinary shares)\b",
+                  text,
+                  re.I
+              ):
+                  try:
+                      value = int(
+                          match.group(1).replace(",", "")
+                      )
+                      if valid_shares(value):
+                          results.append(value)
+                  except ValueError:
+                      pass
+
+              return sorted(set(results))
+
+          def source_anchor(record, raw_index):
+              expected = record.get("document_sha256")
+              text = evidence_text(record)
+
+              if not official_url(record.get("source_url")):
+                  return "OFFICIAL_SOURCE_REVIEW_REQUIRED"
+
+              if not expected or expected not in raw_index:
+                  return "RAW_DOCUMENT_NOT_LOCATED"
+
+              if not text:
+                  return "EVIDENCE_TEXT_MISSING"
+
+              raw = raw_index[expected].read_bytes()
+
+              if digest(raw) != expected:
+                  return "DOCUMENT_HASH_MISMATCH"
+
+              soup = BeautifulSoup(raw, "html.parser")
+
+              for tag in soup(
+                  ["script", "style", "noscript"]
+              ):
+                  tag.decompose()
+
+              source = normalize(
+                  soup.get_text(" ", strip=True)
+              )
+
+              if text.casefold() in source.casefold():
+                  return "SOURCE_TEXT_ANCHORED"
+
+              return "SOURCE_TEXT_REVIEW_REQUIRED"
+
+          def review_event(record, raw_index):
+              text = evidence_text(record)
+              instrument = classify_instrument(text)
+              execution = execution_status(text)
+              relation = event_relation(record)
+              anchor = source_anchor(record, raw_index)
+
+              ratios = split_ratios(text)
+              quantities = extract_quantities(text)
+
+              if record.get("form") == "EFFECT":
+                  status = "REGISTRATION_NOT_EXECUTION"
+
+              elif instrument in {
+                  "PREFUNDED_WARRANT",
+                  "STOCK_OPTION",
+                  "WARRANT_CONTEXT",
+                  "PREFERRED_STOCK_CONTEXT"
+              }:
+                  status = "INSTRUMENT_SCOPE_REVIEW"
+
+              elif execution != "COMPLETED_LANGUAGE_CANDIDATE":
+                  status = "EXECUTION_REVIEW_REQUIRED"
+
+              elif anchor != "SOURCE_TEXT_ANCHORED":
+                  status = "SOURCE_ANCHOR_REVIEW_REQUIRED"
+
+              elif relation != "POST_BASELINE_CANDIDATE":
+                  status = "EVENT_DATE_REVIEW_REQUIRED"
+
+              elif instrument == "REVERSE_SPLIT":
+                  status = (
+                      "SPLIT_CANDIDATE_REVIEW"
+                      if len(ratios) == 1
+                      else "SPLIT_RATIO_REVIEW_REQUIRED"
+                  )
+
+              elif instrument == "COMMON_STOCK_CONTEXT":
+                  status = (
+                      "ISSUANCE_CANDIDATE_REVIEW"
+                      if len(quantities) == 1
+                      else "QUANTITY_REVIEW_REQUIRED"
+                  )
+
+              else:
+                  status = "TRANSACTION_REVIEW_REQUIRED"
+
+              return {
+                  "symbol": record.get("symbol"),
+                  "accession": record.get("accession"),
+                  "source_url": record.get("source_url"),
+                  "document_sha256": record.get(
+                      "document_sha256"
+                  ),
+                  "baseline_relation": relation,
+                  "instrument_type": instrument,
+                  "execution_status": execution,
+                  "source_anchor": anchor,
+                  "ratio_candidates": ratios,
+                  "quantity_candidates": quantities,
+                  "review_status": status,
+                  "original_record": record,
+                  "original_evidence": text,
+                  "event_date_verified": False,
+                  "execution_verified": False,
+                  "security_class_verified": False,
+                  "capital_adjustment_applied": False,
+                  "verified": False
+              }
+
+          def fingerprint(record):
+              payload = [
+                  record.get("symbol"),
+                  record.get("accession"),
+                  record.get("document_sha256"),
+                  event_relation(record),
+                  evidence_text(record).casefold()
+              ]
+
+              return digest(
+                  json.dumps(payload).encode()
+              )
+
+          def text_share_candidates(symbol, text):
+              candidates = []
+
+              patterns = [
+                  r"\bas of\s+"
+                  r"([A-Za-z]+\s+\d{1,2},?\s+\d{4})"
+                  r".{0,120}?"
+                  r"([\d,]+)\s+shares of "
+                  r"(?:its |our |the )?common stock"
+                  r".{0,60}?\boutstanding\b",
+
+                  r"\bas of\s+"
+                  r"([A-Za-z]+\s+\d{1,2},?\s+\d{4})"
+                  r".{0,120}?"
+                  r"([\d,]+)\s+"
+                  r"(?:common shares|ordinary shares)"
+                  r".{0,60}?\boutstanding\b"
+              ]
+
+              for pattern in patterns:
+                  for match in re.finditer(
+                      pattern, text, re.I
+                  ):
+                      parsed = None
+
+                      for fmt in (
+                          "%B %d, %Y",
+                          "%B %d %Y",
+                          "%b %d, %Y",
+                          "%b %d %Y"
+                      ):
+                          try:
+                              parsed = datetime.strptime(
+                                  match.group(1), fmt
+                              ).date()
+                              break
+                          except ValueError:
+                              pass
+
+                      try:
+                          shares = int(
+                              match.group(2).replace(",", "")
+                          )
+                      except ValueError:
+                          continue
+
+                      if not parsed or not valid_shares(shares):
+                          continue
+
+                      age = (
+                          datetime.now(timezone.utc).date()
+                          - parsed
+                      ).days
+
+                      if age < 0:
+                          continue
+
+                      candidates.append({
+                          "symbol": symbol,
+                          "shares_candidate": shares,
+                          "shares_date": parsed.isoformat(),
+                          "age_days": age,
+                          "freshness_candidate": (
+                              age <= MAX_SHARE_AGE
+                          ),
+                          "evidence": match.group(0),
+                          "source_type": "SEC_TEXT_CANDIDATE",
+                          "security_class_verified": False,
+                          "verified": False
+                      })
+
+              return candidates
+
+          def self_tests():
+              tests = [
+                  ("Positive shares", valid_shares(100)),
+                  ("Zero shares rejected", not valid_shares(0)),
+                  ("Missing shares rejected", not valid_shares(None)),
+                  ("Boolean shares rejected", not valid_shares(True)),
+                  ("Zero short accepted", valid_short(0)),
+                  ("Maximum short accepted", valid_short(10000)),
+                  ("Excess short rejected", not valid_short(10001)),
+                  ("Missing short rejected", not valid_short(None)),
+                  ("Boolean short rejected", not valid_short(False)),
+                  ("Cap below limit", valid_cap(4999999)),
+                  ("Exact cap rejected", not valid_cap(5000000)),
+                  ("Missing cap rejected", not valid_cap(None)),
+                  ("Official URL", official_url(
+                      "https://www.sec.gov/Archives/edgar/data/1/a.htm"
+                  )),
+                  ("Fake SEC rejected", not official_url(
+                      "https://sec.gov.fake.com/Archives/edgar/data/1/a.htm"
+                  )),
+                  ("Insecure URL rejected", not official_url(
+                      "http://www.sec.gov/Archives/edgar/data/1/a.htm"
+                  )),
+                  ("Traversal rejected", not official_url(
+                      "https://www.sec.gov/Archives/edgar/data/../a.htm"
+                  )),
+                  ("Prefunded separation", classify_instrument(
+                      "pre-funded warrants for common stock"
+                  ) == "PREFUNDED_WARRANT"),
+                  ("Options separation", classify_instrument(
+                      "options to purchase common stock"
+                  ) == "STOCK_OPTION"),
+                  ("Warrant separation", classify_instrument(
+                      "warrants for common stock"
+                  ) == "WARRANT_CONTEXT"),
+                  ("Split detection", classify_instrument(
+                      "reverse stock split"
+                  ) == "REVERSE_SPLIT"),
+                  ("Common stock context", classify_instrument(
+                      "common stock"
+                  ) == "COMMON_STOCK_CONTEXT"),
+                  ("Preferred context", classify_instrument(
+                      "preferred stock"
+                  ) == "PREFERRED_STOCK_CONTEXT"),
+                  ("Future issuance", execution_status(
+                      "will issue shares"
+                  ) == "FUTURE_OR_CONDITIONAL"),
+                  ("Negation protection", execution_status(
+                      "no shares were issued"
+                  ) == "NEGATED_OR_MIXED_REVIEW"),
+                  ("Completed candidate", execution_status(
+                      "issued common shares"
+                  ) == "COMPLETED_LANGUAGE_CANDIDATE"),
+                  ("Mixed language", execution_status(
+                      "issued shares and may issue more"
+                  ) == "MIXED_EXECUTION_LANGUAGE"),
+                  ("Split ratio", split_ratios(
+                      "effected a 1-for-20 reverse stock split"
+                  ) == ["1:20"]),
+                  ("Clock rejected", split_ratios(
+                      "reverse stock split effective at 12:01 a.m."
+                  ) == []),
+                  ("One share quantity", extract_quantities(
+                      "issued 87,301 shares of common stock"
+                  ) == [87301]),
+                  ("Multiple quantities", extract_quantities(
+                      "issued 100 common shares and 200 common shares"
+                  ) == [100, 200]),
+                  ("No quantity invention", extract_quantities(
+                      "issued common shares"
+                  ) == []),
+                  ("Relation extraction", event_relation({
+                      "baseline_relation": "POST_BASELINE_CANDIDATE"
+                  }) == "POST_BASELINE_CANDIDATE"),
+                  ("Evidence extraction", evidence_text({
+                      "evidence": "issued 100 common shares"
+                  }) == "issued 100 common shares"),
+                  ("Valid date", valid_date("2026-11-10") is not None),
+                  ("Invalid date", valid_date("2026-02-30") is None),
+                  ("Missing source blocked", source_anchor(
+                      {"evidence": "test"}, {}
+                  ) == "OFFICIAL_SOURCE_REVIEW_REQUIRED"),
+                  ("Missing text remains empty", evidence_text({}) == ""),
+                  ("Expected priority records", sum(
+                      EXPECTED_RELATIONS.values()
+                  ) == 29),
+                  ("Target count", len(TARGETS) == 6),
+                  ("Text snapshot extraction", len(
+                      text_share_candidates(
+                          "TEST",
+                          "As of November 10, 2025, "
+                          "there were 100 shares of common stock outstanding."
+                      )
+                  ) == 1)
+              ]
+
+              for index, (name, passed) in enumerate(tests, 1):
+                  require(passed, f"Self-test failed: {name}")
+                  print(f"PASS {index:02d}: {name}")
+
+              return len(tests)
+
+          def main():
+              new_tests = self_tests()
+
+              report_path = locate(
+                  "capital-intelligence-v216.json"
+              )
+
+              diagnostic_path = locate(
+                  "capital-diagnostic-v216.json"
+              )
+
+              compact_path = locate(
+                  "capital-compact-evidence-v216.json"
+              )
+
+              memory_path = locate(
+                  "capital-memory-v216.json"
+              )
+
+              manifest_path = locate(
+                  "capital-source-manifest-v216.json"
+              )
+
+              inputs = {
+                  "report": report_path,
+                  "diagnostic": diagnostic_path,
+                  "compact": compact_path,
+                  "memory": memory_path,
+                  "manifest": manifest_path
+              }
+
+              inherited_hashes = {
+                  key: digest(path.read_bytes())
+                  for key, path in inputs.items()
+              }
+
+              report = load(report_path)
+              diagnostic = load(diagnostic_path)
+              compact = load(compact_path)
+              memory = load(memory_path)
+              manifest = load(manifest_path)
+
+              require(
+                  diagnostic.get("self_tests_passed") == 655,
+                  "Unexpected inherited test count"
+              )
+
+              require(
+                  diagnostic.get("test_passed") is True,
+                  "Inherited engine did not pass"
+              )
+
+              require(
+                  diagnostic.get("capital_protection_ok") is True,
+                  "Inherited protection failed"
+              )
+
+              require(
+                  diagnostic.get("final_verified_matches") == 0,
+                  "Unexpected inherited verified matches"
+              )
+
+              require(
+                  diagnostic.get("missing_is_not_zero") is True,
+                  "Missing-data protection unavailable"
+              )
+
+              require(
+                  diagnostic.get("market_cap_limit_usd")
+                  == MAX_MARKET_CAP,
+                  "Market cap limit mismatch"
+              )
+
+              require(
+                  diagnostic.get("short_minimum") == MIN_SHORT
+                  and diagnostic.get("short_maximum") == MAX_SHORT,
+                  "Short filter mismatch"
+              )
+
+              raw_index = {}
+
+              for path in ROOT.rglob("*"):
+                  if not path.is_file():
+                      continue
+
+                  if path.suffix.lower() not in {
+                      ".html", ".htm", ".xml"
+                  }:
+                      continue
+
+                  name_hash = path.name.split(".")[0]
+
+                  if not re.fullmatch(
+                      r"[a-f0-9]{64}", name_hash
+                  ):
+                      continue
+
+                  require(
+                      digest(path.read_bytes()) == name_hash,
+                      f"Document hash mismatch: {path}"
+                  )
+
+                  raw_index[name_hash] = path
+
+              require(
+                  len(raw_index) >= 64,
+                  "Inherited document coverage incomplete"
+              )
+
+              schema_inventory = []
+              event_sources = []
+
+              json_paths = [
+                  path for path in ROOT.rglob("*.json")
+                  if path.name.endswith("-v216.json")
+              ]
+
+              for path in json_paths:
+                  data = load(path)
+
+                  schema_inventory.append({
+                      "file": str(path),
+                      "top_level_keys": (
+                          list(data.keys())
+                          if isinstance(data, dict)
+                          else []
+                      )
+                  })
+
+                  for location, rows in extract_event_lists(data):
+                      event_sources.append({
+                          "file": str(path),
+                          "location": list(location),
+                          "records": rows
+                      })
+
+              save(
+                  "capital-schema-audit-v217.json",
+                  schema_inventory
+              )
+
+              expected = diagnostic.get(
+                  "live_event_relation_counts", {}
+              )
+
+              matching_sources = []
+
+              for source in event_sources:
+                  counts = dict(Counter(
+                      event_relation(row)
+                      for row in source["records"]
+                  ))
+
+                  if (
+                      len(source["records"]) == 1177
+                      and counts == expected
+                  ):
+                      matching_sources.append(source)
+
+              if matching_sources:
+                  records = matching_sources[0]["records"]
+
+              else:
+                  combined = {}
+
+                  for source in event_sources:
+                      for record in source["records"]:
+                          path_text = "/".join(
+                              source["location"]
+                          ).lower()
+
+                          if not (
+                              "live" in path_text
+                              or "live" in source["file"].lower()
+                          ):
+                              continue
+
+                          combined[fingerprint(record)] = record
+
+                  records = list(combined.values())
+
+              discovered_counts = dict(Counter(
+                  event_relation(record)
+                  for record in records
+              ))
+
+              save(
+                  "capital-discovery-v217.json",
+                  {
+                      "expected_counts": expected,
+                      "discovered_counts": discovered_counts,
+                      "records_discovered": len(records),
+                      "matching_sources": [
+                          {
+                              "file": source["file"],
+                              "location": source["location"]
+                          }
+                          for source in matching_sources
+                      ],
+                      "available_event_lists": [
+                          {
+                              "file": source["file"],
+                              "location": source["location"],
+                              "records": len(source["records"])
+                          }
+                          for source in event_sources
+                      ]
+                  }
+              )
+
+              require(
+                  len(records) == 1177
+                  and discovered_counts == expected,
+                  "Live evidence schema requires review. "
+                  "Inspect capital-discovery-v217.json"
+              )
+
+              priority = [
+                  record for record in records
+                  if event_relation(record)
+                  in PRIORITY_RELATIONS
+              ]
+
+              priority_counts = dict(Counter(
+                  event_relation(record)
+                  for record in priority
+              ))
+
+              require(
+                  priority_counts == EXPECTED_RELATIONS,
+                  "Priority evidence counts mismatch"
+              )
+
+              reviews = [
+                  review_event(record, raw_index)
+                  for record in priority
+              ]
+
+              groups = defaultdict(list)
+
+              for record in priority:
+                  groups[fingerprint(record)].append(record)
+
+              duplicates = [
+                  {
+                      "fingerprint": key,
+                      "records": value,
+                      "record_count": len(value),
+                      "automatic_merge": False,
+                      "verified": False
+                  }
+                  for key, value in groups.items()
+                  if len(value) > 1
+              ]
+
+              share_recovery = []
+
+              for symbol in ("CHGA", "JTAI"):
+                  candidates = []
+                  reviewed_hashes = set()
+
+                  for _, item in walk(report):
+                      if item.get("symbol") != symbol:
+                          continue
+
+                      source_url = item.get("source_url")
+                      sha = item.get("document_sha256")
+
+                      if not official_url(source_url):
+                          continue
+
+                      if sha not in raw_index:
+                          continue
+
+                      if sha in reviewed_hashes:
+                          continue
+
+                      reviewed_hashes.add(sha)
+
+                      raw = raw_index[sha].read_bytes()
+                      soup = BeautifulSoup(raw, "html.parser")
+
+                      for tag in soup(
+                          ["script", "style", "noscript"]
+                      ):
+                          tag.decompose()
+
+                      text = normalize(
+                          soup.get_text(" ", strip=True)
+                      )
+
+                      for candidate in text_share_candidates(
+                          symbol, text
+                      ):
+                          candidate["source_url"] = source_url
+                          candidate["document_sha256"] = sha
+                          candidates.append(candidate)
+
+                  share_recovery.append({
+                      "symbol": symbol,
+                      "documents_reviewed": len(reviewed_hashes),
+                      "candidate_count": len(candidates),
+                      "candidates": candidates,
+                      "status": (
+                          "TEXT_SHARE_CANDIDATES_FOUND"
+                          if candidates
+                          else "SHARE_RECOVERY_UNRESOLVED"
+                      ),
+                      "selected_shares": None,
+                      "verified": False
+                  })
+
+              require(
+                  all(
+                      digest(path.read_bytes())
+                      == inherited_hashes[key]
+                      for key, path in inputs.items()
+                  ),
+                  "Inherited files changed"
+              )
+
+              require(
+                  all(
+                      row["verified"] is False
+                      and row["capital_adjustment_applied"] is False
+                      for row in reviews
+                  ),
+                  "Unsafe event promotion"
+              )
+
+              resolution = {
+                  "version": VERSION,
+                  "priority_event_reviews": reviews,
+                  "possible_duplicate_groups": duplicates,
+                  "share_recovery_reviews": share_recovery,
+                  "inherited_latest_share_reviews": compact.get(
+                      "latest_share_reviews"
+                  ),
+                  "all_live_event_records": records
+              }
+
+              summary = {
+                  **diagnostic,
+                  "version": VERSION,
+                  "checked_at": datetime.now(
+                      timezone.utc
+                  ).isoformat(),
+                  "inherited_run_id": os.environ.get(
+                      "INHERITED_RUN_ID"
+                  ),
+                  "inherited_self_tests_passed": 655,
+                  "new_self_tests_passed": new_tests,
+                  "self_tests_passed": 655 + new_tests,
+                  "total_self_tests_passed": 655 + new_tests,
+                  "live_event_records_recovered": len(records),
+                  "priority_event_records_reviewed": len(reviews),
+                  "priority_relation_counts": priority_counts,
+                  "review_status_counts": dict(Counter(
+                      row["review_status"] for row in reviews
+                  )),
+                  "source_anchor_counts": dict(Counter(
+                      row["source_anchor"] for row in reviews
+                  )),
+                  "raw_document_hashes_checked": len(raw_index),
+                  "possible_priority_duplicate_groups": len(
+                      duplicates
+                  ),
+                  "share_recovery_targets": 2,
+                  "share_recovery_candidate_counts": {
+                      row["symbol"]: row["candidate_count"]
+                      for row in share_recovery
+                  },
+                  "inherited_source_hashes": inherited_hashes,
+                  "inherited_files_unchanged": True,
+                  "previous_versions_preserved": True,
+                  "inherited_memory_preserved": True,
+                  "bounded_priority_review_completed": True,
+                  "post_baseline_coverage_verified": False,
+                  "financial_evidence_adjudication_completed": False,
+                  "capital_reconciliation_completed": False,
+                  "common_stock_verified": False,
+                  "share_recovery_verified": False,
+                  "reverse_split_verified": False,
+                  "share_issuance_verified": False,
+                  "automatic_split_adjustment_applied": False,
+                  "automatic_issuance_adjustment_applied": False,
+                  "market_data_refreshed": False,
+                  "independent_market_source_connected": False,
+                  "market_cap_independently_verified": False,
+                  "live_short_discovery_completed": False,
+                  "new_live_document_downloads": 0,
+                  "missing_is_not_zero": True,
+                  "market_cap_limit_usd": MAX_MARKET_CAP,
+                  "short_minimum": MIN_SHORT,
+                  "short_maximum": MAX_SHORT,
+                  "final_verified_matches": 0,
+                  "capital_protection_ok": True,
+                  "test_passed": True
+              }
+
+              save(
+                  "capital-intelligence-v217.json",
+                  {
+                      **report,
+                      "summary": summary,
+                      "post_baseline_resolution_v217": resolution
+                  }
+              )
+
+              save(
+                  "capital-diagnostic-v217.json",
+                  summary
+              )
+
+              save(
+                  "capital-memory-v217.json",
+                  {
+                      "version": VERSION,
+                      "inherited_memory": memory,
+                      "post_baseline_resolution": resolution
+                  }
+              )
+
+              save(
+                  "capital-source-manifest-v217.json",
+                  {
+                      "version": VERSION,
+                      "inherited_manifest": manifest,
+                      "inherited_source_hashes": inherited_hashes,
+                      "reviewed_document_hashes": sorted(raw_index),
+                      "new_external_sources": []
+                  }
+              )
+
+              save(
+                  "capital-compact-evidence-v217.json",
+                  {
+                      "version": VERSION,
+                      "priority_event_reviews": reviews,
+                      "share_recovery_reviews": share_recovery,
+                      "possible_duplicate_groups": duplicates
+                  }
+              )
+
+              save(
+                  "capital-progress-v217.json",
+                  summary
+              )
+
+              print("=" * 70)
+              print(json.dumps(summary, indent=2))
+              print("=" * 70)
+              print("V2.1.7 PRIORITY EVIDENCE REVIEW PASSED")
+              print("NO AUTOMATIC CAPITAL ADJUSTMENTS")
+              print("NO UNVERIFIED MATCH PROMOTION")
+
+          if __name__ == "__main__":
+              main()
+          PYTHON
+
+      - name: Run Capital Intelligence V2.1.7
+        env:
+          INHERITED_RUN_ID: ${{ inputs.inherited_run_id }}
+        run: python -u capital-engine-v217.py
+
+      - name: Validate V2.1.7 results
+        run: |
+          python - <<'PYTHON'
+          import json
+
+          with open("capital-diagnostic-v217.json") as f:
+              d = json.load(f)
+
+          assert d["new_self_tests_passed"] == 40
+          assert d["self_tests_passed"] == 695
+          assert d["live_event_records_recovered"] == 1177
+          assert d["priority_event_records_reviewed"] == 29
+          assert d["share_recovery_targets"] == 2
+          assert d["inherited_files_unchanged"] is True
+          assert d["capital_protection_ok"] is True
+          assert d["missing_is_not_zero"] is True
+          assert d["final_verified_matches"] == 0
+          assert d["automatic_split_adjustment_applied"] is False
+          assert d["automatic_issuance_adjustment_applied"] is False
+          assert d["test_passed"] is True
+
+          print("V2.1.7 VALIDATION PASSED")
+          PYTHON
+
+      - name: Show Post-Baseline Review Results
+        run: |
+          python - <<'PYTHON'
+          import json
+
+          with open("capital-compact-evidence-v217.json") as f:
+              data = json.load(f)
+
+          for key in (
+              "priority_event_reviews",
+              "share_recovery_reviews",
+              "possible_duplicate_groups"
+          ):
+              print("=" * 70)
+              print(key.upper())
+              print(json.dumps(data.get(key), indent=2))
+
+          print("POST-BASELINE EVIDENCE READY FOR REVIEW")
+          PYTHON
+
+      - name: Upload compact evidence
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-compact-evidence-v217
+          path: |
+            capital-compact-evidence-v217.json
+            capital-diagnostic-v217.json
+            capital-discovery-v217.json
+          retention-days: 90
+
+      - name: Upload V2.1.7 full report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v217-report
+          path: |
+            capital-engine-v217.py
+            capital-*-v217.json
+            inherited-v216/
+          retention-days: 90
