@@ -1,0 +1,673 @@
+name: Abu Hisham Capital Intelligence V2.0.3
+
+on:
+  workflow_dispatch:
+    inputs:
+      inherited_run_id:
+        description: "Successful V2.0.2 Run ID"
+        required: true
+        default: "49501684704"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v203
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download V2.0.2 report and memory
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v202-report
+          run-id: ${{ inputs.inherited_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: inherited-v202
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Capital Intelligence V2.0.3
+        shell: bash
+        run: |
+          cat > capital-engine-v203.py <<'PY'
+          import json
+          import hashlib
+          import os
+          from pathlib import Path
+          from datetime import datetime, timezone, date
+          from collections import Counter, defaultdict
+          from decimal import Decimal, InvalidOperation
+
+          VERSION = "CAPITAL-INTELLIGENCE-V2.0.3"
+
+          MARKET_CAP_LIMIT = 5_000_000
+          SHORT_MIN = 0
+          SHORT_MAX = 10_000
+          MAX_SHARE_AGE = 45
+
+          ROOT = Path("inherited-v202")
+          TODAY = datetime.now(timezone.utc).date()
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def load_file(name):
+              files = list(ROOT.rglob(name))
+              require(
+                  len(files) == 1,
+                  f"Expected exactly one file: {name}"
+              )
+              with files[0].open(encoding="utf-8") as f:
+                  return json.load(f)
+
+          def save_file(name, data):
+              path = Path(name)
+              temp = path.with_suffix(".tmp")
+              temp.write_text(
+                  json.dumps(
+                      data,
+                      ensure_ascii=False,
+                      indent=2,
+                      allow_nan=False
+                  ),
+                  encoding="utf-8"
+              )
+              temp.replace(path)
+
+          def fingerprint(data):
+              raw = json.dumps(
+                  data,
+                  sort_keys=True,
+                  ensure_ascii=False,
+                  separators=(",", ":")
+              ).encode("utf-8")
+              return hashlib.sha256(raw).hexdigest()
+
+          def valid_date(value):
+              if not isinstance(value, str):
+                  return None
+              try:
+                  parsed = date.fromisoformat(value)
+                  if parsed > TODAY:
+                      return None
+                  return parsed
+              except ValueError:
+                  return None
+
+          def integer_value(value):
+              if value is None or isinstance(value, bool):
+                  return None
+              try:
+                  number = Decimal(str(value).replace(",", ""))
+                  if not number.is_finite():
+                      return None
+                  if number != number.to_integral_value():
+                      return None
+                  return int(number)
+              except (InvalidOperation, ValueError, TypeError):
+                  return None
+
+          def positive_shares(value):
+              number = integer_value(value)
+              return number if number is not None and number > 0 else None
+
+          def short_filter(value):
+              number = integer_value(value)
+              if number is None or number < 0:
+                  return "SHORT_DATA_INVALID_OR_MISSING"
+              if SHORT_MIN <= number <= SHORT_MAX:
+                  return "SHORT_RANGE_CANDIDATE"
+              return "OUTSIDE_SHORT_RANGE"
+
+          def market_cap_filter(value):
+              if value is None or isinstance(value, bool):
+                  return "MARKET_CAP_MISSING"
+              try:
+                  number = Decimal(str(value))
+                  if not number.is_finite() or number <= 0:
+                      return "MARKET_CAP_INVALID"
+                  if number < MARKET_CAP_LIMIT:
+                      return "PRELIMINARY_CAP_CANDIDATE"
+                  return "OUTSIDE_MARKET_CAP_LIMIT"
+              except (InvalidOperation, ValueError, TypeError):
+                  return "MARKET_CAP_INVALID"
+
+          def walk(node):
+              if isinstance(node, dict):
+                  yield node
+                  for value in node.values():
+                      yield from walk(value)
+              elif isinstance(node, list):
+                  for value in node:
+                      yield from walk(value)
+
+          def source_types(node):
+              values = node.get("source_types", [])
+              if isinstance(values, str):
+                  values = [values]
+              if not isinstance(values, list):
+                  values = []
+              source = node.get("source_type")
+              if isinstance(source, str):
+                  values = values + [source]
+              return sorted({
+                  value for value in values
+                  if isinstance(value, str)
+              })
+
+          def extract_candidate(node):
+              shares = positive_shares(node.get("shares"))
+              shares_date = valid_date(node.get("shares_date"))
+
+              if shares is None or shares_date is None:
+                  return None
+
+              return {
+                  "shares": shares,
+                  "shares_date": shares_date.isoformat(),
+                  "age_days": (TODAY - shares_date).days,
+                  "source_types": source_types(node),
+                  "source_url": node.get("source_url"),
+                  "accession": node.get("accession"),
+                  "security_class_review_required": True,
+                  "original_evidence": node,
+                  "verified": False
+              }
+
+          def review_candidates(candidates):
+              groups = defaultdict(list)
+
+              for candidate in candidates:
+                  groups[candidate["shares_date"]].append(candidate)
+
+              if not groups:
+                  return {
+                      "status": "RECOVERY_UNRESOLVED",
+                      "shares": None,
+                      "shares_date": None,
+                      "age_days": None,
+                      "conflicts": [],
+                      "verified": False
+                  }
+
+              latest_date = max(groups)
+              latest = groups[latest_date]
+
+              values = sorted({
+                  item["shares"] for item in latest
+              })
+
+              conflicts = [
+                  {
+                      "shares_date": day,
+                      "values": sorted({
+                          item["shares"] for item in items
+                      })
+                  }
+                  for day, items in sorted(groups.items())
+                  if len({item["shares"] for item in items}) > 1
+              ]
+
+              age = (TODAY - date.fromisoformat(latest_date)).days
+
+              if len(values) != 1:
+                  status = "LATEST_DATE_VALUE_CONFLICT"
+                  shares = None
+              elif age > MAX_SHARE_AGE:
+                  status = "RECOVERED_BUT_STALE"
+                  shares = values[0]
+              else:
+                  status = "RECENT_CANDIDATE_REVIEW_REQUIRED"
+                  shares = values[0]
+
+              return {
+                  "status": status,
+                  "shares": shares,
+                  "shares_date": latest_date,
+                  "age_days": age,
+                  "conflicts": conflicts,
+                  "latest_candidate_values": values,
+                  "latest_evidence_count": len(latest),
+                  "security_class_review_required": True,
+                  "capital_events_review_required": True,
+                  "verified": False
+              }
+
+          def run_self_tests():
+              tests = [
+                  (short_filter(0) == "SHORT_RANGE_CANDIDATE",
+                   "Short zero"),
+                  (short_filter(500) == "SHORT_RANGE_CANDIDATE",
+                   "Previous short limit"),
+                  (short_filter(10000) == "SHORT_RANGE_CANDIDATE",
+                   "New short limit"),
+                  (short_filter(10001) == "OUTSIDE_SHORT_RANGE",
+                   "Above short limit"),
+                  (short_filter(None) == "SHORT_DATA_INVALID_OR_MISSING",
+                   "Missing short"),
+                  (short_filter(-1) == "SHORT_DATA_INVALID_OR_MISSING",
+                   "Negative short"),
+                  (short_filter(True) == "SHORT_DATA_INVALID_OR_MISSING",
+                   "Boolean short"),
+                  (short_filter(1.5) == "SHORT_DATA_INVALID_OR_MISSING",
+                   "Fractional short"),
+                  (short_filter("NaN") == "SHORT_DATA_INVALID_OR_MISSING",
+                   "Invalid short"),
+                  (positive_shares(None) is None,
+                   "Missing shares"),
+                  (positive_shares(0) is None,
+                   "Zero outstanding shares"),
+                  (positive_shares(-100) is None,
+                   "Negative shares"),
+                  (positive_shares("1,000") == 1000,
+                   "Formatted shares"),
+                  (positive_shares(10.5) is None,
+                   "Fractional shares"),
+                  (valid_date("2026-02-30") is None,
+                   "Invalid date"),
+                  (valid_date("2999-01-01") is None,
+                   "Future date"),
+                  (market_cap_filter(4999999) == "PRELIMINARY_CAP_CANDIDATE",
+                   "Below cap limit"),
+                  (market_cap_filter(5000000) == "OUTSIDE_MARKET_CAP_LIMIT",
+                   "Exact cap limit"),
+                  (market_cap_filter(None) == "MARKET_CAP_MISSING",
+                   "Missing cap"),
+                  (market_cap_filter(0) == "MARKET_CAP_INVALID",
+                   "Zero cap"),
+                  (review_candidates([])["shares"] is None,
+                   "Unresolved recovery")
+              ]
+
+              current = TODAY.isoformat()
+
+              first = {
+                  "shares": 1000,
+                  "shares_date": current
+              }
+
+              second = {
+                  "shares": 2000,
+                  "shares_date": current
+              }
+
+              conflict = review_candidates([first, second])
+
+              tests.append((
+                  conflict["status"] == "LATEST_DATE_VALUE_CONFLICT"
+                  and conflict["shares"] is None,
+                  "Same date conflict protection"
+              ))
+
+              recent = review_candidates([first])
+
+              tests.append((
+                  recent["status"] == "RECENT_CANDIDATE_REVIEW_REQUIRED"
+                  and recent["verified"] is False,
+                  "No automatic share verification"
+              ))
+
+              stale = review_candidates([{
+                  "shares": 1000,
+                  "shares_date": "2000-01-01"
+              }])
+
+              tests.append((
+                  stale["status"] == "RECOVERED_BUT_STALE"
+                  and stale["verified"] is False,
+                  "Stale share protection"
+              ))
+
+              tests.append((
+                  fingerprint({"a": 1, "b": 2})
+                  == fingerprint({"b": 2, "a": 1}),
+                  "Stable memory fingerprint"
+              ))
+
+              for passed, name in tests:
+                  require(passed, f"SELF TEST FAILED: {name}")
+                  print(f"PASS: {name}")
+
+              return len(tests)
+
+          def main():
+              print(VERSION)
+
+              new_tests = run_self_tests()
+
+              inherited = load_file(
+                  "capital-intelligence-v202.json"
+              )
+
+              diagnostic = load_file(
+                  "capital-diagnostic-v202.json"
+              )
+
+              memory = load_file(
+                  "capital-memory-v202.json"
+              )
+
+              manifest = load_file(
+                  "capital-source-manifest-v202.json"
+              )
+
+              require(
+                  diagnostic.get("test_passed") is True,
+                  "Inherited V2.0.2 test did not pass"
+              )
+
+              require(
+                  diagnostic.get("capital_protection_ok") is True,
+                  "Inherited capital protection failed"
+              )
+
+              require(
+                  diagnostic.get("missing_is_not_zero") is True,
+                  "Inherited missing data protection failed"
+              )
+
+              require(
+                  diagnostic.get("canonical_timeline_preserved") is True,
+                  "Canonical timeline protection failed"
+              )
+
+              require(
+                  diagnostic.get("final_verified_matches") == 0,
+                  "Unexpected inherited verified matches"
+              )
+
+              original_memory_hash = fingerprint(memory)
+              original_report_hash = fingerprint(inherited)
+              original_manifest_hash = fingerprint(manifest)
+
+              symbols = memory.get("symbols")
+
+              require(
+                  isinstance(symbols, dict) and len(symbols) > 0,
+                  "Unsupported or empty V2.0.2 memory schema"
+              )
+
+              results = []
+              total_candidates = 0
+
+              for symbol, state in sorted(symbols.items()):
+                  require(
+                      isinstance(state, dict),
+                      f"Invalid memory state: {symbol}"
+                  )
+
+                  candidates = []
+                  seen = set()
+
+                  for node in walk(state):
+                      candidate = extract_candidate(node)
+
+                      if candidate is None:
+                          continue
+
+                      key = fingerprint(candidate)
+
+                      if key in seen:
+                          continue
+
+                      seen.add(key)
+                      candidates.append(candidate)
+
+                  total_candidates += len(candidates)
+
+                  review = review_candidates(candidates)
+
+                  row = {
+                      "symbol": symbol,
+                      "cik": state.get("cik"),
+                      "candidate_count": len(candidates),
+                      "review": review,
+                      "candidates": candidates,
+                      "inherited_last_candidate":
+                          state.get("last_candidate"),
+                      "short_shares_available": None,
+                      "short_status": short_filter(None),
+                      "market_cap": None,
+                      "market_cap_status": market_cap_filter(None),
+                      "reverse_split_verified": False,
+                      "share_issuance_verified": False,
+                      "common_stock_verified": False,
+                      "capital_adjustment_applied": False,
+                      "final_verified": False
+                  }
+
+                  results.append(row)
+
+                  print(
+                      symbol,
+                      review["status"],
+                      "candidates:", len(candidates)
+                  )
+
+              require(
+                  fingerprint(memory) == original_memory_hash,
+                  "Inherited memory was modified"
+              )
+
+              require(
+                  fingerprint(inherited) == original_report_hash,
+                  "Inherited report was modified"
+              )
+
+              require(
+                  fingerprint(manifest) == original_manifest_hash,
+                  "Inherited manifest was modified"
+              )
+
+              require(
+                  total_candidates > 0,
+                  "No readable share candidates: schema review required"
+              )
+
+              require(
+                  all(
+                      not row["final_verified"]
+                      and not row["review"]["verified"]
+                      and not row["capital_adjustment_applied"]
+                      for row in results
+                  ),
+                  "Unverified capital promotion detected"
+              )
+
+              counts = Counter(
+                  row["review"]["status"]
+                  for row in results
+              )
+
+              preliminary = diagnostic.get(
+                  "preliminary_candidates", []
+              )
+
+              compact_rows = [
+                  {
+                      "symbol": row["symbol"],
+                      "candidate_count": row["candidate_count"],
+                      "review": row["review"],
+                      "final_verified": False
+                  }
+                  for row in results
+              ]
+
+              summary = {
+                  "version": VERSION,
+                  "checked_at": datetime.now(
+                      timezone.utc
+                  ).isoformat(),
+                  "inherited_run_id":
+                      os.environ["INHERITED_RUN_ID"],
+                  "test_scope":
+                      "INHERITED_SHARE_EVIDENCE_REVIEW",
+                  "previous_versions_preserved": True,
+                  "inherited_self_tests_passed":
+                      diagnostic.get("self_tests_passed"),
+                  "new_self_tests_passed": new_tests,
+                  "symbols_tested":
+                      diagnostic.get("symbols_tested"),
+                  "memory_symbols_reviewed": len(results),
+                  "documents_inherited":
+                      diagnostic.get("documents_inherited"),
+                  "effect_documents_preserved":
+                      diagnostic.get("effect_documents_preserved"),
+                  "canonical_timeline_preserved": True,
+                  "historical_hash_differences_unresolved":
+                      diagnostic.get(
+                          "historical_hash_differences_unresolved"
+                      ),
+                  "historical_change_cause_proven": False,
+                  "all_hash_differences_resolved": False,
+                  "inherited_memory_preserved": True,
+                  "inherited_report_preserved": True,
+                  "inherited_manifest_preserved": True,
+                  "memory_sha256": original_memory_hash,
+                  "report_sha256": original_report_hash,
+                  "manifest_sha256": original_manifest_hash,
+                  "share_candidates_reviewed": total_candidates,
+                  "share_review_status_counts": dict(counts),
+                  "short_minimum": SHORT_MIN,
+                  "short_maximum": SHORT_MAX,
+                  "short_filter_self_tested": True,
+                  "live_short_discovery_completed": False,
+                  "market_cap_limit_usd": MARKET_CAP_LIMIT,
+                  "maximum_share_age_days": MAX_SHARE_AGE,
+                  "historical_submissions_review_completed": False,
+                  "exhibits_review_completed": False,
+                  "full_document_review_completed": False,
+                  "market_data_refreshed": False,
+                  "reverse_split_verified": False,
+                  "share_issuance_verified": False,
+                  "timeline_event_dates_verified": False,
+                  "share_recovery_verified": False,
+                  "common_stock_verified": False,
+                  "market_cap_independently_verified": False,
+                  "automatic_split_adjustment_applied": False,
+                  "automatic_issuance_adjustment_applied": False,
+                  "missing_is_not_zero": True,
+                  "final_verified_matches": 0,
+                  "capital_protection_ok": True,
+                  "preliminary_candidates": preliminary,
+                  "share_reviews": compact_rows,
+                  "test_passed": True
+              }
+
+              report = {
+                  "summary": summary,
+                  "results": results,
+                  "inherited_report": inherited,
+                  "inherited_diagnostic": diagnostic
+              }
+
+              save_file(
+                  "capital-intelligence-v203.json",
+                  report
+              )
+
+              save_file(
+                  "capital-diagnostic-v203.json",
+                  summary
+              )
+
+              save_file(
+                  "capital-memory-v203.json",
+                  {
+                      "version": VERSION,
+                      "inherited_memory": memory,
+                      "inherited_memory_sha256":
+                          original_memory_hash,
+                      "verification_reviews": results
+                  }
+              )
+
+              save_file(
+                  "capital-source-manifest-v203.json",
+                  {
+                      "version": VERSION,
+                      "inherited_manifest": manifest,
+                      "inherited_manifest_sha256":
+                          original_manifest_hash
+                  }
+              )
+
+              print("=" * 70)
+              print("FINAL V2.0.3 COMPACT DIAGNOSTIC")
+              print(json.dumps(summary, indent=2))
+              print("=" * 70)
+              print("V2.0.3 SHARE EVIDENCE REVIEW TEST PASSED")
+              print("INHERITED EVIDENCE MEMORY PRESERVED")
+              print("SHORT RANGE 0-10000 CONFIGURED")
+              print("NO LIVE SHORT DISCOVERY CLAIM")
+              print("NO UNVERIFIED SHARE PROMOTION")
+              print("NO AUTOMATIC CAPITAL ADJUSTMENTS")
+              print("NO UNVERIFIED MARKET CAP PROMOTION")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Run Capital Intelligence V2.0.3
+        env:
+          INHERITED_RUN_ID: ${{ inputs.inherited_run_id }}
+        run: |
+          python -u capital-engine-v203.py
+
+      - name: Validate final V2.0.3 report
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "capital-diagnostic-v203.json",
+              encoding="utf-8"
+          ) as f:
+              data = json.load(f)
+
+          assert data["test_passed"] is True
+          assert data["capital_protection_ok"] is True
+          assert data["missing_is_not_zero"] is True
+          assert data["inherited_memory_preserved"] is True
+          assert data["canonical_timeline_preserved"] is True
+          assert data["short_minimum"] == 0
+          assert data["short_maximum"] == 10000
+          assert data["market_cap_limit_usd"] == 5000000
+          assert data["maximum_share_age_days"] == 45
+          assert data["share_candidates_reviewed"] > 0
+          assert data["final_verified_matches"] == 0
+          assert data["live_short_discovery_completed"] is False
+          assert data["automatic_split_adjustment_applied"] is False
+          assert data["automatic_issuance_adjustment_applied"] is False
+
+          print("V2.0.3 FINAL VALIDATION PASSED")
+          PY
+
+      - name: Upload V2.0.3 reports and memory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v203-report
+          retention-days: 90
+          if-no-files-found: error
+          path: |
+            capital-engine-v203.py
+            capital-intelligence-v203.json
+            capital-diagnostic-v203.json
+            capital-memory-v203.json
+            capital-source-manifest-v203.json
+            inherited-v202/
