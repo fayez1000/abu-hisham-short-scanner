@@ -1,0 +1,1064 @@
+name: Abu Hisham Capital Intelligence V2.1.1.1
+
+on:
+  workflow_dispatch:
+    inputs:
+      failed_run_id:
+        description: "V2.1.1 run to repair"
+        required: true
+        default: "49600644640"
+        type: string
+
+      inherited_run_id:
+        description: "Successful V2.1.0 Run ID"
+        required: true
+        default: "49597242939"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v2111
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Download previous V2.1.1 engine
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v211-report
+          run-id: ${{ inputs.failed_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: previous-v211
+
+      - name: Download successful V2.1.0 memory
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v210-report
+          run-id: ${{ inputs.inherited_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: inherited-v210
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build V2.1.1.1 Integrity Patch
+        shell: bash
+        run: |
+          cat > capital-engine-v2111.py <<'PY'
+          import os
+          import re
+          import ast
+          import json
+          import hashlib
+          import importlib.util
+
+          from pathlib import Path
+          from datetime import datetime, timezone
+
+          VERSION = "CAPITAL-INTELLIGENCE-V2.1.1.1"
+
+          PREVIOUS = Path("previous-v211")
+          INHERITED = Path("inherited-v210")
+
+          ORIGINAL_ENGINE = (
+              PREVIOUS / "capital-engine-v211.py"
+          )
+
+          PATCHED_ENGINE = Path(
+              "capital-engine-v2111-base.py"
+          )
+
+          def require(condition, message):
+
+              if not condition:
+                  raise RuntimeError(message)
+
+          def digest(raw):
+
+              return hashlib.sha256(raw).hexdigest()
+
+          def load(path):
+
+              return json.loads(
+                  path.read_text(encoding="utf-8")
+              )
+
+          def save(path, data):
+
+              path = Path(path)
+
+              temporary = path.with_suffix(".tmp")
+
+              temporary.write_text(
+                  json.dumps(
+                      data,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False
+                  ),
+                  encoding="utf-8"
+              )
+
+              temporary.replace(path)
+
+          REPLACEMENT = r'''
+          def share_quantity_role(text):
+
+              text = normalize(text)
+
+              roles = []
+
+              if AUTHORIZED_PATTERN.search(text):
+
+                  roles.append("AUTHORIZED")
+
+              if OUTSTANDING_PATTERN.search(text):
+
+                  roles.append("OUTSTANDING")
+
+              if POTENTIAL_PATTERN.search(text):
+
+                  roles.append("POTENTIAL")
+
+              future_quantity_pattern = re.compile(
+                  r"\b(?:will|would|may|might|could|"
+                  r"expects? to|intends? to|plans? to|"
+                  r"proposes? to|agrees? to)\s+"
+                  r"(?:be\s+)?(?:issue|issued|sell|sold)\b"
+                  r"|\b(?:to be issued|to be sold|"
+                  r"subject to issuance|"
+                  r"subject to closing)\b",
+                  re.I
+              )
+
+              if future_quantity_pattern.search(text):
+
+                  if "POTENTIAL" not in roles:
+
+                      roles.append("POTENTIAL")
+
+              executed_pattern = re.compile(
+                  r"\b(?:issued|sold)\b"
+                  r".{0,100}?"
+                  r"\b(?:shares|common stock|"
+                  r"ordinary stock)\b"
+                  r"|\b(?:shares|common stock|"
+                  r"ordinary stock)\b"
+                  r".{0,80}?"
+                  r"\b(?:were issued|was issued|"
+                  r"were sold|was sold|"
+                  r"have been issued|has been issued|"
+                  r"had been issued)\b",
+                  re.I
+              )
+
+              future_prefix = re.compile(
+                  r"\b(?:will|would|may|might|could|"
+                  r"shall|to)\s+(?:be\s+)?$"
+                  r"|\b(?:not|never)\s*$"
+                  r"|\b(?:will|would|may|might|could|"
+                  r"shall)\s+(?:not\s+)?"
+                  r"(?:have been|be)\s*$",
+                  re.I
+              )
+
+              executed = False
+
+              for match in executed_pattern.finditer(text):
+
+                  phrase = match.group()
+
+                  prefix = text[
+                      max(0, match.start() - 60):
+                      match.start()
+                  ]
+
+                  if future_prefix.search(prefix):
+
+                      continue
+
+                  if future_quantity_pattern.search(
+                      phrase
+                  ):
+
+                      continue
+
+                  if NEGATION_PATTERN.search(
+                      phrase
+                  ):
+
+                      continue
+
+                  if re.search(
+                      r"\b(?:not|never)\s+"
+                      r"(?:issued|sold)\b",
+                      phrase,
+                      re.I
+                  ):
+
+                      continue
+
+                  if re.search(
+                      r"\bissued and outstanding\b",
+                      phrase,
+                      re.I
+                  ):
+
+                      continue
+
+                  executed = True
+
+              if executed:
+
+                  roles.append("ISSUANCE_CONTEXT")
+
+              roles = list(dict.fromkeys(roles))
+
+              if len(roles) > 1:
+
+                  return "MULTIPLE_QUANTITY_ROLES_REVIEW"
+
+              if len(roles) == 1:
+
+                  return roles[0]
+
+              return "QUANTITY_ROLE_UNRESOLVED"
+          '''
+
+          def build_engine():
+
+              require(
+                  ORIGINAL_ENGINE.is_file(),
+                  "Original V2.1.1 engine not found"
+              )
+
+              original = ORIGINAL_ENGINE.read_text(
+                  encoding="utf-8"
+              )
+
+              original_hash = digest(
+                  ORIGINAL_ENGINE.read_bytes()
+              )
+
+              require(
+                  'VERSION = "CAPITAL-INTELLIGENCE-V2.1.1"'
+                  in original,
+                  "Unexpected original engine version"
+              )
+
+              tree = ast.parse(original)
+
+              functions = [
+                  node
+                  for node in tree.body
+                  if isinstance(node, ast.FunctionDef)
+                  and node.name == "share_quantity_role"
+              ]
+
+              require(
+                  len(functions) == 1,
+                  "Quantity classifier missing or ambiguous"
+              )
+
+              node = functions[0]
+
+              lines = original.splitlines(
+                  keepends=True
+              )
+
+              old_function = "".join(
+                  lines[
+                      node.lineno - 1:
+                      node.end_lineno
+                  ]
+              )
+
+              require(
+                  "POTENTIAL_PATTERN.search"
+                  in old_function
+                  and "ISSUANCE_PATTERN.search"
+                  in old_function,
+                  "Original classifier structure changed"
+              )
+
+              replacement = REPLACEMENT.strip() + "\n"
+
+              ast.parse(replacement)
+
+              patched = "".join(
+                  lines[:node.lineno - 1]
+                  + [replacement]
+                  + lines[node.end_lineno:]
+              )
+
+              patched = patched.replace(
+                  'VERSION = "CAPITAL-INTELLIGENCE-V2.1.1"',
+                  'VERSION = "CAPITAL-INTELLIGENCE-V2.1.1.1"',
+                  1
+              )
+
+              patched = patched.replace(
+                  "-v211.json",
+                  "-v2111.json"
+              )
+
+              patched = patched.replace(
+                  "FINAL V2.1.1 COMPACT DIAGNOSTIC",
+                  "FINAL V2.1.1.1 BASE DIAGNOSTIC"
+              )
+
+              patched = patched.replace(
+                  "V2.1.1 EVENT IDENTITY TEST PASSED",
+                  "V2.1.1.1 BASE EVENT IDENTITY TEST PASSED"
+              )
+
+              compile(
+                  patched,
+                  str(PATCHED_ENGINE),
+                  "exec"
+              )
+
+              PATCHED_ENGINE.write_text(
+                  patched,
+                  encoding="utf-8"
+              )
+
+              require(
+                  digest(
+                      ORIGINAL_ENGINE.read_bytes()
+                  ) == original_hash,
+                  "Original engine unexpectedly changed"
+              )
+
+              return {
+                  "original_engine_sha256":
+                      original_hash,
+                  "patched_engine_sha256":
+                      digest(
+                          PATCHED_ENGINE.read_bytes()
+                      ),
+                  "original_function_sha256":
+                      digest(
+                          old_function.encode("utf-8")
+                      ),
+                  "patched_function_sha256":
+                      digest(
+                          replacement.encode("utf-8")
+                      ),
+                  "patched_function":
+                      "share_quantity_role",
+                  "original_engine_preserved": True
+              }
+
+          def import_engine():
+
+              spec = importlib.util.spec_from_file_location(
+                  "capital_v2111_base",
+                  PATCHED_ENGINE
+              )
+
+              require(
+                  spec is not None
+                  and spec.loader is not None,
+                  "Unable to import patched engine"
+              )
+
+              engine = importlib.util.module_from_spec(
+                  spec
+              )
+
+              spec.loader.exec_module(engine)
+
+              require(
+                  engine.VERSION == VERSION,
+                  "Patched version mismatch"
+              )
+
+              return engine
+
+          def patch_self_tests(engine):
+
+              tests = []
+
+              def check(text, expected, name):
+
+                  actual = engine.share_quantity_role(
+                      text
+                  )
+
+                  require(
+                      actual == expected,
+                      "PATCH TEST FAILED: "
+                      + name
+                      + " | expected="
+                      + expected
+                      + " | actual="
+                      + actual
+                  )
+
+                  tests.append({
+                      "name": name,
+                      "input": text,
+                      "expected": expected,
+                      "actual": actual,
+                      "passed": True
+                  })
+
+                  print("PATCH PASS:", name)
+
+              check(
+                  "Shares issuable upon exercise",
+                  "POTENTIAL",
+                  "Original failure regression"
+              )
+
+              check(
+                  "500 shares issuable",
+                  "POTENTIAL",
+                  "Issuable shares are potential"
+              )
+
+              check(
+                  "500 shares upon conversion",
+                  "POTENTIAL",
+                  "Conversion rights protection"
+              )
+
+              check(
+                  "The company will issue 500 shares",
+                  "POTENTIAL",
+                  "Future issuance protection"
+              )
+
+              check(
+                  "500 shares may be issued",
+                  "POTENTIAL",
+                  "Conditional issuance protection"
+              )
+
+              check(
+                  "500 shares will be issued",
+                  "POTENTIAL",
+                  "Future passive issuance protection"
+              )
+
+              check(
+                  "500 shares to be issued",
+                  "POTENTIAL",
+                  "Scheduled issuance protection"
+              )
+
+              check(
+                  "The company issued 500 common shares",
+                  "ISSUANCE_CONTEXT",
+                  "Actual common share issuance"
+              )
+
+              check(
+                  "500 common shares were issued",
+                  "ISSUANCE_CONTEXT",
+                  "Actual passive issuance"
+              )
+
+              check(
+                  "The company sold 500 ordinary shares",
+                  "ISSUANCE_CONTEXT",
+                  "Actual ordinary share sale"
+              )
+
+              check(
+                  "The company issued 500 shares "
+                  "and 100 shares are issuable upon exercise",
+                  "MULTIPLE_QUANTITY_ROLES_REVIEW",
+                  "Actual and potential issuance separation"
+              )
+
+              check(
+                  "The company issued 500 shares "
+                  "and will issue 100 shares",
+                  "MULTIPLE_QUANTITY_ROLES_REVIEW",
+                  "Actual and future issuance separation"
+              )
+
+              check(
+                  "Authorized shares",
+                  "AUTHORIZED",
+                  "Authorized shares protection"
+              )
+
+              check(
+                  "500 shares outstanding",
+                  "OUTSTANDING",
+                  "Outstanding shares protection"
+              )
+
+              check(
+                  "500 shares issued and outstanding",
+                  "OUTSTANDING",
+                  "Outstanding balance not new issuance"
+              )
+
+              check(
+                  "The company issued 500 shares "
+                  "and 1000 shares outstanding",
+                  "MULTIPLE_QUANTITY_ROLES_REVIEW",
+                  "Issuance and outstanding separation"
+              )
+
+              check(
+                  "The company did not issue any shares",
+                  "QUANTITY_ROLE_UNRESOLVED",
+                  "Negated issuance protection"
+              )
+
+              check(
+                  "The company has not issued 500 shares",
+                  "QUANTITY_ROLE_UNRESOLVED",
+                  "Negated past issuance protection"
+              )
+
+              check(
+                  "500 shares",
+                  "QUANTITY_ROLE_UNRESOLVED",
+                  "Unknown quantity role not assumed"
+              )
+
+              check(
+                  "Issuance of 500 shares",
+                  "QUANTITY_ROLE_UNRESOLVED",
+                  "Issuance noun not execution proof"
+              )
+
+              return tests
+
+          def validate_inherited():
+
+              names = [
+                  "capital-intelligence-v210.json",
+                  "capital-diagnostic-v210.json",
+                  "capital-memory-v210.json",
+                  "capital-source-manifest-v210.json"
+              ]
+
+              hashes = {}
+
+              for name in names:
+
+                  path = INHERITED / name
+
+                  require(
+                      path.is_file(),
+                      "Missing inherited file: " + name
+                  )
+
+                  hashes[name] = digest(
+                      path.read_bytes()
+                  )
+
+              diagnostic = load(
+                  INHERITED
+                  / "capital-diagnostic-v210.json"
+              )
+
+              require(
+                  diagnostic["version"]
+                  == "CAPITAL-INTELLIGENCE-V2.1.0",
+                  "Incorrect inherited version"
+              )
+
+              require(
+                  diagnostic["self_tests_passed"] == 376,
+                  "Inherited test count mismatch"
+              )
+
+              require(
+                  diagnostic["total_documents_reviewed"]
+                  == 64,
+                  "Inherited document count mismatch"
+              )
+
+              require(
+                  diagnostic["inherited_event_groups_preserved"]
+                  == 33,
+                  "Inherited event group count mismatch"
+              )
+
+              require(
+                  diagnostic["possible_conflict_groups"] == 4,
+                  "Inherited conflict count mismatch"
+              )
+
+              require(
+                  diagnostic["neighbor_context_candidates"]
+                  == 338,
+                  "Inherited neighbor count mismatch"
+              )
+
+              for key in (
+                  "test_passed",
+                  "capital_protection_ok",
+                  "inherited_memory_preserved",
+                  "canonical_timeline_preserved",
+                  "document_hashes_verified",
+                  "missing_is_not_zero"
+              ):
+
+                  require(
+                      diagnostic.get(key) is True,
+                      "Inherited protection failed: "
+                      + key
+                  )
+
+              require(
+                  diagnostic["final_verified_matches"] == 0,
+                  "Unexpected inherited verified matches"
+              )
+
+              return hashes
+
+          def finalize(
+              engine,
+              patch_tests,
+              patch_metadata,
+              inherited_hashes,
+              execution_error
+          ):
+
+              diagnostic_path = Path(
+                  "capital-diagnostic-v2111.json"
+              )
+
+              inherited_unchanged = all(
+                  digest(
+                      (INHERITED / name).read_bytes()
+                  ) == expected
+                  for name, expected
+                  in inherited_hashes.items()
+              )
+
+              original_unchanged = (
+                  digest(
+                      ORIGINAL_ENGINE.read_bytes()
+                  )
+                  == patch_metadata[
+                      "original_engine_sha256"
+                  ]
+              )
+
+              patch_report = {
+                  "version": VERSION,
+                  "checked_at":
+                      datetime.now(
+                          timezone.utc
+                      ).isoformat(),
+                  "failed_run_id":
+                      os.environ["FAILED_RUN_ID"],
+                  "inherited_run_id":
+                      os.environ["INHERITED_RUN_ID"],
+                  "patch_metadata": patch_metadata,
+                  "patch_self_tests": patch_tests,
+                  "patch_self_tests_passed":
+                      len(patch_tests),
+                  "inherited_files_unchanged":
+                      inherited_unchanged,
+                  "original_engine_unchanged":
+                      original_unchanged,
+                  "execution_error": execution_error,
+                  "base_diagnostic_available":
+                      diagnostic_path.is_file(),
+                  "test_passed": False
+              }
+
+              if not diagnostic_path.is_file():
+
+                  save(
+                      "capital-patch-report-v2111.json",
+                      patch_report
+                  )
+
+                  raise RuntimeError(
+                      "BASE ENGINE DID NOT PRODUCE "
+                      "A DIAGNOSTIC: "
+                      + str(execution_error)
+                  )
+
+              summary = load(diagnostic_path)
+
+              base_tests = summary.get(
+                  "new_self_tests_passed", 0
+              )
+
+              base_total = summary.get(
+                  "self_tests_passed", 0
+              )
+
+              base_passed = summary.get(
+                  "test_passed"
+              ) is True
+
+              protection_ok = (
+                  summary.get(
+                      "capital_protection_ok"
+                  ) is True
+                  and inherited_unchanged
+                  and original_unchanged
+                  and summary.get(
+                      "final_verified_matches"
+                  ) == 0
+                  and summary.get(
+                      "missing_is_not_zero"
+                  ) is True
+              )
+
+              coverage_ok = (
+                  summary.get("documents_reused") == 64
+                  and summary.get(
+                      "identity_targets_processed"
+                  ) == 6
+                  and summary.get(
+                      "hybrid_evidence_records"
+                  ) == 2157
+                  and summary.get(
+                      "neighbor_contexts_reviewed"
+                  ) == 338
+                  and summary.get(
+                      "inherited_event_groups_preserved"
+                  ) == 33
+                  and summary.get(
+                      "conflicts_reviewed"
+                  ) == 4
+                  and summary.get(
+                      "unresolved_evidence_preserved"
+                  ) == 1055
+                  and summary.get(
+                      "source_errors"
+                  ) == 0
+                  and summary.get(
+                      "document_hashes_verified"
+                  ) is True
+              )
+
+              passed = (
+                  base_passed
+                  and execution_error is None
+                  and protection_ok
+                  and coverage_ok
+                  and base_tests == 57
+                  and base_total == 433
+                  and len(patch_tests) == 20
+              )
+
+              summary.update({
+                  "version": VERSION,
+                  "previous_failed_run_id":
+                      os.environ["FAILED_RUN_ID"],
+                  "inherited_self_tests_passed": 376,
+                  "base_self_tests_passed":
+                      base_tests,
+                  "patch_self_tests_passed":
+                      len(patch_tests),
+                  "new_self_tests_passed":
+                      base_tests + len(patch_tests),
+                  "self_tests_passed":
+                      base_total + len(patch_tests),
+                  "original_failure":
+                      "Potential shares separation",
+                  "original_failure_regression_passed":
+                      True,
+                  "original_engine_preserved":
+                      original_unchanged,
+                  "inherited_files_unchanged":
+                      inherited_unchanged,
+                  "base_test_passed":
+                      base_passed,
+                  "patch_execution_error":
+                      execution_error,
+                  "capital_protection_ok":
+                      protection_ok,
+                  "test_passed": passed
+              })
+
+              patch_report.update({
+                  "base_self_tests_passed":
+                      base_tests,
+                  "self_tests_passed":
+                      summary["self_tests_passed"],
+                  "capital_protection_ok":
+                      protection_ok,
+                  "coverage_ok":
+                      coverage_ok,
+                  "test_passed": passed
+              })
+
+              save(
+                  diagnostic_path,
+                  summary
+              )
+
+              report_path = Path(
+                  "capital-intelligence-v2111.json"
+              )
+
+              report = load(report_path)
+
+              report["summary"] = summary
+
+              report["integrity_patch"] = (
+                  patch_report
+              )
+
+              save(report_path, report)
+
+              memory_path = Path(
+                  "capital-memory-v2111.json"
+              )
+
+              memory = load(memory_path)
+
+              memory["integrity_patch"] = (
+                  patch_report
+              )
+
+              save(memory_path, memory)
+
+              manifest_path = Path(
+                  "capital-source-manifest-v2111.json"
+              )
+
+              manifest = load(manifest_path)
+
+              manifest["integrity_patch"] = (
+                  patch_metadata
+              )
+
+              save(manifest_path, manifest)
+
+              save(
+                  "capital-patch-report-v2111.json",
+                  patch_report
+              )
+
+              print("=" * 70)
+
+              print(
+                  "FINAL V2.1.1.1 COMPACT DIAGNOSTIC"
+              )
+
+              print(json.dumps(
+                  summary,
+                  indent=2
+              ))
+
+              print("=" * 70)
+
+              require(
+                  passed,
+                  "V2.1.1.1 COVERAGE OR "
+                  "INTEGRITY REVIEW REQUIRED"
+              )
+
+              print(
+                  "V2.1.1.1 INTEGRITY PATCH PASSED"
+              )
+
+              print(
+                  "POTENTIAL SHARES REGRESSION PASSED"
+              )
+
+              print(
+                  "ALL BASE TESTS RERUN"
+              )
+
+              print(
+                  "ALL 64 DOCUMENTS PRESERVED"
+              )
+
+              print(
+                  "ALL 33 EVENT GROUPS PRESERVED"
+              )
+
+              print(
+                  "NO AUTOMATIC CAPITAL ADJUSTMENTS"
+              )
+
+              print(
+                  "NO UNVERIFIED MARKET CAP PROMOTION"
+              )
+
+              print(
+                  "NO LIVE SHORT DISCOVERY CLAIM"
+              )
+
+          def main():
+
+              print(VERSION)
+
+              inherited_hashes = validate_inherited()
+
+              patch_metadata = build_engine()
+
+              save(
+                  "capital-patch-progress-v2111.json",
+                  {
+                      "version": VERSION,
+                      "stage": "ENGINE_PATCHED",
+                      "patch_metadata": patch_metadata
+                  }
+              )
+
+              engine = import_engine()
+
+              patch_tests = patch_self_tests(
+                  engine
+              )
+
+              require(
+                  len(patch_tests) == 20,
+                  "Patch test count mismatch"
+              )
+
+              save(
+                  "capital-patch-progress-v2111.json",
+                  {
+                      "version": VERSION,
+                      "stage": "PATCH_TESTS_PASSED",
+                      "patch_metadata": patch_metadata,
+                      "patch_self_tests": patch_tests
+                  }
+              )
+
+              execution_error = None
+
+              try:
+
+                  engine.main()
+
+              except Exception as exc:
+
+                  execution_error = (
+                      type(exc).__name__
+                      + ": "
+                      + str(exc)
+                  )
+
+                  print(
+                      "BASE ENGINE ERROR:",
+                      execution_error
+                  )
+
+                  import traceback
+
+                  traceback.print_exc()
+
+              finalize(
+                  engine,
+                  patch_tests,
+                  patch_metadata,
+                  inherited_hashes,
+                  execution_error
+              )
+
+          if __name__ == "__main__":
+
+              main()
+          PY
+
+      - name: Run Capital Intelligence V2.1.1.1
+        env:
+          FAILED_RUN_ID: ${{ inputs.failed_run_id }}
+          INHERITED_RUN_ID: ${{ inputs.inherited_run_id }}
+        run: |
+          python -u capital-engine-v2111.py
+
+      - name: Validate V2.1.1.1 results
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "capital-diagnostic-v2111.json",
+              encoding="utf-8"
+          ) as f:
+              data = json.load(f)
+
+          assert data["version"] == (
+              "CAPITAL-INTELLIGENCE-V2.1.1.1"
+          )
+
+          assert data["test_passed"] is True
+          assert data["capital_protection_ok"] is True
+
+          assert data["inherited_self_tests_passed"] == 376
+          assert data["base_self_tests_passed"] == 57
+          assert data["patch_self_tests_passed"] == 20
+          assert data["self_tests_passed"] == 453
+
+          assert data["original_failure_regression_passed"] is True
+          assert data["original_engine_preserved"] is True
+          assert data["inherited_files_unchanged"] is True
+
+          assert data["identity_targets_processed"] == 6
+          assert data["documents_reused"] == 64
+          assert data["document_hashes_verified"] is True
+          assert data["new_live_document_downloads"] == 0
+
+          assert data["hybrid_evidence_records"] == 2157
+          assert data["semantic_dated_candidates"] == 117
+          assert data["deep_dated_candidates"] == 56
+          assert data["neighbor_contexts_reviewed"] == 338
+          assert data["neighbor_dates_verified"] == 0
+
+          assert data["inherited_event_groups_preserved"] == 33
+          assert data["conflicts_reviewed"] == 4
+          assert data["conflicts_resolved"] == 0
+
+          assert data["unresolved_evidence_preserved"] == 1055
+          assert data["new_unresolved_group_links"] == 0
+          assert data["source_errors"] == 0
+
+          assert data["historical_hash_differences_unresolved"] == 57
+
+          assert data["market_cap_limit_usd"] == 5000000
+          assert data["short_minimum"] == 0
+          assert data["short_maximum"] == 10000
+          assert data["missing_is_not_zero"] is True
+
+          assert data["final_verified_matches"] == 0
+          assert data["reverse_split_verified"] is False
+          assert data["share_issuance_verified"] is False
+          assert data["automatic_split_adjustment_applied"] is False
+          assert data["automatic_issuance_adjustment_applied"] is False
+          assert data["market_cap_independently_verified"] is False
+          assert data["live_short_discovery_completed"] is False
+
+          print("V2.1.1.1 FINAL VALIDATION PASSED")
+          PY
+
+      - name: Upload V2.1.1.1 reports and memory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v2111-report
+          retention-days: 90
+          if-no-files-found: error
+          path: |
+            capital-engine-v2111.py
+            capital-engine-v2111-base.py
+            capital-intelligence-v2111.json
+            capital-diagnostic-v2111.json
+            capital-memory-v2111.json
+            capital-source-manifest-v2111.json
+            capital-progress-v2111.json
+            capital-patch-report-v2111.json
+            capital-patch-progress-v2111.json
+            previous-v211/capital-engine-v211.py
+            inherited-v210/
