@@ -1,0 +1,2731 @@
+name: Abu Hisham Capital Intelligence V2.1.1
+
+on:
+  workflow_dispatch:
+    inputs:
+      inherited_run_id:
+        description: "Successful V2.1.0 Run ID"
+        required: true
+        default: "49597242939"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v211
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Download V2.1.0 memory
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v210-report
+          run-id: ${{ inputs.inherited_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: inherited-v210
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Capital Event Identity Engine
+        shell: bash
+        run: |
+          cat > capital-engine-v211.py <<'PY'
+          import os
+          import re
+          import json
+          import hashlib
+
+          from pathlib import Path
+          from datetime import datetime, timezone
+          from collections import Counter, defaultdict
+          from urllib.parse import urlparse
+
+          VERSION = "CAPITAL-INTELLIGENCE-V2.1.1"
+
+          ROOT = Path("inherited-v210")
+
+          TARGETS = {
+              "CHGA", "DBGI", "DRMA",
+              "JTAI", "NXL", "TRNR"
+          }
+
+          MARKET_CAP_LIMIT = 5000000
+          SHORT_MIN = 0
+          SHORT_MAX = 10000
+
+          TODAY = datetime.now(timezone.utc).date()
+
+          MONTHS = (
+              r"January|February|March|April|May|June|"
+              r"July|August|September|October|November|December"
+          )
+
+          DATE_PATTERN = re.compile(
+              rf"\b(?:{MONTHS})\s+\d{{1,2}},?\s+\d{{4}}\b"
+              r"|\b\d{4}-\d{2}-\d{2}\b",
+              re.I
+          )
+
+          SPLIT_PATTERN = re.compile(
+              r"reverse\s+(?:stock\s+)?split"
+              r"|share\s+consolidation",
+              re.I
+          )
+
+          ISSUANCE_PATTERN = re.compile(
+              r"\b(?:issued|issuance|sold|sale|issuable)\b"
+              r".{0,140}\b(?:shares|common stock)\b"
+              r"|\bshares\b.{0,100}"
+              r"\b(?:were issued|were sold|issuable)\b",
+              re.I
+          )
+
+          CLOSING_PATTERN = re.compile(
+              r"\b(?:offering|private placement)\b"
+              r".{0,140}\b(?:closed|closing|completed)\b"
+              r"|\b(?:closed|completed|consummated)\b"
+              r".{0,140}\b(?:offering|private placement)\b",
+              re.I
+          )
+
+          EXECUTION_PATTERN = re.compile(
+              r"\b(?:implemented|effected|became effective|"
+              r"completed|consummated|closed|were issued|"
+              r"has issued|had issued|were sold|"
+              r"the company issued|the company sold)\b",
+              re.I
+          )
+
+          FUTURE_PATTERN = re.compile(
+              r"\b(?:will|would|may|might|expects|intends|"
+              r"proposes|anticipated|scheduled|issuable)\b"
+              r"|subject to|upon exercise|upon conversion",
+              re.I
+          )
+
+          NEGATION_PATTERN = re.compile(
+              r"\b(?:not|never|no)\b.{0,55}"
+              r"\b(?:issued|sold|closed|completed|"
+              r"implemented|effected|effective)\b",
+              re.I
+          )
+
+          AGREEMENT_PATTERN = re.compile(
+              r"entered into|agreement dated|"
+              r"execution of the agreement|"
+              r"purchase agreement dated",
+              re.I
+          )
+
+          APPROVAL_PATTERN = re.compile(
+              r"\b(?:approved|authorized|approval|"
+              r"authorization)\b",
+              re.I
+          )
+
+          ANNOUNCEMENT_PATTERN = re.compile(
+              r"\b(?:announced|announcement)\b",
+              re.I
+          )
+
+          TRADING_PATTERN = re.compile(
+              r"began trading|commenced trading|"
+              r"split-adjusted basis",
+              re.I
+          )
+
+          REGISTRATION_PATTERN = re.compile(
+              r"registration statement|declared effective|"
+              r"registration effectiveness",
+              re.I
+          )
+
+          COMMON_PATTERN = re.compile(
+              r"\bcommon stock\b|\bcommon shares\b",
+              re.I
+          )
+
+          ORDINARY_PATTERN = re.compile(
+              r"\bordinary shares\b|\bordinary stock\b",
+              re.I
+          )
+
+          PREFERRED_PATTERN = re.compile(
+              r"\bpreferred stock\b|\bpreferred shares\b",
+              re.I
+          )
+
+          CLASS_PATTERN = re.compile(
+              r"\bclass\s+([A-Z])\s+"
+              r"(?:common stock|ordinary shares|shares)\b",
+              re.I
+          )
+
+          AUTHORIZED_PATTERN = re.compile(
+              r"authorized\s+(?:number of\s+)?"
+              r"(?:shares|capital stock)"
+              r"|shares authorized",
+              re.I
+          )
+
+          OUTSTANDING_PATTERN = re.compile(
+              r"shares\s+(?:of common stock\s+)?"
+              r"(?:issued and\s+)?outstanding"
+              r"|outstanding\s+(?:common\s+)?shares",
+              re.I
+          )
+
+          POTENTIAL_PATTERN = re.compile(
+              r"issuable|upon exercise|upon conversion|"
+              r"may be issued|up to\s+[\d,]+\s+shares",
+              re.I
+          )
+
+          def require(condition, message):
+
+              if not condition:
+                  raise RuntimeError(message)
+
+          def normalize(value):
+
+              return re.sub(
+                  r"\s+", " ", str(value or "")
+              ).strip()
+
+          def digest(raw):
+
+              return hashlib.sha256(raw).hexdigest()
+
+          def fingerprint(value):
+
+              return digest(
+                  json.dumps(
+                      value,
+                      sort_keys=True,
+                      ensure_ascii=False
+                  ).encode("utf-8")
+              )
+
+          def locate(name):
+
+              direct = ROOT / name
+
+              if direct.is_file():
+                  return direct
+
+              matches = list(ROOT.rglob(name))
+
+              require(
+                  len(matches) == 1,
+                  "Missing or ambiguous file: " + name
+              )
+
+              return matches[0]
+
+          def load(path):
+
+              return json.loads(
+                  path.read_text(encoding="utf-8")
+              )
+
+          def save(name, data):
+
+              path = Path(name)
+              temporary = path.with_suffix(".tmp")
+
+              temporary.write_text(
+                  json.dumps(
+                      data,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False
+                  ),
+                  encoding="utf-8"
+              )
+
+              temporary.replace(path)
+
+          def official_url(url):
+
+              try:
+
+                  parsed = urlparse(url)
+
+                  return (
+                      parsed.scheme == "https"
+                      and parsed.hostname == "www.sec.gov"
+                      and parsed.username is None
+                      and parsed.password is None
+                      and parsed.port in (None, 443)
+                      and not parsed.query
+                      and not parsed.fragment
+                      and parsed.path.startswith(
+                          "/Archives/edgar/data/"
+                      )
+                  )
+
+              except Exception:
+
+                  return False
+
+          def parse_date(value):
+
+              value = normalize(value).replace(",", "")
+
+              for fmt in (
+                  "%Y-%m-%d",
+                  "%B %d %Y"
+              ):
+
+                  try:
+
+                      date = datetime.strptime(
+                          value, fmt
+                      ).date()
+
+                      if date.year >= 1990:
+
+                          return date.isoformat()
+
+                  except ValueError:
+
+                      pass
+
+              return None
+
+          def valid_past_date(value):
+
+              date = parse_date(value)
+
+              if not date:
+
+                  return None
+
+              if date > TODAY.isoformat():
+
+                  return None
+
+              return date
+
+          def extract_dates(text):
+
+              output = set()
+
+              for match in DATE_PATTERN.finditer(text):
+
+                  value = parse_date(match.group())
+
+                  if value:
+
+                      output.add(value)
+
+              return sorted(output)
+
+          def normalize_value(event_type, value):
+
+              if event_type == "REVERSE_SPLIT":
+
+                  match = re.fullmatch(
+                      r"\s*(\d{1,5})\s*"
+                      r"(?:-for-|for|:|to)"
+                      r"\s*(\d{1,5})\s*",
+                      str(value),
+                      re.I
+                  )
+
+                  if not match:
+
+                      return None
+
+                  first = int(match.group(1))
+                  second = int(match.group(2))
+
+                  if first <= 0 or second <= 0:
+
+                      return None
+
+                  return f"{first}:{second}"
+
+              if event_type not in (
+                  "SHARE_ISSUANCE",
+                  "OFFERING_CLOSING"
+              ):
+
+                  return None
+
+              if isinstance(value, bool):
+
+                  return None
+
+              text = str(value).replace(",", "")
+
+              if not re.fullmatch(r"\d+", text):
+
+                  return None
+
+              number = int(text)
+
+              return number if number > 0 else None
+
+          def share_class(text):
+
+              classes = set()
+
+              for match in CLASS_PATTERN.finditer(text):
+
+                  classes.add(
+                      "CLASS_" + match.group(1).upper()
+                  )
+
+              if len(classes) > 1:
+
+                  return "MULTIPLE_CLASSES_REVIEW"
+
+              if PREFERRED_PATTERN.search(text):
+
+                  if (
+                      COMMON_PATTERN.search(text)
+                      or ORDINARY_PATTERN.search(text)
+                      or classes
+                  ):
+
+                      return "MULTIPLE_CLASSES_REVIEW"
+
+                  return "PREFERRED"
+
+              if classes:
+
+                  return next(iter(classes))
+
+              if (
+                  COMMON_PATTERN.search(text)
+                  and ORDINARY_PATTERN.search(text)
+              ):
+
+                  return "COMMON_ORDINARY_REVIEW"
+
+              if COMMON_PATTERN.search(text):
+
+                  return "COMMON"
+
+              if ORDINARY_PATTERN.search(text):
+
+                  return "ORDINARY"
+
+              return "UNSPECIFIED"
+
+          def share_quantity_role(text):
+
+              roles = []
+
+              if AUTHORIZED_PATTERN.search(text):
+
+                  roles.append("AUTHORIZED")
+
+              if OUTSTANDING_PATTERN.search(text):
+
+                  roles.append("OUTSTANDING")
+
+              if POTENTIAL_PATTERN.search(text):
+
+                  roles.append("POTENTIAL")
+
+              if ISSUANCE_PATTERN.search(text):
+
+                  roles.append("ISSUANCE_CONTEXT")
+
+              if len(roles) > 1:
+
+                  return "MULTIPLE_QUANTITY_ROLES_REVIEW"
+
+              return (
+                  roles[0]
+                  if roles
+                  else "QUANTITY_ROLE_UNRESOLVED"
+              )
+
+          def event_types(text):
+
+              result = []
+
+              if SPLIT_PATTERN.search(text):
+
+                  result.append("REVERSE_SPLIT")
+
+              if ISSUANCE_PATTERN.search(text):
+
+                  result.append("SHARE_ISSUANCE")
+
+              if CLOSING_PATTERN.search(text):
+
+                  result.append("OFFERING_CLOSING")
+
+              return result
+
+          def context_roles(text):
+
+              roles = []
+
+              checks = [
+                  ("EXECUTION", EXECUTION_PATTERN),
+                  ("FUTURE", FUTURE_PATTERN),
+                  ("NEGATED", NEGATION_PATTERN),
+                  ("AGREEMENT", AGREEMENT_PATTERN),
+                  ("APPROVAL", APPROVAL_PATTERN),
+                  ("ANNOUNCEMENT", ANNOUNCEMENT_PATTERN),
+                  ("TRADING", TRADING_PATTERN),
+                  ("REGISTRATION", REGISTRATION_PATTERN)
+              ]
+
+              for role, pattern in checks:
+
+                  if pattern.search(text):
+
+                      roles.append(role)
+
+              return roles
+
+          def date_relation(date, baseline):
+
+              if not date:
+
+                  return "DATE_UNRESOLVED"
+
+              if date > TODAY.isoformat():
+
+                  return "FUTURE_DATE"
+
+              if date > baseline:
+
+                  return "POST_BASELINE"
+
+              if date == baseline:
+
+                  return "SAME_DATE_ORDER_UNRESOLVED"
+
+              return "PRE_BASELINE"
+
+          def identity_key(symbol, event_type, date, value):
+
+              date = valid_past_date(date)
+
+              value = normalize_value(
+                  event_type, value
+              )
+
+              if (
+                  symbol not in TARGETS
+                  or date is None
+                  or value is None
+              ):
+
+                  return None
+
+              return (
+                  symbol,
+                  event_type,
+                  date,
+                  value
+              )
+
+          def finding_values(finding, origin):
+
+              event_type = finding["event_type"]
+
+              if origin == "V210":
+
+                  raw_values = finding.get(
+                      "value_candidates", []
+                  )
+
+              elif event_type == "REVERSE_SPLIT":
+
+                  raw_values = finding.get(
+                      "ratio_candidates", []
+                  )
+
+              else:
+
+                  raw_values = finding.get(
+                      "share_quantity_candidates", []
+                  )
+
+              values = set()
+
+              for raw in raw_values:
+
+                  value = normalize_value(
+                      event_type, raw
+                  )
+
+                  if value is not None:
+
+                      values.add(value)
+
+              return sorted(values, key=str)
+
+          def canonical_evidence(finding, origin):
+
+              text = normalize(
+                  finding.get("evidence")
+              )
+
+              event_type = finding["event_type"]
+
+              values = finding_values(
+                  finding, origin
+              )
+
+              date = valid_past_date(
+                  finding.get("event_date_candidate")
+              )
+
+              expected_status = (
+                  "DEEP_DATE_CANDIDATE"
+                  if origin == "V210"
+                  else "SEMANTIC_DATE_CANDIDATE"
+              )
+
+              reasons = []
+
+              if finding.get("symbol") not in TARGETS:
+
+                  reasons.append("UNKNOWN_SYMBOL")
+
+              if not official_url(
+                  finding.get("source_url", "")
+              ):
+
+                  reasons.append("NONOFFICIAL_SOURCE")
+
+              if not re.fullmatch(
+                  r"[a-f0-9]{64}",
+                  str(
+                      finding.get(
+                          "document_sha256", ""
+                      )
+                  )
+              ):
+
+                  reasons.append("INVALID_DOCUMENT_HASH")
+
+              if str(
+                  finding.get("form", "")
+              ).upper() == "EFFECT":
+
+                  reasons.append("EFFECT_EXCLUDED")
+
+              if finding.get(
+                  "classification"
+              ) != "EXECUTION_CANDIDATE":
+
+                  reasons.append(
+                      "NOT_PURE_EXECUTION_CANDIDATE"
+                  )
+
+              if finding.get(
+                  "date_status"
+              ) != expected_status:
+
+                  reasons.append("DATE_NOT_ACCEPTED")
+
+              if not date:
+
+                  reasons.append("DATE_UNRESOLVED")
+
+              if len(values) != 1:
+
+                  reasons.append("VALUE_NOT_UNIQUE")
+
+              if finding.get("context_truncated"):
+
+                  reasons.append("TRUNCATED_CONTEXT")
+
+              security_class = share_class(text)
+
+              quantity_role = share_quantity_role(text)
+
+              if event_type != "REVERSE_SPLIT":
+
+                  if security_class in (
+                      "PREFERRED",
+                      "MULTIPLE_CLASSES_REVIEW",
+                      "COMMON_ORDINARY_REVIEW"
+                  ):
+
+                      reasons.append(
+                          "SECURITY_CLASS_REVIEW_REQUIRED"
+                      )
+
+                  if quantity_role != "ISSUANCE_CONTEXT":
+
+                      reasons.append(
+                          "QUANTITY_ROLE_REVIEW_REQUIRED"
+                      )
+
+              key = None
+
+              if not reasons:
+
+                  key = identity_key(
+                      finding["symbol"],
+                      event_type,
+                      date,
+                      values[0]
+                  )
+
+              return {
+                  "symbol": finding["symbol"],
+                  "event_type": event_type,
+                  "origin": origin,
+                  "accession":
+                      finding.get("accession"),
+                  "source_url":
+                      finding.get("source_url"),
+                  "document_sha256":
+                      finding.get("document_sha256"),
+                  "original_evidence_fingerprint":
+                      finding.get("evidence_fingerprint"),
+                  "evidence_fingerprint":
+                      fingerprint({
+                          "symbol": finding["symbol"],
+                          "event_type": event_type,
+                          "text": text.lower()
+                      }),
+                  "classification":
+                      finding.get("classification"),
+                  "date_status":
+                      finding.get("date_status"),
+                  "event_date_candidate": date,
+                  "value_candidates": values,
+                  "security_class_candidate":
+                      security_class,
+                  "quantity_role_candidate":
+                      quantity_role,
+                  "context_roles":
+                      context_roles(text),
+                  "evidence": text,
+                  "candidate_identity":
+                      list(key) if key else None,
+                  "eligible_for_candidate_association":
+                      key is not None,
+                  "review_reasons": reasons,
+                  "security_class_verified": False,
+                  "execution_verified": False,
+                  "event_date_verified": False,
+                  "capital_adjustment_applied": False,
+                  "verified": False
+              }
+
+          def audit_dates(old_findings, deep_findings):
+
+              def dated(items, origin):
+
+                  expected = (
+                      "DEEP_DATE_CANDIDATE"
+                      if origin == "V210"
+                      else "SEMANTIC_DATE_CANDIDATE"
+                  )
+
+                  result = []
+
+                  for finding in items:
+
+                      if finding.get(
+                          "date_status"
+                      ) != expected:
+
+                          continue
+
+                      date = valid_past_date(
+                          finding.get(
+                              "event_date_candidate"
+                          )
+                      )
+
+                      if not date:
+
+                          continue
+
+                      values = finding_values(
+                          finding, origin
+                      )
+
+                      result.append({
+                          "symbol": finding["symbol"],
+                          "event_type":
+                              finding["event_type"],
+                          "accession":
+                              finding.get("accession"),
+                          "document_sha256":
+                              finding.get("document_sha256"),
+                          "date": date,
+                          "values": values,
+                          "origin": origin,
+                          "source_url":
+                              finding.get("source_url"),
+                          "evidence_fingerprint":
+                              finding.get(
+                                  "evidence_fingerprint"
+                              )
+                      })
+
+                  return result
+
+              old = dated(old_findings, "V208")
+              deep = dated(deep_findings, "V210")
+
+              def key(item):
+
+                  return (
+                      item["symbol"],
+                      item["event_type"],
+                      item["accession"],
+                      item["document_sha256"],
+                      item["date"],
+                      tuple(item["values"])
+                  )
+
+              old_keys = {
+                  key(item) for item in old
+              }
+
+              deep_keys = {
+                  key(item) for item in deep
+              }
+
+              shared = old_keys & deep_keys
+
+              output = []
+
+              for item in old + deep:
+
+                  item_key = key(item)
+
+                  if item_key in shared:
+
+                      status = "BOTH_ANALYZERS_AGREE"
+
+                  elif item["origin"] == "V208":
+
+                      status = "SEMANTIC_ONLY_REVIEW"
+
+                  else:
+
+                      status = "DEEP_ONLY_REVIEW"
+
+                  output.append({
+                      **item,
+                      "audit_status": status,
+                      "verified": False
+                  })
+
+              return {
+                  "semantic_dated_records": len(old),
+                  "deep_dated_records": len(deep),
+                  "semantic_unique_keys": len(old_keys),
+                  "deep_unique_keys": len(deep_keys),
+                  "shared_candidate_keys": len(shared),
+                  "semantic_only_keys":
+                      len(old_keys - deep_keys),
+                  "deep_only_keys":
+                      len(deep_keys - old_keys),
+                  "records": output,
+                  "accuracy_verified": False
+              }
+
+          def neighbor_review(finding, baseline):
+
+              neighbors = finding.get(
+                  "neighboring_evidence", []
+              )
+
+              if not neighbors:
+
+                  return None
+
+              result = {
+                  "symbol": finding["symbol"],
+                  "event_type":
+                      finding["event_type"],
+                  "accession":
+                      finding.get("accession"),
+                  "source_url":
+                      finding.get("source_url"),
+                  "document_sha256":
+                      finding.get("document_sha256"),
+                  "evidence_fingerprint":
+                      finding.get("evidence_fingerprint"),
+                  "block_id":
+                      finding.get("block_id"),
+                  "original_date_candidate":
+                      finding.get("event_date_candidate"),
+                  "original_date_status":
+                      finding.get("date_status"),
+                  "neighbor_reviews": [],
+                  "recovered_date_candidate": None,
+                  "date_recovery_status":
+                      "NEIGHBOR_REVIEW_REQUIRED",
+                  "execution_verified": False,
+                  "event_date_verified": False,
+                  "capital_adjustment_applied": False,
+                  "verified": False
+              }
+
+              original_text = normalize(
+                  finding.get("evidence")
+              )
+
+              original_roles = context_roles(
+                  original_text
+              )
+
+              accepted_dates = set()
+
+              for neighbor in neighbors:
+
+                  text = normalize(
+                      neighbor.get("evidence")
+                  )
+
+                  dates = extract_dates(text)
+
+                  types = event_types(text)
+
+                  roles = context_roles(text)
+
+                  neighbor_id = neighbor.get(
+                      "block_id"
+                  )
+
+                  original_id = finding.get(
+                      "block_id"
+                  )
+
+                  adjacent = (
+                      isinstance(neighbor_id, int)
+                      and isinstance(original_id, int)
+                      and abs(
+                          neighbor_id - original_id
+                      ) == 1
+                  )
+
+                  status = "NEIGHBOR_NOT_RESOLVED"
+
+                  if not adjacent:
+
+                      status = "NONADJACENT_BLOCK"
+
+                  elif len(dates) != 1:
+
+                      status = "NEIGHBOR_DATE_AMBIGUOUS"
+
+                  elif not valid_past_date(dates[0]):
+
+                      status = "NEIGHBOR_DATE_INVALID"
+
+                  elif types != [
+                      finding["event_type"]
+                  ]:
+
+                      status = "EVENT_IDENTITY_UNRESOLVED"
+
+                  elif roles != ["EXECUTION"]:
+
+                      status = "NEIGHBOR_ROLE_UNRESOLVED"
+
+                  elif finding.get(
+                      "classification"
+                  ) != "EXECUTION_CANDIDATE":
+
+                      status = "ORIGINAL_EXECUTION_UNRESOLVED"
+
+                  elif original_roles != ["EXECUTION"]:
+
+                      status = "ORIGINAL_ROLE_UNRESOLVED"
+
+                  elif finding.get(
+                      "date_status"
+                  ) != "EXECUTION_DATE_NOT_FOUND":
+
+                      status = "DATE_RECOVERY_NOT_APPLICABLE"
+
+                  elif finding.get("context_truncated"):
+
+                      status = "TRUNCATED_CONTEXT"
+
+                  elif str(
+                      finding.get("form", "")
+                  ).upper() == "EFFECT":
+
+                      status = "EFFECT_EXCLUDED"
+
+                  else:
+
+                      status = (
+                          "NEIGHBOR_DATE_HYPOTHESIS"
+                      )
+
+                      accepted_dates.add(dates[0])
+
+                  result["neighbor_reviews"].append({
+                      "block_id": neighbor_id,
+                      "dates": dates,
+                      "event_types": types,
+                      "context_roles": roles,
+                      "status": status,
+                      "evidence": text,
+                      "verified": False
+                  })
+
+              if len(accepted_dates) == 1:
+
+                  date = next(iter(accepted_dates))
+
+                  result[
+                      "recovered_date_candidate"
+                  ] = date
+
+                  result[
+                      "date_recovery_status"
+                  ] = "UNVERIFIED_NEIGHBOR_DATE_HYPOTHESIS"
+
+                  result["date_relation"] = date_relation(
+                      date, baseline
+                  )
+
+              elif len(accepted_dates) > 1:
+
+                  result[
+                      "date_recovery_status"
+                  ] = "CONFLICTING_NEIGHBOR_DATES"
+
+              else:
+
+                  result[
+                      "date_recovery_status"
+                  ] = "NO_SAFE_DATE_HYPOTHESIS"
+
+              return result
+
+          def build_identity_index(evidence):
+
+              index = defaultdict(list)
+
+              for item in evidence:
+
+                  key = item.get(
+                      "candidate_identity"
+                  )
+
+                  if key is None:
+
+                      continue
+
+                  index[tuple(key)].append(item)
+
+              return index
+
+          def unique_evidence(items):
+
+              output = {}
+
+              for item in items:
+
+                  key = (
+                      item["symbol"],
+                      item["event_type"],
+                      item["accession"],
+                      item["document_sha256"],
+                      item["evidence_fingerprint"]
+                  )
+
+                  if key not in output:
+
+                      output[key] = dict(item)
+
+                      output[key]["origins"] = [
+                          item["origin"]
+                      ]
+
+                  else:
+
+                      origins = set(
+                          output[key]["origins"]
+                      )
+
+                      origins.add(item["origin"])
+
+                      output[key]["origins"] = sorted(
+                          origins
+                      )
+
+              return list(output.values())
+
+          def associate_groups(groups, index):
+
+              output = []
+
+              for original in groups:
+
+                  group = dict(original)
+
+                  key = identity_key(
+                      group["symbol"],
+                      group["event_type"],
+                      group["event_date_candidate"],
+                      group["event_value_candidate"]
+                  )
+
+                  candidates = unique_evidence(
+                      index.get(key, [])
+                  )
+
+                  links = []
+
+                  for item in candidates:
+
+                      if item["accession"] in group[
+                          "accessions"
+                      ]:
+
+                          status = (
+                              "SAME_FILING_SUPPORT_CANDIDATE"
+                          )
+
+                      else:
+
+                          status = (
+                              "CROSS_FILING_SUPPORT_CANDIDATE"
+                          )
+
+                      links.append({
+                          "association_status": status,
+                          "accession":
+                              item["accession"],
+                          "source_url":
+                              item["source_url"],
+                          "document_sha256":
+                              item["document_sha256"],
+                          "evidence_fingerprint":
+                              item["evidence_fingerprint"],
+                          "origins":
+                              item["origins"],
+                          "security_class_candidate":
+                              item[
+                                  "security_class_candidate"
+                              ],
+                          "quantity_role_candidate":
+                              item[
+                                  "quantity_role_candidate"
+                              ],
+                          "verified": False
+                      })
+
+                  group["candidate_identity"] = (
+                      list(key) if key else None
+                  )
+
+                  group["hybrid_evidence_links"] = links
+
+                  group["hybrid_association_counts"] = dict(
+                      Counter(
+                          link["association_status"]
+                          for link in links
+                      )
+                  )
+
+                  group["distinct_support_accessions"] = (
+                      len({
+                          link["accession"]
+                          for link in links
+                      })
+                  )
+
+                  group["distinct_support_documents"] = (
+                      len({
+                          link["document_sha256"]
+                          for link in links
+                      })
+                  )
+
+                  group["event_identity_verified"] = False
+                  group["independent_confirmation"] = False
+                  group["execution_verified"] = False
+                  group["event_date_verified"] = False
+                  group["capital_adjustment_applied"] = False
+                  group["verified"] = False
+
+                  output.append(group)
+
+              return output
+
+          def review_conflicts(conflicts, evidence):
+
+              output = []
+
+              for conflict in conflicts:
+
+                  symbol = conflict["symbol"]
+
+                  event_type = conflict["event_type"]
+
+                  date = conflict[
+                      "event_date_candidate"
+                  ]
+
+                  accession = conflict["accession"]
+
+                  relevant = [
+                      item
+                      for item in evidence
+                      if item["symbol"] == symbol
+                      and item["event_type"] == event_type
+                      and item["accession"] == accession
+                      and item[
+                          "event_date_candidate"
+                      ] == date
+                  ]
+
+                  values = set()
+
+                  for value in conflict.get(
+                      "candidate_values", []
+                  ):
+
+                      normalized = normalize_value(
+                          event_type, value
+                      )
+
+                      if normalized is not None:
+
+                          values.add(normalized)
+
+                  candidates = []
+
+                  for item in relevant:
+
+                      for value in item[
+                          "value_candidates"
+                      ]:
+
+                          if value not in values:
+
+                              continue
+
+                          candidates.append({
+                              "value": value,
+                              "origin":
+                                  item["origin"],
+                              "security_class":
+                                  item[
+                                      "security_class_candidate"
+                                  ],
+                              "quantity_role":
+                                  item[
+                                      "quantity_role_candidate"
+                                  ],
+                              "context_roles":
+                                  item["context_roles"],
+                              "eligible":
+                                  item[
+                                      "eligible_for_candidate_association"
+                                  ],
+                              "review_reasons":
+                                  item["review_reasons"],
+                              "source_url":
+                                  item["source_url"],
+                              "document_sha256":
+                                  item["document_sha256"],
+                              "evidence_fingerprint":
+                                  item[
+                                      "evidence_fingerprint"
+                                  ],
+                              "evidence":
+                                  item["evidence"]
+                          })
+
+                  eligible_values = {
+                      item["value"]
+                      for item in candidates
+                      if item["eligible"]
+                  }
+
+                  known_classes = {
+                      item["security_class"]
+                      for item in candidates
+                      if item["security_class"] not in (
+                          "UNSPECIFIED",
+                          "MULTIPLE_CLASSES_REVIEW",
+                          "COMMON_ORDINARY_REVIEW"
+                      )
+                  }
+
+                  quantity_roles = {
+                      item["quantity_role"]
+                      for item in candidates
+                  }
+
+                  if not candidates:
+
+                      status = (
+                          "CONFLICT_EVIDENCE_NOT_RECOVERED"
+                      )
+
+                  elif len(known_classes) > 1:
+
+                      status = (
+                          "POSSIBLE_SECURITY_CLASS_DIFFERENCE"
+                      )
+
+                  elif len(quantity_roles) > 1:
+
+                      status = (
+                          "POSSIBLE_QUANTITY_ROLE_DIFFERENCE"
+                      )
+
+                  elif len(eligible_values) > 1:
+
+                      status = (
+                          "MULTIPLE_ELIGIBLE_VALUES_REVIEW"
+                      )
+
+                  elif len(eligible_values) == 1:
+
+                      status = (
+                          "ONE_ELIGIBLE_VALUE_NOT_RESOLVED"
+                      )
+
+                  else:
+
+                      status = (
+                          "INSUFFICIENT_ELIGIBLE_EVIDENCE"
+                      )
+
+                  output.append({
+                      "symbol": symbol,
+                      "event_type": event_type,
+                      "event_date_candidate": date,
+                      "accession": accession,
+                      "original_conflict": conflict,
+                      "candidate_values":
+                          sorted(values, key=str),
+                      "eligible_values":
+                          sorted(
+                              eligible_values,
+                              key=str
+                          ),
+                      "evidence_records": candidates,
+                      "review_status": status,
+                      "same_event_identity_verified": False,
+                      "conflict_resolved": False,
+                      "conflict_verified": False,
+                      "selected_value": None,
+                      "capital_adjustment_applied": False,
+                      "verified": False
+                  })
+
+              return output
+
+          def self_tests():
+
+              tests = []
+
+              def check(condition, name):
+
+                  require(
+                      condition,
+                      "SELF TEST FAILED: " + name
+                  )
+
+                  tests.append(name)
+
+                  print("PASS:", name)
+
+              check(
+                  parse_date("November 13, 2025")
+                  == "2025-11-13",
+                  "Written date parsing"
+              )
+
+              check(
+                  parse_date("2025-11-13")
+                  == "2025-11-13",
+                  "ISO date parsing"
+              )
+
+              check(
+                  parse_date("2025-02-30") is None,
+                  "Invalid date protection"
+              )
+
+              check(
+                  valid_past_date("2099-01-01") is None,
+                  "Future date protection"
+              )
+
+              check(
+                  valid_past_date(None) is None,
+                  "Missing date protection"
+              )
+
+              check(
+                  normalize_value(
+                      "REVERSE_SPLIT", "1-for-20"
+                  ) == "1:20",
+                  "Ratio normalization"
+              )
+
+              check(
+                  normalize_value(
+                      "REVERSE_SPLIT", "0:20"
+                  ) is None,
+                  "Zero ratio rejected"
+              )
+
+              check(
+                  normalize_value(
+                      "REVERSE_SPLIT", "1:20 or 1:30"
+                  ) is None,
+                  "Ambiguous ratio rejected"
+              )
+
+              check(
+                  normalize_value(
+                      "SHARE_ISSUANCE", "500,000"
+                  ) == 500000,
+                  "Share quantity normalization"
+              )
+
+              check(
+                  normalize_value(
+                      "SHARE_ISSUANCE", True
+                  ) is None,
+                  "Boolean quantity rejected"
+              )
+
+              check(
+                  normalize_value(
+                      "SHARE_ISSUANCE", "0"
+                  ) is None,
+                  "Zero share quantity rejected"
+              )
+
+              check(
+                  normalize_value(
+                      "SHARE_ISSUANCE", "1.5"
+                  ) is None,
+                  "Fractional quantity rejected"
+              )
+
+              check(
+                  share_class(
+                      "500 common shares"
+                  ) == "COMMON",
+                  "Common shares classification"
+              )
+
+              check(
+                  share_class(
+                      "500 ordinary shares"
+                  ) == "ORDINARY",
+                  "Ordinary shares classification"
+              )
+
+              check(
+                  share_class(
+                      "500 preferred shares"
+                  ) == "PREFERRED",
+                  "Preferred shares classification"
+              )
+
+              check(
+                  share_class(
+                      "Class A ordinary shares"
+                  ) == "CLASS_A",
+                  "Class A shares"
+              )
+
+              check(
+                  share_class(
+                      "Class A shares and Class B shares"
+                  ) == "MULTIPLE_CLASSES_REVIEW",
+                  "Multiple share classes"
+              )
+
+              check(
+                  share_class(
+                      "Common stock and preferred stock"
+                  ) == "MULTIPLE_CLASSES_REVIEW",
+                  "Mixed security class protection"
+              )
+
+              check(
+                  share_class("500 shares")
+                  == "UNSPECIFIED",
+                  "Unknown class not assumed"
+              )
+
+              check(
+                  share_quantity_role(
+                      "Authorized shares"
+                  ) == "AUTHORIZED",
+                  "Authorized shares separation"
+              )
+
+              check(
+                  share_quantity_role(
+                      "500 shares outstanding"
+                  ) == "OUTSTANDING",
+                  "Outstanding shares separation"
+              )
+
+              check(
+                  share_quantity_role(
+                      "Shares issuable upon exercise"
+                  ) == "POTENTIAL",
+                  "Potential shares separation"
+              )
+
+              check(
+                  share_quantity_role(
+                      "The company issued 500 common shares"
+                  ) == "ISSUANCE_CONTEXT",
+                  "Issued shares separation"
+              )
+
+              check(
+                  share_quantity_role(
+                      "The company issued 500 shares "
+                      "and 1000 shares outstanding"
+                  ) == "MULTIPLE_QUANTITY_ROLES_REVIEW",
+                  "Mixed quantity role protection"
+              )
+
+              check(
+                  identity_key(
+                      "CHGA",
+                      "REVERSE_SPLIT",
+                      "2025-11-13",
+                      "1-for-20"
+                  ) == (
+                      "CHGA",
+                      "REVERSE_SPLIT",
+                      "2025-11-13",
+                      "1:20"
+                  ),
+                  "Canonical event candidate identity"
+              )
+
+              check(
+                  identity_key(
+                      "UNKNOWN",
+                      "REVERSE_SPLIT",
+                      "2025-11-13",
+                      "1:20"
+                  ) is None,
+                  "Unknown symbol rejected"
+              )
+
+              check(
+                  identity_key(
+                      "CHGA",
+                      "REVERSE_SPLIT",
+                      None,
+                      "1:20"
+                  ) is None,
+                  "Missing event date rejected"
+              )
+
+              check(
+                  identity_key(
+                      "CHGA",
+                      "REVERSE_SPLIT",
+                      "2025-11-13",
+                      None
+                  ) is None,
+                  "Missing event value rejected"
+              )
+
+              check(
+                  official_url(
+                      "https://www.sec.gov/Archives/edgar/data/123/a.htm"
+                  ),
+                  "Official source validation"
+              )
+
+              check(
+                  not official_url(
+                      "https://www.sec.gov.example.com/Archives/edgar/data/123/a.htm"
+                  ),
+                  "False source rejected"
+              )
+
+              check(
+                  context_roles(
+                      "The company entered into an agreement"
+                  ) == ["AGREEMENT"],
+                  "Agreement role"
+              )
+
+              check(
+                  context_roles(
+                      "Shareholders approved the split"
+                  ) == ["APPROVAL"],
+                  "Approval role"
+              )
+
+              check(
+                  context_roles(
+                      "The company announced the split"
+                  ) == ["ANNOUNCEMENT"],
+                  "Announcement role"
+              )
+
+              check(
+                  context_roles(
+                      "Shares began trading"
+                  ) == ["TRADING"],
+                  "Trading role"
+              )
+
+              check(
+                  context_roles(
+                      "The company implemented a reverse stock split"
+                  ) == ["EXECUTION"],
+                  "Execution role"
+              )
+
+              sample = {
+                  "symbol": "CHGA",
+                  "event_type": "REVERSE_SPLIT",
+                  "accession": "TEST-ACCESSION",
+                  "source_url":
+                      "https://www.sec.gov/Archives/edgar/data/123/a.htm",
+                  "document_sha256": "a" * 64,
+                  "form": "8-K",
+                  "classification":
+                      "EXECUTION_CANDIDATE",
+                  "date_status":
+                      "DEEP_DATE_CANDIDATE",
+                  "event_date_candidate":
+                      "2025-11-13",
+                  "value_candidates": ["1:20"],
+                  "evidence":
+                      "On November 13, 2025, the company "
+                      "implemented a 1-for-20 reverse stock split.",
+                  "context_truncated": False,
+                  "block_id": 2
+              }
+
+              candidate = canonical_evidence(
+                  sample, "V210"
+              )
+
+              check(
+                  candidate[
+                      "eligible_for_candidate_association"
+                  ],
+                  "Valid candidate association"
+              )
+
+              check(
+                  not canonical_evidence(
+                      dict(sample, form="EFFECT"),
+                      "V210"
+                  )[
+                      "eligible_for_candidate_association"
+                  ],
+                  "EFFECT exclusion"
+              )
+
+              check(
+                  not canonical_evidence(
+                      dict(
+                          sample,
+                          context_truncated=True
+                      ),
+                      "V210"
+                  )[
+                      "eligible_for_candidate_association"
+                  ],
+                  "Truncated evidence protection"
+              )
+
+              check(
+                  not canonical_evidence(
+                      dict(
+                          sample,
+                          value_candidates=[
+                              "1:20", "1:30"
+                          ]
+                      ),
+                      "V210"
+                  )[
+                      "eligible_for_candidate_association"
+                  ],
+                  "Multiple event values blocked"
+              )
+
+              check(
+                  candidate["verified"] is False,
+                  "Candidate not verified"
+              )
+
+              check(
+                  len(unique_evidence([
+                      candidate, candidate
+                  ])) == 1,
+                  "Duplicate evidence removed"
+              )
+
+              semantic = dict(
+                  sample,
+                  date_status="SEMANTIC_DATE_CANDIDATE",
+                  ratio_candidates=["1:20"]
+              )
+
+              audit = audit_dates(
+                  [semantic], [sample]
+              )
+
+              check(
+                  audit["shared_candidate_keys"] == 1,
+                  "Hybrid analyzer agreement"
+              )
+
+              audit = audit_dates(
+                  [semantic],
+                  [
+                      dict(
+                          sample,
+                          event_date_candidate="2025-11-14"
+                      )
+                  ]
+              )
+
+              check(
+                  audit["semantic_only_keys"] == 1
+                  and audit["deep_only_keys"] == 1,
+                  "Analyzer difference preserved"
+              )
+
+              group = {
+                  "symbol": "CHGA",
+                  "event_type": "REVERSE_SPLIT",
+                  "event_date_candidate": "2025-11-13",
+                  "event_value_candidate": "1:20",
+                  "accessions": ["TEST-ACCESSION"]
+              }
+
+              index = build_identity_index(
+                  [candidate]
+              )
+
+              associated = associate_groups(
+                  [group], index
+              )
+
+              check(
+                  associated[0][
+                      "hybrid_association_counts"
+                  ].get(
+                      "SAME_FILING_SUPPORT_CANDIDATE"
+                  ) == 1,
+                  "Same filing support"
+              )
+
+              check(
+                  associated[0][
+                      "independent_confirmation"
+                  ] is False,
+                  "Same filing not independent"
+              )
+
+              cross = dict(
+                  candidate,
+                  accession="SECOND-ACCESSION"
+              )
+
+              associated = associate_groups(
+                  [group],
+                  build_identity_index([cross])
+              )
+
+              check(
+                  associated[0][
+                      "hybrid_association_counts"
+                  ].get(
+                      "CROSS_FILING_SUPPORT_CANDIDATE"
+                  ) == 1,
+                  "Cross filing support candidate"
+              )
+
+              check(
+                  associated[0]["verified"] is False,
+                  "Cross filing not automatic verification"
+              )
+
+              associated = associate_groups(
+                  [dict(group, symbol="NXL")],
+                  index
+              )
+
+              check(
+                  not associated[0][
+                      "hybrid_evidence_links"
+                  ],
+                  "Cross company association blocked"
+              )
+
+              neighbor_sample = dict(
+                  sample,
+                  date_status="EXECUTION_DATE_NOT_FOUND",
+                  event_date_candidate=None,
+                  evidence=(
+                      "The company implemented "
+                      "a 1-for-20 reverse stock split."
+                  ),
+                  neighboring_evidence=[
+                      {
+                          "block_id": 3,
+                          "evidence":
+                              "On November 13, 2025, "
+                              "the company implemented "
+                              "a reverse stock split."
+                      }
+                  ]
+              )
+
+              recovered = neighbor_review(
+                  neighbor_sample,
+                  "2025-01-01"
+              )
+
+              check(
+                  recovered[
+                      "recovered_date_candidate"
+                  ] == "2025-11-13",
+                  "Neighbor date hypothesis"
+              )
+
+              check(
+                  recovered[
+                      "event_date_verified"
+                  ] is False,
+                  "Neighbor date not verified"
+              )
+
+              blocked = dict(
+                  neighbor_sample,
+                  neighboring_evidence=[
+                      {
+                          "block_id": 3,
+                          "evidence":
+                              "On November 13, 2025, "
+                              "shareholders approved "
+                              "the reverse stock split."
+                      }
+                  ]
+              )
+
+              check(
+                  neighbor_review(
+                      blocked, "2025-01-01"
+                  )[
+                      "recovered_date_candidate"
+                  ] is None,
+                  "Neighbor approval date blocked"
+              )
+
+              check(
+                  neighbor_review(
+                      dict(
+                          neighbor_sample,
+                          form="EFFECT"
+                      ),
+                      "2025-01-01"
+                  )[
+                      "recovered_date_candidate"
+                  ] is None,
+                  "Neighbor EFFECT protection"
+              )
+
+              conflict = {
+                  "symbol": "CHGA",
+                  "event_type": "REVERSE_SPLIT",
+                  "event_date_candidate": "2025-11-13",
+                  "accession": "TEST-ACCESSION",
+                  "candidate_values": ["1:20", "1:30"]
+              }
+
+              reviewed = review_conflicts(
+                  [conflict], [candidate]
+              )
+
+              check(
+                  reviewed[0][
+                      "conflict_resolved"
+                  ] is False,
+                  "Conflict not automatically resolved"
+              )
+
+              check(
+                  reviewed[0][
+                      "selected_value"
+                  ] is None,
+                  "No automatic conflicting value selection"
+              )
+
+              check(
+                  date_relation(
+                      "2025-01-01", "2025-01-01"
+                  ) == "SAME_DATE_ORDER_UNRESOLVED",
+                  "Same date order protection"
+              )
+
+              check(
+                  MARKET_CAP_LIMIT == 5000000,
+                  "Market cap limit preserved"
+              )
+
+              check(
+                  SHORT_MIN == 0 and SHORT_MAX == 10000,
+                  "Short range preserved"
+              )
+
+              return len(tests)
+
+          def main():
+
+              print(VERSION)
+
+              new_tests = self_tests()
+
+              names = {
+                  "report":
+                      "capital-intelligence-v210.json",
+                  "diagnostic":
+                      "capital-diagnostic-v210.json",
+                  "memory":
+                      "capital-memory-v210.json",
+                  "manifest":
+                      "capital-source-manifest-v210.json",
+                  "semantic_report":
+                      "capital-intelligence-v208.json",
+                  "exhibit_report":
+                      "capital-intelligence-v209.json"
+              }
+
+              paths = {
+                  key: locate(name)
+                  for key, name in names.items()
+              }
+
+              hashes = {
+                  key: digest(path.read_bytes())
+                  for key, path in paths.items()
+              }
+
+              inherited = {
+                  key: load(path)
+                  for key, path in paths.items()
+              }
+
+              previous = inherited["diagnostic"]
+
+              require(
+                  previous["version"]
+                  == "CAPITAL-INTELLIGENCE-V2.1.0",
+                  "Incorrect inherited version"
+              )
+
+              for key in (
+                  "test_passed",
+                  "capital_protection_ok",
+                  "inherited_memory_preserved",
+                  "canonical_timeline_preserved",
+                  "document_hashes_verified",
+                  "bounded_deep_review_completed",
+                  "missing_is_not_zero"
+              ):
+
+                  require(
+                      previous.get(key) is True,
+                      "Inherited protection failed: " + key
+                  )
+
+              require(
+                  previous["self_tests_passed"] == 376,
+                  "Inherited test count mismatch"
+              )
+
+              require(
+                  previous["final_verified_matches"] == 0,
+                  "Unexpected verified matches"
+              )
+
+              report = inherited["report"]
+
+              semantic = inherited[
+                  "semantic_report"
+              ]["semantic_findings"]
+
+              exhibits = inherited[
+                  "exhibit_report"
+              ]["exhibit_findings"]
+
+              deep = report["deep_findings"]
+
+              groups = report[
+                  "associated_event_groups"
+              ]
+
+              conflicts = report["possible_conflicts"]
+
+              unresolved = report[
+                  "unresolved_evidence"
+              ]
+
+              documents = report["document_reviews"]
+
+              rows = report["results"]
+
+              require(
+                  len(semantic) == 912,
+                  "Semantic evidence count mismatch"
+              )
+
+              require(
+                  len(exhibits) == 156,
+                  "Exhibit evidence count mismatch"
+              )
+
+              require(
+                  len(deep) == 1089,
+                  "Deep evidence count mismatch"
+              )
+
+              require(
+                  len(groups) == 33,
+                  "Event group count mismatch"
+              )
+
+              require(
+                  len(conflicts) == 4,
+                  "Conflict count mismatch"
+              )
+
+              require(
+                  len(unresolved) == 1055,
+                  "Unresolved evidence count mismatch"
+              )
+
+              require(
+                  len(documents) == 64,
+                  "Document count mismatch"
+              )
+
+              require(
+                  len(rows) == 14
+                  and len({
+                      row["symbol"]
+                      for row in rows
+                  }) == 14,
+                  "Market symbol count mismatch"
+              )
+
+              baselines = {
+                  item["symbol"]:
+                      item["baseline_date"]
+                  for item in report["deep_reviews"]
+              }
+
+              require(
+                  set(baselines) == TARGETS,
+                  "Baseline coverage mismatch"
+              )
+
+              verified_documents = set()
+
+              for document in documents:
+
+                  expected = document[
+                      "document_sha256"
+                  ]
+
+                  require(
+                      re.fullmatch(
+                          r"[a-f0-9]{64}", expected
+                      ) is not None,
+                      "Invalid document hash"
+                  )
+
+                  directory = (
+                      "sec-documents-v209"
+                      if document["source_kind"]
+                      == "EXHIBIT"
+                      else "sec-documents-v2071"
+                  )
+
+                  matches = [
+                      path
+                      for path in ROOT.rglob(
+                          expected + ".html"
+                      )
+                      if path.parent.name == directory
+                  ]
+
+                  require(
+                      bool(matches),
+                      "Missing preserved document"
+                  )
+
+                  for path in matches:
+
+                      require(
+                          digest(path.read_bytes())
+                          == expected,
+                          "Preserved document hash mismatch"
+                      )
+
+                  verified_documents.add((
+                      document["symbol"],
+                      document["accession"],
+                      expected,
+                      document["source_url"]
+                  ))
+
+              evidence = []
+
+              for origin, findings in (
+                  ("V208", semantic),
+                  ("V209", exhibits),
+                  ("V210", deep)
+              ):
+
+                  for finding in findings:
+
+                      document_key = (
+                          finding["symbol"],
+                          finding["accession"],
+                          finding["document_sha256"],
+                          finding["source_url"]
+                      )
+
+                      require(
+                          document_key
+                          in verified_documents,
+                          "Evidence source not in manifest"
+                      )
+
+                      item = canonical_evidence(
+                          finding, origin
+                      )
+
+                      evidence.append(item)
+
+              audit = audit_dates(
+                  semantic, deep
+              )
+
+              require(
+                  audit["semantic_dated_records"] == 117,
+                  "Semantic date count mismatch"
+              )
+
+              require(
+                  audit["deep_dated_records"] == 56,
+                  "Deep date count mismatch"
+              )
+
+              neighbor_results = []
+
+              for finding in deep:
+
+                  result = neighbor_review(
+                      finding,
+                      baselines[finding["symbol"]]
+                  )
+
+                  if result is not None:
+
+                      neighbor_results.append(result)
+
+              require(
+                  len(neighbor_results) == 338,
+                  "Neighbor context count mismatch"
+              )
+
+              index = build_identity_index(
+                  evidence
+              )
+
+              associated = associate_groups(
+                  groups, index
+              )
+
+              conflict_reviews = review_conflicts(
+                  conflicts, evidence
+              )
+
+              symbol_reviews = []
+
+              for symbol in sorted(TARGETS):
+
+                  symbol_evidence = [
+                      item
+                      for item in evidence
+                      if item["symbol"] == symbol
+                  ]
+
+                  symbol_groups = [
+                      item
+                      for item in associated
+                      if item["symbol"] == symbol
+                  ]
+
+                  symbol_neighbors = [
+                      item
+                      for item in neighbor_results
+                      if item["symbol"] == symbol
+                  ]
+
+                  symbol_conflicts = [
+                      item
+                      for item in conflict_reviews
+                      if item["symbol"] == symbol
+                  ]
+
+                  counts = Counter()
+
+                  for group in symbol_groups:
+
+                      counts.update(
+                          group[
+                              "hybrid_association_counts"
+                          ]
+                      )
+
+                  result = {
+                      "symbol": symbol,
+                      "baseline_date": baselines[symbol],
+                      "hybrid_evidence_records":
+                          len(symbol_evidence),
+                      "eligible_evidence_records": sum(
+                          item[
+                              "eligible_for_candidate_association"
+                          ]
+                          for item in symbol_evidence
+                      ),
+                      "event_groups":
+                          len(symbol_groups),
+                      "groups_with_support": sum(
+                          bool(
+                              item["hybrid_evidence_links"]
+                          )
+                          for item in symbol_groups
+                      ),
+                      "association_counts":
+                          dict(counts),
+                      "neighbor_contexts_reviewed":
+                          len(symbol_neighbors),
+                      "neighbor_date_hypotheses": sum(
+                          item[
+                              "recovered_date_candidate"
+                          ] is not None
+                          for item in symbol_neighbors
+                      ),
+                      "conflicts_reviewed":
+                          len(symbol_conflicts),
+                      "conflicts_resolved": 0,
+                      "security_class_counts": dict(
+                          Counter(
+                              item[
+                                  "security_class_candidate"
+                              ]
+                              for item in symbol_evidence
+                          )
+                      ),
+                      "quantity_role_counts": dict(
+                          Counter(
+                              item[
+                                  "quantity_role_candidate"
+                              ]
+                              for item in symbol_evidence
+                          )
+                      ),
+                      "event_identity_verified": False,
+                      "reverse_split_verified": False,
+                      "share_issuance_verified": False,
+                      "capital_adjustment_applied": False,
+                      "verified": False
+                  }
+
+                  symbol_reviews.append(result)
+
+                  print("=" * 65)
+                  print("EVENT IDENTITY REVIEW:", symbol)
+                  print(json.dumps(
+                      result, indent=2
+                  ))
+
+              result_map = {
+                  item["symbol"]: item
+                  for item in symbol_reviews
+              }
+
+              output_rows = []
+
+              for original in rows:
+
+                  row = dict(original)
+
+                  symbol = row["symbol"]
+
+                  if symbol in result_map:
+
+                      row[
+                          "event_identity_review"
+                      ] = result_map[symbol]
+
+                      row["hybrid_event_groups"] = [
+                          item
+                          for item in associated
+                          if item["symbol"] == symbol
+                      ]
+
+                      row["capital_conflict_reviews"] = [
+                          item
+                          for item in conflict_reviews
+                          if item["symbol"] == symbol
+                      ]
+
+                  row["final_verified"] = False
+
+                  output_rows.append(row)
+
+              unchanged = all(
+                  digest(path.read_bytes())
+                  == hashes[key]
+                  for key, path in paths.items()
+              )
+
+              association_counts = Counter()
+
+              for group in associated:
+
+                  association_counts.update(
+                      group["hybrid_association_counts"]
+                  )
+
+              protection_ok = (
+                  unchanged
+                  and len(associated) == 33
+                  and len(conflict_reviews) == 4
+                  and all(
+                      item["verified"] is False
+                      and item["execution_verified"]
+                          is False
+                      and item["event_date_verified"]
+                          is False
+                      and item[
+                          "capital_adjustment_applied"
+                      ] is False
+                      for item in evidence
+                  )
+                  and all(
+                      item["verified"] is False
+                      and item[
+                          "independent_confirmation"
+                      ] is False
+                      for item in associated
+                  )
+                  and all(
+                      item["conflict_resolved"] is False
+                      and item["selected_value"] is None
+                      for item in conflict_reviews
+                  )
+                  and all(
+                      item["event_date_verified"] is False
+                      and item["verified"] is False
+                      for item in neighbor_results
+                  )
+                  and all(
+                      row["final_verified"] is False
+                      for row in output_rows
+                  )
+              )
+
+              coverage_ok = (
+                  len(symbol_reviews) == 6
+                  and len(documents) == 64
+                  and len(evidence) == 2157
+                  and len(neighbor_results) == 338
+                  and len(conflict_reviews) == 4
+                  and len(associated) == 33
+                  and audit["semantic_dated_records"]
+                      == 117
+                  and audit["deep_dated_records"]
+                      == 56
+              )
+
+              summary = {
+                  "version": VERSION,
+                  "checked_at":
+                      datetime.now(timezone.utc).isoformat(),
+                  "inherited_run_id":
+                      os.environ["INHERITED_RUN_ID"],
+                  "test_scope":
+                      "HYBRID_EVENT_IDENTITY_AND_CONFLICT_REVIEW",
+                  "previous_versions_preserved": True,
+                  "inherited_self_tests_passed": 376,
+                  "new_self_tests_passed": new_tests,
+                  "self_tests_passed":
+                      376 + new_tests,
+                  "symbols_inherited":
+                      previous["symbols_inherited"],
+                  "market_symbols_preserved":
+                      len(output_rows),
+                  "documents_inherited":
+                      previous["documents_inherited"],
+                  "effect_documents_preserved":
+                      previous["effect_documents_preserved"],
+                  "canonical_timeline_preserved":
+                      unchanged,
+                  "inherited_memory_preserved":
+                      unchanged,
+                  "inherited_source_hashes": hashes,
+                  "historical_hash_differences_unresolved":
+                      previous[
+                          "historical_hash_differences_unresolved"
+                      ],
+                  "historical_change_cause_proven": False,
+                  "all_hash_differences_resolved": False,
+                  "recovered_targets_preserved": 6,
+                  "identity_targets_processed":
+                      len(symbol_reviews),
+                  "documents_reused": len(documents),
+                  "document_hashes_verified": True,
+                  "new_live_document_downloads": 0,
+                  "semantic_contexts_preserved":
+                      len(semantic),
+                  "exhibit_contexts_preserved":
+                      len(exhibits),
+                  "deep_contexts_preserved":
+                      len(deep),
+                  "hybrid_evidence_records":
+                      len(evidence),
+                  "eligible_evidence_records": sum(
+                      item[
+                          "eligible_for_candidate_association"
+                      ]
+                      for item in evidence
+                  ),
+                  "candidate_identity_keys":
+                      len(index),
+                  "semantic_dated_candidates":
+                      audit["semantic_dated_records"],
+                  "deep_dated_candidates":
+                      audit["deep_dated_records"],
+                  "shared_date_candidate_keys":
+                      audit["shared_candidate_keys"],
+                  "semantic_only_candidate_keys":
+                      audit["semantic_only_keys"],
+                  "deep_only_candidate_keys":
+                      audit["deep_only_keys"],
+                  "analyzer_accuracy_verified": False,
+                  "neighbor_contexts_reviewed":
+                      len(neighbor_results),
+                  "neighbor_date_hypotheses": sum(
+                      item[
+                          "recovered_date_candidate"
+                      ] is not None
+                      for item in neighbor_results
+                  ),
+                  "neighbor_post_baseline_hypotheses": sum(
+                      item.get("date_relation")
+                      == "POST_BASELINE"
+                      for item in neighbor_results
+                  ),
+                  "neighbor_status_counts": dict(
+                      Counter(
+                          item["date_recovery_status"]
+                          for item in neighbor_results
+                      )
+                  ),
+                  "neighbor_dates_verified": 0,
+                  "inherited_event_groups_preserved":
+                      len(associated),
+                  "event_association_counts":
+                      dict(association_counts),
+                  "groups_with_support_candidates": sum(
+                      bool(
+                          item["hybrid_evidence_links"]
+                      )
+                      for item in associated
+                  ),
+                  "groups_with_cross_filing_support": sum(
+                      item[
+                          "hybrid_association_counts"
+                      ].get(
+                          "CROSS_FILING_SUPPORT_CANDIDATE",
+                          0
+                      ) > 0
+                      for item in associated
+                  ),
+                  "inherited_conflicts_preserved":
+                      len(conflicts),
+                  "conflicts_reviewed":
+                      len(conflict_reviews),
+                  "conflicts_resolved": 0,
+                  "verified_conflict_groups": 0,
+                  "conflict_status_counts": dict(
+                      Counter(
+                          item["review_status"]
+                          for item in conflict_reviews
+                      )
+                  ),
+                  "unresolved_evidence_preserved":
+                      len(unresolved),
+                  "new_unresolved_group_links": 0,
+                  "security_class_counts": dict(
+                      Counter(
+                          item[
+                              "security_class_candidate"
+                          ]
+                          for item in evidence
+                      )
+                  ),
+                  "quantity_role_counts": dict(
+                      Counter(
+                          item[
+                              "quantity_role_candidate"
+                          ]
+                          for item in evidence
+                      )
+                  ),
+                  "review_reason_counts": dict(
+                      Counter(
+                          reason
+                          for item in evidence
+                          for reason in item[
+                              "review_reasons"
+                          ]
+                      )
+                  ),
+                  "source_errors": 0,
+                  "bounded_identity_review_completed":
+                      coverage_ok,
+                  "event_identity_verified": False,
+                  "historical_submissions_review_completed":
+                      False,
+                  "full_document_review_completed": False,
+                  "capital_reconciliation_completed": False,
+                  "market_data_refreshed": False,
+                  "independent_market_source_connected": False,
+                  "reverse_split_verified": False,
+                  "share_issuance_verified": False,
+                  "timeline_event_dates_verified": False,
+                  "share_recovery_verified": False,
+                  "common_stock_verified": False,
+                  "market_cap_independently_verified": False,
+                  "automatic_split_adjustment_applied": False,
+                  "automatic_issuance_adjustment_applied": False,
+                  "market_cap_limit_usd": MARKET_CAP_LIMIT,
+                  "maximum_share_age_days": 45,
+                  "maximum_price_age_days": 5,
+                  "maximum_cap_difference_pct": 10,
+                  "short_minimum": SHORT_MIN,
+                  "short_maximum": SHORT_MAX,
+                  "live_short_discovery_completed": False,
+                  "missing_is_not_zero": True,
+                  "final_verified_matches": 0,
+                  "capital_protection_ok": protection_ok,
+                  "test_passed":
+                      coverage_ok
+                      and protection_ok
+                      and new_tests == 57
+              }
+
+              save(
+                  "capital-intelligence-v211.json",
+                  {
+                      "summary": summary,
+                      "results": output_rows,
+                      "identity_reviews":
+                          symbol_reviews,
+                      "hybrid_evidence": evidence,
+                      "associated_event_groups":
+                          associated,
+                      "date_audit": audit,
+                      "neighbor_reviews":
+                          neighbor_results,
+                      "conflict_reviews":
+                          conflict_reviews,
+                      "inherited_unresolved_evidence":
+                          unresolved,
+                      "document_reviews": documents
+                  }
+              )
+
+              save(
+                  "capital-diagnostic-v211.json",
+                  summary
+              )
+
+              save(
+                  "capital-memory-v211.json",
+                  {
+                      "version": VERSION,
+                      "inherited_memory":
+                          inherited["memory"],
+                      "inherited_source_hashes": hashes,
+                      "identity_reviews":
+                          symbol_reviews,
+                      "hybrid_evidence": evidence,
+                      "associated_event_groups":
+                          associated,
+                      "date_audit": audit,
+                      "neighbor_reviews":
+                          neighbor_results,
+                      "conflict_reviews":
+                          conflict_reviews,
+                      "inherited_unresolved_evidence":
+                          unresolved
+                  }
+              )
+
+              save(
+                  "capital-source-manifest-v211.json",
+                  {
+                      "version": VERSION,
+                      "inherited_manifest":
+                          inherited["manifest"],
+                      "inherited_source_hashes": hashes,
+                      "reviewed_documents": documents,
+                      "new_external_sources": [],
+                      "source_scope":
+                          "PRESERVED_HYBRID_CAPITAL_EVIDENCE"
+                  }
+              )
+
+              save(
+                  "capital-progress-v211.json",
+                  {
+                      "version": VERSION,
+                      "processed_symbols":
+                          sorted(TARGETS),
+                      "documents_reused":
+                          len(documents),
+                      "conflicts_reviewed":
+                          len(conflict_reviews),
+                      "neighbor_contexts_reviewed":
+                          len(neighbor_results)
+                  }
+              )
+
+              print("=" * 70)
+              print("FINAL V2.1.1 COMPACT DIAGNOSTIC")
+              print(json.dumps(summary, indent=2))
+              print("=" * 70)
+
+              require(
+                  summary["test_passed"],
+                  "V2.1.1 COVERAGE OR PROTECTION REVIEW REQUIRED"
+              )
+
+              print("V2.1.1 EVENT IDENTITY TEST PASSED")
+              print("ALL 64 DOCUMENTS PRESERVED")
+              print("ALL 33 EVENT GROUPS PRESERVED")
+              print("ALL 4 CONFLICT GROUPS REVIEWED")
+              print("ALL 338 NEIGHBOR CONTEXTS REVIEWED")
+              print("HYBRID DATE AUDIT COMPLETED")
+              print("NO AUTOMATIC CONFLICT RESOLUTION")
+              print("NO UNVERIFIED DATE PROMOTION")
+              print("NO AUTOMATIC CAPITAL ADJUSTMENTS")
+              print("NO UNVERIFIED MARKET CAP PROMOTION")
+              print("NO LIVE SHORT DISCOVERY CLAIM")
+
+          if __name__ == "__main__":
+
+              main()
+          PY
+
+      - name: Run Capital Intelligence V2.1.1
+        env:
+          INHERITED_RUN_ID: ${{ inputs.inherited_run_id }}
+        run: |
+          python -u capital-engine-v211.py
+
+      - name: Validate V2.1.1 results
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "capital-diagnostic-v211.json",
+              encoding="utf-8"
+          ) as f:
+              data = json.load(f)
+
+          assert data["test_passed"] is True
+          assert data["capital_protection_ok"] is True
+          assert data["self_tests_passed"] == 433
+          assert data["identity_targets_processed"] == 6
+          assert data["documents_reused"] == 64
+          assert data["document_hashes_verified"] is True
+          assert data["new_live_document_downloads"] == 0
+          assert data["hybrid_evidence_records"] == 2157
+          assert data["semantic_dated_candidates"] == 117
+          assert data["deep_dated_candidates"] == 56
+          assert data["neighbor_contexts_reviewed"] == 338
+          assert data["neighbor_dates_verified"] == 0
+          assert data["inherited_event_groups_preserved"] == 33
+          assert data["conflicts_reviewed"] == 4
+          assert data["conflicts_resolved"] == 0
+          assert data["unresolved_evidence_preserved"] == 1055
+          assert data["new_unresolved_group_links"] == 0
+          assert data["source_errors"] == 0
+          assert data["inherited_memory_preserved"] is True
+          assert data["canonical_timeline_preserved"] is True
+          assert data["market_cap_limit_usd"] == 5000000
+          assert data["short_minimum"] == 0
+          assert data["short_maximum"] == 10000
+          assert data["missing_is_not_zero"] is True
+          assert data["final_verified_matches"] == 0
+          assert data["reverse_split_verified"] is False
+          assert data["share_issuance_verified"] is False
+          assert data["automatic_split_adjustment_applied"] is False
+          assert data["automatic_issuance_adjustment_applied"] is False
+          assert data["market_cap_independently_verified"] is False
+          assert data["live_short_discovery_completed"] is False
+
+          print("V2.1.1 FINAL VALIDATION PASSED")
+          PY
+
+      - name: Upload V2.1.1 reports and memory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v211-report
+          retention-days: 90
+          if-no-files-found: error
+          path: |
+            capital-engine-v211.py
+            capital-intelligence-v211.json
+            capital-diagnostic-v211.json
+            capital-memory-v211.json
+            capital-source-manifest-v211.json
+            capital-progress-v211.json
+            inherited-v210/
