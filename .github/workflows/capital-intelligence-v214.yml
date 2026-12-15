@@ -1,0 +1,1604 @@
+name: Abu Hisham Capital Intelligence V2.1.4
+
+on:
+  workflow_dispatch:
+    inputs:
+      inherited_run_id:
+        description: "Successful V2.1.3 Run ID"
+        required: true
+        default: "49604608386"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-v214
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Download V2.1.3 reports
+        uses: actions/download-artifact@v4
+        with:
+          name: capital-intelligence-v213-report
+          run-id: ${{ inputs.inherited_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: inherited-v213
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Capital Intelligence V2.1.4
+        shell: bash
+        run: |
+          cat > capital-engine-v214.py <<'PY'
+          import os
+          import re
+          import json
+          import hashlib
+
+          from pathlib import Path
+          from datetime import datetime, timezone
+          from collections import Counter, defaultdict
+          from urllib.parse import urlparse
+
+          VERSION = "CAPITAL-INTELLIGENCE-V2.1.4"
+
+          ROOT = Path("inherited-v213")
+
+          TARGETS = {
+              "CHGA", "DBGI", "DRMA",
+              "JTAI", "NXL", "TRNR"
+          }
+
+          MARKET_CAP_LIMIT = 5000000
+          SHORT_MINIMUM = 0
+          SHORT_MAXIMUM = 10000
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def sha256(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def load(path):
+              return json.loads(
+                  Path(path).read_text(
+                      encoding="utf-8"
+                  )
+              )
+
+          def save(path, value):
+              path = Path(path)
+
+              temporary = path.with_suffix(".tmp")
+
+              temporary.write_text(
+                  json.dumps(
+                      value,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False
+                  ),
+                  encoding="utf-8"
+              )
+
+              temporary.replace(path)
+
+          def official_url(value):
+              try:
+                  parsed = urlparse(
+                      str(value or "")
+                  )
+
+                  return (
+                      parsed.scheme == "https"
+                      and parsed.netloc in {
+                          "sec.gov",
+                          "www.sec.gov"
+                      }
+                      and parsed.path.startswith(
+                          "/Archives/edgar/data/"
+                      )
+                      and not parsed.query
+                      and not parsed.fragment
+                  )
+
+              except Exception:
+                  return False
+
+          def identity_key(value):
+              if not isinstance(
+                  value,
+                  (list, tuple)
+              ):
+                  return None
+
+              return json.dumps(
+                  value,
+                  sort_keys=True
+              )
+
+          def document_key(item):
+              return (
+                  item.get("symbol"),
+                  item.get("accession"),
+                  item.get("document_sha256"),
+                  item.get("source_url")
+              )
+
+          def record_key(item):
+              return (
+                  document_key(item),
+                  item.get("evidence_fingerprint"),
+                  identity_key(
+                      item.get("candidate_identity")
+                  )
+              )
+
+          def verify_documents(documents):
+              index = {}
+
+              for item in documents:
+                  expected = item.get(
+                      "document_sha256"
+                  )
+
+                  require(
+                      bool(re.fullmatch(
+                          r"[a-f0-9]{64}",
+                          str(expected or "")
+                      )),
+                      "Invalid document hash"
+                  )
+
+                  require(
+                      official_url(
+                          item.get("source_url")
+                      ),
+                      "Non-official document source"
+                  )
+
+                  paths = sorted(
+                      ROOT.rglob(
+                          expected + ".html"
+                      )
+                  )
+
+                  require(
+                      bool(paths),
+                      "Missing original document: "
+                      + expected
+                  )
+
+                  for path in paths:
+                      require(
+                          sha256(path.read_bytes())
+                          == expected,
+                          "Original document changed: "
+                          + str(path)
+                      )
+
+                  key = document_key(item)
+
+                  require(
+                      key not in index,
+                      "Duplicate document identity"
+                  )
+
+                  index[key] = {
+                      **item,
+                      "local_source_path":
+                          str(paths[0]),
+                      "document_hash_verified":
+                          True
+                  }
+
+              return index
+
+          def evidence_packet(record):
+              return {
+                  "symbol": record["symbol"],
+                  "candidate_identity":
+                      record.get("candidate_identity"),
+                  "event_type":
+                      record.get("event_type"),
+                  "event_date_candidate":
+                      record.get("event_date_candidate"),
+                  "baseline_date":
+                      record.get("baseline_date"),
+                  "date_relation":
+                      record.get("date_relation"),
+                  "value_candidates":
+                      record.get("value_candidates", []),
+                  "accession":
+                      record.get("accession"),
+                  "source_url":
+                      record.get("source_url"),
+                  "document_sha256":
+                      record.get("document_sha256"),
+                  "evidence_fingerprint":
+                      record.get("evidence_fingerprint"),
+                  "original_evidence":
+                      record.get("original_evidence"),
+                  "strict_contexts":
+                      record.get("strict_contexts", []),
+                  "analyzed_units":
+                      record.get("analyzed_units", []),
+                  "source_match":
+                      record.get("source_match", {}),
+                  "inherited_review_status":
+                      record.get("inherited_review_status"),
+                  "inherited_review_reasons":
+                      record.get("inherited_review_reasons", []),
+                  "blocking_reasons":
+                      record.get("blocking_reasons", []),
+                  "transaction_review_status":
+                      record.get("review_status"),
+                  "review_status":
+                      "SOURCE_ADJUDICATION_REQUIRED",
+                  "selected_value": None,
+                  "execution_verified": False,
+                  "event_date_verified": False,
+                  "security_class_verified": False,
+                  "transaction_identity_verified": False,
+                  "capital_adjustment_applied": False,
+                  "verified": False
+              }
+
+          def compact_packet(packet):
+              return {
+                  "symbol": packet["symbol"],
+                  "candidate_identity":
+                      packet["candidate_identity"],
+                  "event_type":
+                      packet["event_type"],
+                  "event_date_candidate":
+                      packet["event_date_candidate"],
+                  "baseline_date":
+                      packet["baseline_date"],
+                  "date_relation":
+                      packet["date_relation"],
+                  "value_candidates":
+                      packet["value_candidates"],
+                  "accession":
+                      packet["accession"],
+                  "source_url":
+                      packet["source_url"],
+                  "original_evidence":
+                      packet["original_evidence"],
+                  "strict_contexts": [
+                      {
+                          "text": item.get("text"),
+                          "security_classes":
+                              item.get("security_classes", [])
+                      }
+                      for item in packet["strict_contexts"]
+                  ],
+                  "blocking_reasons":
+                      packet["blocking_reasons"],
+                  "inherited_review_reasons":
+                      packet["inherited_review_reasons"],
+                  "transaction_review_status":
+                      packet["transaction_review_status"],
+                  "verified": False
+              }
+
+          def build_group_packets(groups, packets):
+              indexed = defaultdict(list)
+
+              for packet in packets:
+                  key = identity_key(
+                      packet["candidate_identity"]
+                  )
+
+                  require(
+                      key is not None,
+                      "Missing candidate identity"
+                  )
+
+                  indexed[key].append(packet)
+
+              output = []
+              seen = set()
+
+              for group in groups:
+                  key = identity_key(
+                      group.get("candidate_identity")
+                  )
+
+                  require(
+                      key is not None,
+                      "Invalid group identity"
+                  )
+
+                  require(
+                      key not in seen,
+                      "Duplicate group identity"
+                  )
+
+                  seen.add(key)
+
+                  related = indexed.get(key, [])
+
+                  require(
+                      bool(related),
+                      "Group evidence missing"
+                  )
+
+                  strict = [
+                      item
+                      for item in related
+                      if item["transaction_review_status"]
+                      == "TRANSACTION_LANGUAGE_CANDIDATE"
+                  ]
+
+                  accessions = sorted({
+                      item["accession"]
+                      for item in strict
+                      if item.get("accession")
+                  })
+
+                  hashes = sorted({
+                      item["document_sha256"]
+                      for item in strict
+                      if item.get("document_sha256")
+                  })
+
+                  inherited_multiple = (
+                      group.get(
+                          "inherited_group", {}
+                      ).get(
+                          "multiple_filing_candidate"
+                      ) is True
+                  )
+
+                  output.append({
+                      "symbol": group["symbol"],
+                      "candidate_identity":
+                          group["candidate_identity"],
+                      "evidence_record_count":
+                          len(related),
+                      "strict_record_count":
+                          len(strict),
+                      "strict_accessions":
+                          accessions,
+                      "strict_document_hashes":
+                          hashes,
+                      "inherited_multiple_filing_candidate":
+                          inherited_multiple,
+                      "multiple_filing_language_candidate":
+                          len(accessions) > 1
+                          and len(hashes) > 1,
+                      "evidence_packets":
+                          related,
+                      "inherited_group":
+                          group,
+                      "transaction_identity_verified":
+                          False,
+                      "independent_confirmation":
+                          False,
+                      "capital_adjustment_applied":
+                          False,
+                      "verified":
+                          False
+                  })
+
+              require(
+                  seen == set(indexed),
+                  "Candidate group coverage mismatch"
+              )
+
+              return output
+
+          def build_conflict_packets(
+              conflicts,
+              packets
+          ):
+              output = []
+
+              for conflict in conflicts:
+                  scope = conflict.get("scope", {})
+
+                  keys = (
+                      "symbol",
+                      "event_type",
+                      "event_date_candidate",
+                      "accession"
+                  )
+
+                  complete = all(
+                      scope.get(key)
+                      for key in keys
+                  )
+
+                  related = []
+
+                  if complete:
+                      related = [
+                          packet
+                          for packet in packets
+                          if all(
+                              packet.get(key)
+                              == scope[key]
+                              for key in keys
+                          )
+                      ]
+
+                  values = []
+
+                  for packet in related:
+                      for value in packet[
+                          "value_candidates"
+                      ]:
+                          if value not in values:
+                              values.append(value)
+
+                  output.append({
+                      "symbol": conflict["symbol"],
+                      "scope": scope,
+                      "scope_available":
+                          bool(complete),
+                      "related_record_count":
+                          len(related),
+                      "all_candidate_values":
+                          values,
+                      "strict_value_candidates":
+                          conflict.get(
+                              "strict_value_candidates", []
+                          ),
+                      "inherited_review_status":
+                          conflict.get("review_status"),
+                      "evidence_packets":
+                          related,
+                      "inherited_conflict":
+                          conflict,
+                      "review_status":
+                          "CONFLICT_ADJUDICATION_REQUIRED",
+                      "selected_value": None,
+                      "conflict_resolved": False,
+                      "verified": False
+                  })
+
+              return output
+
+          def baseline_packet(row, baseline_date):
+              historical = row.get(
+                  "historical_recovery"
+              )
+
+              if not isinstance(
+                  historical, dict
+              ):
+                  historical = {}
+
+              recovery = historical.get(
+                  "recovery"
+              )
+
+              if not isinstance(
+                  recovery, dict
+              ):
+                  recovery = {}
+
+              shares = recovery.get("shares")
+              shares_date = recovery.get("shares_date")
+
+              valid_shares = (
+                  isinstance(shares, int)
+                  and not isinstance(shares, bool)
+                  and shares > 0
+              )
+
+              return {
+                  "symbol": row["symbol"],
+                  "baseline_date":
+                      baseline_date,
+                  "reported_shares_candidate":
+                      shares if valid_shares else None,
+                  "reported_shares_date":
+                      shares_date,
+                  "baseline_date_agreement":
+                      bool(
+                          baseline_date
+                          and shares_date
+                          == baseline_date
+                      ),
+                  "historical_recovery":
+                      historical,
+                  "market_data":
+                      row.get("market_data"),
+                  "market_cap_review":
+                      row.get("market_cap_review"),
+                  "share_reconciliation":
+                      row.get("share_reconciliation"),
+                  "current_shares_verified":
+                      False,
+                  "post_baseline_coverage_verified":
+                      False,
+                  "capital_reconciliation_completed":
+                      False,
+                  "market_cap_independently_verified":
+                      False,
+                  "verified":
+                      False
+              }
+
+          def protection_check(
+              packets,
+              groups,
+              conflicts,
+              baselines
+          ):
+              return (
+                  all(
+                      item["verified"] is False
+                      and item["execution_verified"] is False
+                      and item["event_date_verified"] is False
+                      and item["security_class_verified"] is False
+                      and item["transaction_identity_verified"] is False
+                      and item["capital_adjustment_applied"] is False
+                      and item["selected_value"] is None
+                      for item in packets
+                  )
+                  and all(
+                      item["verified"] is False
+                      and item["transaction_identity_verified"] is False
+                      and item["independent_confirmation"] is False
+                      and item["capital_adjustment_applied"] is False
+                      for item in groups
+                  )
+                  and all(
+                      item["verified"] is False
+                      and item["conflict_resolved"] is False
+                      and item["selected_value"] is None
+                      for item in conflicts
+                  )
+                  and all(
+                      item["verified"] is False
+                      and item["current_shares_verified"] is False
+                      and item["post_baseline_coverage_verified"] is False
+                      and item["capital_reconciliation_completed"] is False
+                      and item["market_cap_independently_verified"] is False
+                      for item in baselines
+                  )
+              )
+
+          def self_tests():
+              tests = []
+
+              def check(condition, name):
+                  require(
+                      condition,
+                      "SELF TEST FAILED: " + name
+                  )
+
+                  tests.append(name)
+                  print("PASS:", name)
+
+              sample = {
+                  "symbol": "CHGA",
+                  "candidate_identity": [
+                      "CHGA",
+                      "ISSUANCE",
+                      "2025-01-15",
+                      500
+                  ],
+                  "event_type": "ISSUANCE",
+                  "event_date_candidate":
+                      "2025-01-15",
+                  "baseline_date":
+                      "2025-02-01",
+                  "date_relation":
+                      "PRE_BASELINE",
+                  "value_candidates": [500],
+                  "accession": "test-1",
+                  "source_url":
+                      "https://www.sec.gov/Archives/"
+                      "edgar/data/123/test.htm",
+                  "document_sha256": "a" * 64,
+                  "evidence_fingerprint": "b" * 64,
+                  "original_evidence":
+                      "The company issued 500 shares.",
+                  "strict_contexts": [],
+                  "review_status":
+                      "TRANSACTION_LANGUAGE_CANDIDATE"
+              }
+
+              packet = evidence_packet(sample)
+
+              check(
+                  official_url(sample["source_url"]),
+                  "Official source accepted"
+              )
+
+              check(
+                  not official_url(
+                      "https://sec.gov.example.com/"
+                      "Archives/edgar/data/123/test.htm"
+                  ),
+                  "False source rejected"
+              )
+
+              check(
+                  identity_key(None) is None,
+                  "Missing identity protected"
+              )
+
+              check(
+                  identity_key(["A", 500])
+                  == identity_key(("A", 500)),
+                  "Stable identity serialization"
+              )
+
+              check(
+                  packet["original_evidence"]
+                  == sample["original_evidence"],
+                  "Original evidence preserved"
+              )
+
+              check(
+                  packet["value_candidates"] == [500],
+                  "Candidate quantity preserved"
+              )
+
+              check(
+                  packet["source_url"]
+                  == sample["source_url"],
+                  "Source URL preserved"
+              )
+
+              check(
+                  packet["execution_verified"] is False,
+                  "Execution remains unverified"
+              )
+
+              check(
+                  packet["selected_value"] is None,
+                  "No automatic value selection"
+              )
+
+              check(
+                  packet["capital_adjustment_applied"]
+                  is False,
+                  "Automatic adjustment blocked"
+              )
+
+              check(
+                  compact_packet(packet)[
+                      "original_evidence"
+                  ] == sample["original_evidence"],
+                  "Compact evidence preserved"
+              )
+
+              group = {
+                  "symbol": "CHGA",
+                  "candidate_identity":
+                      sample["candidate_identity"],
+                  "inherited_group": {
+                      "multiple_filing_candidate":
+                          False
+                  }
+              }
+
+              grouped = build_group_packets(
+                  [group],
+                  [packet, packet]
+              )
+
+              check(
+                  len(grouped) == 1,
+                  "Candidate identity grouped"
+              )
+
+              check(
+                  grouped[0]["evidence_record_count"]
+                  == 2,
+                  "Evidence records retained"
+              )
+
+              check(
+                  grouped[0][
+                      "multiple_filing_language_candidate"
+                  ] is False,
+                  "Repeated filing not independent"
+              )
+
+              second = {
+                  **packet,
+                  "accession": "test-2",
+                  "document_sha256": "c" * 64
+              }
+
+              multiple = build_group_packets(
+                  [group],
+                  [packet, second]
+              )[0]
+
+              check(
+                  multiple[
+                      "multiple_filing_language_candidate"
+                  ] is True,
+                  "Multiple filing candidate retained"
+              )
+
+              check(
+                  multiple["independent_confirmation"]
+                  is False,
+                  "Multiple filings not proof"
+              )
+
+              check(
+                  multiple["verified"] is False,
+                  "Group remains unverified"
+              )
+
+              conflict = {
+                  "symbol": "CHGA",
+                  "scope": {
+                      "symbol": "CHGA",
+                      "event_type": "ISSUANCE",
+                      "event_date_candidate":
+                          "2025-01-15",
+                      "accession": "test-1"
+                  }
+              }
+
+              conflict_result = (
+                  build_conflict_packets(
+                      [conflict],
+                      [packet]
+                  )[0]
+              )
+
+              check(
+                  conflict_result[
+                      "related_record_count"
+                  ] == 1,
+                  "Conflict scope linked"
+              )
+
+              check(
+                  conflict_result[
+                      "all_candidate_values"
+                  ] == [500],
+                  "Conflict values preserved"
+              )
+
+              check(
+                  conflict_result[
+                      "conflict_resolved"
+                  ] is False,
+                  "Conflict not automatically resolved"
+              )
+
+              check(
+                  conflict_result[
+                      "selected_value"
+                  ] is None,
+                  "No conflict value assumed"
+              )
+
+              incomplete = build_conflict_packets(
+                  [{"symbol": "CHGA"}],
+                  [packet]
+              )[0]
+
+              check(
+                  incomplete["scope_available"]
+                  is False,
+                  "Incomplete conflict scope protected"
+              )
+
+              baseline = baseline_packet(
+                  {"symbol": "CHGA"},
+                  "2025-02-01"
+              )
+
+              check(
+                  baseline[
+                      "reported_shares_candidate"
+                  ] is None,
+                  "Missing shares not zero"
+              )
+
+              check(
+                  baseline[
+                      "current_shares_verified"
+                  ] is False,
+                  "Baseline not automatically verified"
+              )
+
+              check(
+                  baseline[
+                      "post_baseline_coverage_verified"
+                  ] is False,
+                  "Missing coverage not assumed complete"
+              )
+
+              check(
+                  protection_check(
+                      [packet],
+                      grouped,
+                      [conflict_result],
+                      [baseline]
+                  ),
+                  "Capital protection passed"
+              )
+
+              check(
+                  not protection_check(
+                      [{**packet, "verified": True}],
+                      grouped,
+                      [conflict_result],
+                      [baseline]
+                  ),
+                  "Unverified promotion rejected"
+              )
+
+              check(
+                  MARKET_CAP_LIMIT == 5000000,
+                  "Market cap limit preserved"
+              )
+
+              check(
+                  SHORT_MINIMUM == 0
+                  and SHORT_MAXIMUM == 10000,
+                  "Short availability range preserved"
+              )
+
+              return tests
+
+          def main():
+              print(VERSION)
+
+              tests = self_tests()
+
+              require(
+                  len(tests) == 29,
+                  "Unexpected self-test count"
+              )
+
+              filenames = {
+                  "report":
+                      "capital-intelligence-v213.json",
+                  "diagnostic":
+                      "capital-diagnostic-v213.json",
+                  "memory":
+                      "capital-memory-v213.json",
+                  "manifest":
+                      "capital-source-manifest-v213.json",
+                  "engine":
+                      "capital-engine-v213.py"
+              }
+
+              inherited = {}
+              source_hashes = {}
+
+              for key, filename in filenames.items():
+                  path = ROOT / filename
+
+                  require(
+                      path.is_file(),
+                      "Missing inherited file: "
+                      + filename
+                  )
+
+                  source_hashes[key] = sha256(
+                      path.read_bytes()
+                  )
+
+                  if key != "engine":
+                      inherited[key] = load(path)
+
+              report = inherited["report"]
+              diagnostic = inherited["diagnostic"]
+
+              require(
+                  diagnostic["version"]
+                  == "CAPITAL-INTELLIGENCE-V2.1.3",
+                  "Incorrect inherited version"
+              )
+
+              require(
+                  diagnostic["self_tests_passed"] == 524,
+                  "Inherited test count mismatch"
+              )
+
+              for key in (
+                  "test_passed",
+                  "capital_protection_ok",
+                  "document_hashes_verified",
+                  "inherited_memory_preserved",
+                  "inherited_files_unchanged",
+                  "canonical_timeline_preserved",
+                  "missing_is_not_zero"
+              ):
+                  require(
+                      diagnostic.get(key) is True,
+                      "Inherited protection failed: "
+                      + key
+                  )
+
+              require(
+                  diagnostic["final_verified_matches"]
+                  == 0,
+                  "Unexpected inherited verified match"
+              )
+
+              require(
+                  diagnostic["market_cap_limit_usd"]
+                  == MARKET_CAP_LIMIT,
+                  "Market cap limit mismatch"
+              )
+
+              require(
+                  diagnostic["short_minimum"]
+                  == SHORT_MINIMUM
+                  and diagnostic["short_maximum"]
+                  == SHORT_MAXIMUM,
+                  "Short availability range mismatch"
+              )
+
+              records = report["transaction_reviews"]
+
+              groups = report[
+                  "transaction_group_reviews"
+              ]
+
+              conflicts = report[
+                  "transaction_conflict_reviews"
+              ]
+
+              documents = report["document_reviews"]
+
+              rows = report["results"]
+
+              require(
+                  len(records) == 67,
+                  "Transaction record mismatch"
+              )
+
+              require(
+                  len(groups) == 40,
+                  "Candidate group mismatch"
+              )
+
+              require(
+                  len(conflicts) == 4,
+                  "Conflict count mismatch"
+              )
+
+              require(
+                  len(documents) == 64,
+                  "Document count mismatch"
+              )
+
+              require(
+                  len(rows) == 14,
+                  "Market row count mismatch"
+              )
+
+              document_index = verify_documents(
+                  documents
+              )
+
+              packets = []
+
+              for record in records:
+                  require(
+                      record["symbol"] in TARGETS,
+                      "Unexpected target symbol"
+                  )
+
+                  require(
+                      record["verified"] is False,
+                      "Unexpected verified record"
+                  )
+
+                  require(
+                      document_key(record)
+                      in document_index,
+                      "Evidence document missing"
+                  )
+
+                  require(
+                      record.get(
+                          "source_match", {}
+                      ).get("text_match") is True,
+                      "Original evidence not located"
+                  )
+
+                  packets.append(
+                      evidence_packet(record)
+                  )
+
+              strict_packets = [
+                  packet
+                  for packet in packets
+                  if packet["transaction_review_status"]
+                  == "TRANSACTION_LANGUAGE_CANDIDATE"
+              ]
+
+              detailed_packets = [
+                  packet
+                  for packet in packets
+                  if packet["inherited_review_status"]
+                  == "DETAILED_REVIEW_REQUIRED"
+              ]
+
+              group_packets = build_group_packets(
+                  groups,
+                  packets
+              )
+
+              conflict_packets = build_conflict_packets(
+                  conflicts,
+                  packets
+              )
+
+              multiple_filing_packets = [
+                  group
+                  for group in group_packets
+                  if group[
+                      "inherited_multiple_filing_candidate"
+                  ]
+              ]
+
+              baselines = {}
+
+              for packet in packets:
+                  symbol = packet["symbol"]
+
+                  baseline = packet["baseline_date"]
+
+                  require(
+                      bool(baseline),
+                      "Missing baseline date"
+                  )
+
+                  if symbol in baselines:
+                      require(
+                          baselines[symbol] == baseline,
+                          "Conflicting baseline dates"
+                      )
+
+                  baselines[symbol] = baseline
+
+              require(
+                  set(baselines) == TARGETS,
+                  "Baseline target mismatch"
+              )
+
+              baseline_packets = [
+                  baseline_packet(
+                      row,
+                      baselines[row["symbol"]]
+                  )
+                  for row in rows
+                  if row.get("symbol") in TARGETS
+              ]
+
+              require(
+                  len(baseline_packets) == 6,
+                  "Baseline packet count mismatch"
+              )
+
+              require(
+                  len({
+                      item["symbol"]
+                      for item in baseline_packets
+                  }) == 6,
+                  "Duplicate baseline symbol"
+              )
+
+              same_date_packets = [
+                  packet
+                  for packet in packets
+                  if packet["date_relation"]
+                  == "SAME_DATE_ORDER_UNRESOLVED"
+              ]
+
+              post_baseline_packets = [
+                  packet
+                  for packet in packets
+                  if packet["date_relation"]
+                  == "POST_BASELINE"
+              ]
+
+              per_symbol = []
+
+              for symbol in sorted(TARGETS):
+                  selected = [
+                      packet
+                      for packet in packets
+                      if packet["symbol"] == symbol
+                  ]
+
+                  per_symbol.append({
+                      "symbol": symbol,
+                      "baseline_date":
+                          baselines[symbol],
+                      "records_preserved":
+                          len(selected),
+                      "strict_evidence_packets":
+                          sum(
+                              item[
+                                  "transaction_review_status"
+                              ]
+                              == "TRANSACTION_LANGUAGE_CANDIDATE"
+                              for item in selected
+                          ),
+                      "conflicts_preserved":
+                          sum(
+                              item["symbol"] == symbol
+                              for item in conflict_packets
+                          ),
+                      "post_baseline_coverage_verified":
+                          False,
+                      "capital_reconciliation_completed":
+                          False,
+                      "verified":
+                          False
+                  })
+
+              updated_rows = []
+
+              for original in rows:
+                  row = dict(original)
+
+                  if row.get("symbol") in TARGETS:
+                      row["capital_resolution_review"] = (
+                          next(
+                              item
+                              for item in per_symbol
+                              if item["symbol"]
+                              == row["symbol"]
+                          )
+                      )
+
+                  updated_rows.append(row)
+
+              inherited_unchanged = all(
+                  sha256(
+                      (ROOT / filename).read_bytes()
+                  ) == source_hashes[key]
+                  for key, filename
+                  in filenames.items()
+              )
+
+              coverage_ok = (
+                  len(packets) == 67
+                  and len(strict_packets) == 23
+                  and len(detailed_packets) == 7
+                  and len(group_packets) == 40
+                  and len(conflict_packets) == 4
+                  and len(multiple_filing_packets) == 2
+                  and len(document_index) == 64
+                  and len(baseline_packets) == 6
+                  and len(same_date_packets) == 3
+                  and len(updated_rows) == 14
+                  and sum(
+                      item[
+                          "multiple_filing_language_candidate"
+                      ]
+                      for item in group_packets
+                  ) == 1
+              )
+
+              protection_ok = (
+                  inherited_unchanged
+                  and protection_check(
+                      packets,
+                      group_packets,
+                      conflict_packets,
+                      baseline_packets
+                  )
+              )
+
+              summary = {
+                  **diagnostic,
+                  "version": VERSION,
+                  "checked_at":
+                      datetime.now(
+                          timezone.utc
+                      ).isoformat(),
+                  "inherited_run_id":
+                      os.environ["INHERITED_RUN_ID"],
+                  "test_scope":
+                      "CAPITAL_EVIDENCE_RESOLUTION_PACKETS",
+                  "inherited_self_tests_passed":
+                      524,
+                  "new_self_tests_passed":
+                      len(tests),
+                  "self_tests_passed":
+                      524 + len(tests),
+                  "inherited_source_hashes":
+                      source_hashes,
+                  "inherited_memory_preserved":
+                      inherited_unchanged,
+                  "inherited_files_unchanged":
+                      inherited_unchanged,
+                  "documents_hash_verified":
+                      len(document_index),
+                  "document_hashes_verified":
+                      True,
+                  "resolution_packets":
+                      len(packets),
+                  "strict_evidence_packets":
+                      len(strict_packets),
+                  "detailed_evidence_packets":
+                      len(detailed_packets),
+                  "candidate_identity_groups":
+                      len(group_packets),
+                  "conflict_packets":
+                      len(conflict_packets),
+                  "conflict_scopes_recovered":
+                      sum(
+                          item["scope_available"]
+                          for item in conflict_packets
+                      ),
+                  "conflicts_with_linked_evidence":
+                      sum(
+                          item["related_record_count"] > 0
+                          for item in conflict_packets
+                      ),
+                  "conflicts_resolved":
+                      0,
+                  "multiple_filing_packets":
+                      len(multiple_filing_packets),
+                  "multiple_filing_language_candidates":
+                      sum(
+                          item[
+                              "multiple_filing_language_candidate"
+                          ]
+                          for item in group_packets
+                      ),
+                  "baseline_packets":
+                      len(baseline_packets),
+                  "baseline_share_candidates_recovered":
+                      sum(
+                          item[
+                              "reported_shares_candidate"
+                          ] is not None
+                          for item in baseline_packets
+                      ),
+                  "baseline_date_agreements":
+                      sum(
+                          item["baseline_date_agreement"]
+                          for item in baseline_packets
+                      ),
+                  "same_date_order_unresolved":
+                      len(same_date_packets),
+                  "post_baseline_candidates":
+                      len(post_baseline_packets),
+                  "post_baseline_coverage_verified":
+                      False,
+                  "resolution_packet_preparation_completed":
+                      coverage_ok,
+                  "financial_evidence_adjudication_completed":
+                      False,
+                  "transaction_identity_verified":
+                      False,
+                  "execution_verified":
+                      False,
+                  "capital_reconciliation_completed":
+                      False,
+                  "market_cap_independently_verified":
+                      False,
+                  "new_live_document_downloads":
+                      0,
+                  "source_errors":
+                      0,
+                  "market_data_refreshed":
+                      False,
+                  "live_short_discovery_completed":
+                      False,
+                  "final_verified_matches":
+                      0,
+                  "capital_protection_ok":
+                      protection_ok,
+                  "test_passed":
+                      coverage_ok and protection_ok
+              }
+
+              resolution_report = {
+                  "version": VERSION,
+                  "strict_evidence_packets":
+                      strict_packets,
+                  "detailed_evidence_packets":
+                      detailed_packets,
+                  "conflict_packets":
+                      conflict_packets,
+                  "multiple_filing_packets":
+                      multiple_filing_packets,
+                  "baseline_packets":
+                      baseline_packets,
+                  "same_date_packets":
+                      same_date_packets,
+                  "post_baseline_packets":
+                      post_baseline_packets,
+                  "all_evidence_packets":
+                      packets,
+                  "candidate_groups":
+                      group_packets
+              }
+
+              save(
+                  "capital-resolution-review-v214.json",
+                  resolution_report
+              )
+
+              save(
+                  "capital-intelligence-v214.json",
+                  {
+                      **report,
+                      "summary": summary,
+                      "results": updated_rows,
+                      "resolution_review":
+                          resolution_report,
+                      "resolution_symbol_reviews":
+                          per_symbol
+                  }
+              )
+
+              save(
+                  "capital-diagnostic-v214.json",
+                  summary
+              )
+
+              save(
+                  "capital-memory-v214.json",
+                  {
+                      "version": VERSION,
+                      "inherited_memory":
+                          inherited["memory"],
+                      "resolution_review":
+                          resolution_report
+                  }
+              )
+
+              save(
+                  "capital-source-manifest-v214.json",
+                  {
+                      "version": VERSION,
+                      "inherited_manifest":
+                          inherited["manifest"],
+                      "inherited_source_hashes":
+                          source_hashes,
+                      "reviewed_documents":
+                          list(document_index.values()),
+                      "new_external_sources": [],
+                      "source_scope":
+                          "PRESERVED_ORIGINAL_SEC_DOCUMENTS"
+                  }
+              )
+
+              save(
+                  "capital-progress-v214.json",
+                  {
+                      "version": VERSION,
+                      "stage":
+                          "RESOLUTION_PACKETS_PREPARED",
+                      "summary": summary
+                  }
+              )
+
+              compact = {
+                  "strict_evidence": [
+                      compact_packet(item)
+                      for item in strict_packets
+                  ],
+                  "detailed_evidence": [
+                      compact_packet(item)
+                      for item in detailed_packets
+                  ],
+                  "conflicts": [
+                      {
+                          "symbol": item["symbol"],
+                          "scope": item["scope"],
+                          "all_candidate_values":
+                              item["all_candidate_values"],
+                          "strict_value_candidates":
+                              item["strict_value_candidates"],
+                          "evidence": [
+                              compact_packet(packet)
+                              for packet
+                              in item["evidence_packets"]
+                          ],
+                          "conflict_resolved": False
+                      }
+                      for item in conflict_packets
+                  ],
+                  "multiple_filing_groups": [
+                      {
+                          "symbol": item["symbol"],
+                          "candidate_identity":
+                              item["candidate_identity"],
+                          "strict_accessions":
+                              item["strict_accessions"],
+                          "evidence": [
+                              compact_packet(packet)
+                              for packet
+                              in item["evidence_packets"]
+                          ],
+                          "verified": False
+                      }
+                      for item in multiple_filing_packets
+                  ],
+                  "baselines": [
+                      {
+                          "symbol": item["symbol"],
+                          "baseline_date":
+                              item["baseline_date"],
+                          "reported_shares_candidate":
+                              item["reported_shares_candidate"],
+                          "reported_shares_date":
+                              item["reported_shares_date"],
+                          "baseline_date_agreement":
+                              item["baseline_date_agreement"],
+                          "verified": False
+                      }
+                      for item in baseline_packets
+                  ]
+              }
+
+              save(
+                  "capital-compact-evidence-v214.json",
+                  compact
+              )
+
+              print("=" * 70)
+              print("FINAL V2.1.4 COMPACT DIAGNOSTIC")
+              print(json.dumps(summary, indent=2))
+              print("=" * 70)
+
+              require(
+                  summary["test_passed"],
+                  "V2.1.4 COVERAGE OR PROTECTION FAILED"
+              )
+
+              print("V2.1.4 RESOLUTION PREPARATION PASSED")
+              print("ALL 67 EVIDENCE RECORDS PRESERVED")
+              print("ALL 23 STRICT EVIDENCE PACKETS PREPARED")
+              print("ALL 7 DETAILED PACKETS PREPARED")
+              print("ALL 40 CANDIDATE GROUPS PRESERVED")
+              print("ALL 4 CONFLICT PACKETS PREPARED")
+              print("BOTH MULTIPLE FILING GROUPS PRESERVED")
+              print("ALL 6 BASELINE PACKETS PREPARED")
+              print("ALL 64 DOCUMENT HASHES VERIFIED")
+              print("NO AUTOMATIC FINANCIAL PROMOTION")
+              print("NO AUTOMATIC CAPITAL ADJUSTMENTS")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Run Capital Intelligence V2.1.4
+        env:
+          INHERITED_RUN_ID: ${{ inputs.inherited_run_id }}
+        run: |
+          python -u capital-engine-v214.py
+
+      - name: Validate V2.1.4 results
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "capital-diagnostic-v214.json",
+              encoding="utf-8"
+          ) as f:
+              data = json.load(f)
+
+          assert data["version"] == (
+              "CAPITAL-INTELLIGENCE-V2.1.4"
+          )
+
+          assert data["test_passed"] is True
+          assert data["capital_protection_ok"] is True
+
+          assert data["inherited_self_tests_passed"] == 524
+          assert data["new_self_tests_passed"] == 29
+          assert data["self_tests_passed"] == 553
+
+          assert data["resolution_packets"] == 67
+          assert data["strict_evidence_packets"] == 23
+          assert data["detailed_evidence_packets"] == 7
+          assert data["candidate_identity_groups"] == 40
+          assert data["conflict_packets"] == 4
+          assert data["multiple_filing_packets"] == 2
+          assert data["baseline_packets"] == 6
+          assert data["same_date_order_unresolved"] == 3
+          assert data["documents_hash_verified"] == 64
+
+          assert data["inherited_memory_preserved"] is True
+          assert data["inherited_files_unchanged"] is True
+          assert data["canonical_timeline_preserved"] is True
+
+          assert data["historical_hash_differences_unresolved"] == 57
+          assert data["unresolved_evidence_preserved"] == 1055
+
+          assert data["market_cap_limit_usd"] == 5000000
+          assert data["short_minimum"] == 0
+          assert data["short_maximum"] == 10000
+          assert data["missing_is_not_zero"] is True
+
+          assert data["conflicts_resolved"] == 0
+          assert data["transaction_identity_verified"] is False
+          assert data["execution_verified"] is False
+          assert data["post_baseline_coverage_verified"] is False
+          assert data["capital_reconciliation_completed"] is False
+          assert data["financial_evidence_adjudication_completed"] is False
+
+          assert data["automatic_split_adjustment_applied"] is False
+          assert data["automatic_issuance_adjustment_applied"] is False
+          assert data["market_cap_independently_verified"] is False
+
+          assert data["source_errors"] == 0
+          assert data["live_short_discovery_completed"] is False
+          assert data["final_verified_matches"] == 0
+
+          print("V2.1.4 FINAL VALIDATION PASSED")
+          PY
+
+      - name: Show Financial Evidence For Review
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "capital-compact-evidence-v214.json",
+              encoding="utf-8"
+          ) as f:
+              data = json.load(f)
+
+          for key, value in data.items():
+              print("=" * 70)
+              print(key.upper())
+              print(json.dumps(
+                  value,
+                  indent=2,
+                  ensure_ascii=False
+              ))
+
+          print("=" * 70)
+          print("FINANCIAL EVIDENCE READY FOR REVIEW")
+          PY
+
+      - name: Upload V2.1.4 compact evidence
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-compact-evidence-v214
+          retention-days: 90
+          path: |
+            capital-compact-evidence-v214.json
+            capital-diagnostic-v214.json
+
+      - name: Upload V2.1.4 reports and memory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v214-report
+          retention-days: 90
+          if-no-files-found: error
+          path: |
+            capital-engine-v214.py
+            capital-intelligence-v214.json
+            capital-diagnostic-v214.json
+            capital-memory-v214.json
+            capital-source-manifest-v214.json
+            capital-resolution-review-v214.json
+            capital-compact-evidence-v214.json
+            capital-progress-v214.json
+            inherited-v213/
