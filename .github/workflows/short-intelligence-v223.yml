@@ -1,0 +1,770 @@
+
+name: Abu Hisham Market Cap Validation V2.2.3
+
+on:
+  workflow_dispatch:
+    inputs:
+      inherited_run_id:
+        description: Successful V2.2.2 run
+        required: true
+        default: "49651272744"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-short-v223
+  cancel-in-progress: false
+
+jobs:
+  validation-v223:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download V2.2.2 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "*v222*"
+          path: inherited-v222
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.inherited_run_id }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install yfinance requests
+
+      - name: Build Market Cap Intelligence V2.2.3
+        run: |
+          cat > short-engine-v223.py <<'PY'
+          import json
+          import math
+          import hashlib
+          import time
+          from pathlib import Path
+          from datetime import datetime, timezone
+          import yfinance as yf
+
+          VERSION = "MARKET-CAP-VALIDATION-V2.2.3"
+          ROOT = Path("inherited-v222")
+          RAW = Path("market-source-v223")
+          RAW.mkdir(exist_ok=True)
+
+          MAX_CAP = 5_000_000
+          MAX_SHORT = 10_000
+          MAX_SHORT_AGE = 3600
+          MAX_MARKET_AGE = 1800
+          MAX_DIFFERENCE = 5.0
+
+          def now():
+              return datetime.now(timezone.utc)
+
+          def number(value):
+              if value is None or isinstance(value, bool):
+                  return None
+              try:
+                  result = float(value)
+                  return result if math.isfinite(result) else None
+              except (TypeError, ValueError):
+                  return None
+
+          def positive(value):
+              value = number(value)
+              return value is not None and value > 0
+
+          def cap_match(value):
+              return positive(value) and number(value) < MAX_CAP
+
+          def short_match(value):
+              return (
+                  isinstance(value, int)
+                  and not isinstance(value, bool)
+                  and 0 <= value <= MAX_SHORT
+              )
+
+          def exchange(value):
+              mapping = {
+                  "NMS": "NASDAQ",
+                  "NGM": "NASDAQ",
+                  "NCM": "NASDAQ",
+                  "NASDAQ": "NASDAQ",
+                  "NYQ": "NYSE",
+                  "NYSE": "NYSE",
+                  "ASE": "NYSEAMERICAN",
+                  "NYSE AMERICAN": "NYSEAMERICAN",
+                  "NYSEAMERICAN": "NYSEAMERICAN"
+              }
+              return mapping.get(str(value).strip().upper())
+
+          def age_seconds(value, reference):
+              try:
+                  if isinstance(value, bool):
+                      return None
+                  if isinstance(value, (int, float)):
+                      stamp = datetime.fromtimestamp(
+                          value, timezone.utc
+                      )
+                  else:
+                      stamp = datetime.fromisoformat(
+                          str(value).replace("Z", "+00:00")
+                      )
+                  if stamp.tzinfo is None:
+                      return None
+                  return (reference - stamp).total_seconds()
+              except Exception:
+                  return None
+
+          def recent(age, maximum):
+              return age is not None and 0 <= age <= maximum
+
+          def difference(a, b):
+              if not positive(a) or not positive(b):
+                  return None
+              return abs(float(a) - float(b)) / float(b) * 100
+
+          def agreement(a, b):
+              d = difference(a, b)
+              return d is not None and d <= MAX_DIFFERENCE
+
+          def digest(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+
+          def snapshot(root):
+              return {
+                  str(p): digest(p)
+                  for p in root.rglob("*")
+                  if p.is_file()
+              }
+
+          def save(name, data):
+              Path(name).write_text(
+                  json.dumps(
+                      data,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False,
+                      default=str
+                  ),
+                  encoding="utf-8"
+              )
+
+          def load(name, required=True):
+              paths = sorted(ROOT.rglob(name))
+              if not paths:
+                  if required:
+                      raise RuntimeError(
+                          "Missing inherited file: " + name
+                      )
+                  return None
+
+              hashes = {digest(p) for p in paths}
+              if len(hashes) != 1:
+                  raise RuntimeError(
+                      "Conflicting inherited files: " + name
+                  )
+
+              return json.loads(
+                  paths[0].read_text(encoding="utf-8")
+              )
+
+          def validate_market(data, reference):
+              reasons = []
+
+              price = number(data.get("price"))
+              cap = number(data.get("market_cap"))
+              shares = number(data.get("shares_outstanding"))
+
+              market_age = age_seconds(
+                  data.get("market_timestamp"), reference
+              )
+
+              retrieval_age = age_seconds(
+                  data.get("retrieved_at"), reference
+              )
+
+              normalized_exchange = exchange(
+                  data.get("exchange")
+              )
+
+              calculated_cap = (
+                  price * shares
+                  if positive(price) and positive(shares)
+                  else None
+              )
+
+              cap_difference = difference(
+                  calculated_cap, cap
+              )
+
+              if not positive(price):
+                  reasons.append("PRICE_MISSING_OR_INVALID")
+
+              if not positive(cap):
+                  reasons.append("MARKET_CAP_MISSING_OR_INVALID")
+              elif not cap_match(cap):
+                  reasons.append("MARKET_CAP_OUTSIDE_LIMIT")
+
+              if not positive(shares):
+                  reasons.append("SHARES_OUTSTANDING_MISSING")
+              elif not shares.is_integer():
+                  reasons.append("SHARES_OUTSTANDING_NOT_INTEGER")
+
+              if normalized_exchange is None:
+                  reasons.append("EXCHANGE_NOT_ELIGIBLE")
+
+              if data.get("quote_type") != "EQUITY":
+                  reasons.append("QUOTE_TYPE_NOT_EQUITY")
+
+              if data.get("currency") != "USD":
+                  reasons.append("CURRENCY_NOT_USD")
+
+              if market_age is None:
+                  reasons.append("MARKET_TIMESTAMP_MISSING")
+              elif market_age < 0:
+                  reasons.append("MARKET_TIMESTAMP_FUTURE")
+              elif market_age > MAX_MARKET_AGE:
+                  reasons.append("MARKET_PRICE_STALE")
+
+              if not recent(retrieval_age, MAX_MARKET_AGE):
+                  reasons.append("RETRIEVAL_TIME_REVIEW")
+
+              if calculated_cap is None:
+                  reasons.append("CAP_CALCULATION_UNAVAILABLE")
+              elif not cap_match(calculated_cap):
+                  reasons.append("CALCULATED_CAP_OUTSIDE_LIMIT")
+
+              if not agreement(calculated_cap, cap):
+                  reasons.append("PROVIDER_CAP_AGREEMENT_REVIEW")
+
+              return {
+                  "market_cap": cap,
+                  "price": price,
+                  "shares_outstanding": shares,
+                  "calculated_market_cap": calculated_cap,
+                  "cap_difference_pct": cap_difference,
+                  "market_age_seconds": market_age,
+                  "retrieval_age_seconds": retrieval_age,
+                  "normalized_exchange": normalized_exchange,
+                  "numeric_cap_below_limit": cap_match(cap),
+                  "provider_cap_agreement": agreement(
+                      calculated_cap, cap
+                  ),
+                  "market_cap_candidate": len(reasons) == 0,
+                  "rejection_reasons": reasons,
+                  "independent_cap_verified": False,
+                  "capital_reconciliation_completed": False
+              }
+
+          def tests():
+              ref = datetime(
+                  2026, 12, 15, 21, 28,
+                  tzinfo=timezone.utc
+              )
+
+              valid = {
+                  "price": 1.0,
+                  "market_cap": 1_000_000,
+                  "shares_outstanding": 1_000_000,
+                  "exchange": "NCM",
+                  "quote_type": "EQUITY",
+                  "currency": "USD",
+                  "market_timestamp":
+                      "2026-12-15T21:00:00+00:00",
+                  "retrieved_at": ref.isoformat()
+              }
+
+              checks = [
+                  cap_match(1),
+                  cap_match(4_999_999),
+                  not cap_match(5_000_000),
+                  not cap_match(5_000_001),
+                  not cap_match(0),
+                  not cap_match(None),
+                  not cap_match(-1),
+                  not cap_match(True),
+                  not cap_match(float("nan")),
+                  not cap_match(float("inf")),
+                  short_match(0),
+                  short_match(1),
+                  short_match(10000),
+                  not short_match(10001),
+                  not short_match(None),
+                  not short_match(-1),
+                  not short_match(False),
+                  not short_match("0"),
+                  exchange("NCM") == "NASDAQ",
+                  exchange("NYQ") == "NYSE",
+                  exchange("ASE") == "NYSEAMERICAN",
+                  exchange("OTC") is None,
+                  recent(0, 1800),
+                  recent(1800, 1800),
+                  not recent(1801, 1800),
+                  not recent(-1, 1800),
+                  not recent(None, 1800),
+                  agreement(100, 100),
+                  agreement(105, 100),
+                  not agreement(106, 100),
+                  not agreement(None, 100),
+                  age_seconds(
+                      "2026-12-15T21:00:00+00:00", ref
+                  ) == 1680,
+                  age_seconds("invalid", ref) is None,
+                  validate_market(valid, ref)[
+                      "market_cap_candidate"
+                  ],
+                  not validate_market(valid, ref)[
+                      "independent_cap_verified"
+                  ]
+              ]
+
+              cases = [
+                  ("price", None, "PRICE_MISSING_OR_INVALID"),
+                  ("market_cap", None,
+                   "MARKET_CAP_MISSING_OR_INVALID"),
+                  ("market_cap", 5000000,
+                   "MARKET_CAP_OUTSIDE_LIMIT"),
+                  ("shares_outstanding", None,
+                   "SHARES_OUTSTANDING_MISSING"),
+                  ("shares_outstanding", 100.5,
+                   "SHARES_OUTSTANDING_NOT_INTEGER"),
+                  ("exchange", "OTC",
+                   "EXCHANGE_NOT_ELIGIBLE"),
+                  ("quote_type", "ETF",
+                   "QUOTE_TYPE_NOT_EQUITY"),
+                  ("currency", "EUR",
+                   "CURRENCY_NOT_USD"),
+                  ("market_timestamp", None,
+                   "MARKET_TIMESTAMP_MISSING"),
+                  ("market_timestamp",
+                   "2026-12-16T21:00:00+00:00",
+                   "MARKET_TIMESTAMP_FUTURE"),
+                  ("market_timestamp",
+                   "2026-12-14T21:00:00+00:00",
+                   "MARKET_PRICE_STALE"),
+                  ("retrieved_at", None,
+                   "RETRIEVAL_TIME_REVIEW"),
+                  ("shares_outstanding", 6000000,
+                   "CALCULATED_CAP_OUTSIDE_LIMIT"),
+                  ("shares_outstanding", 2000000,
+                   "PROVIDER_CAP_AGREEMENT_REVIEW")
+              ]
+
+              for field, value, reason in cases:
+                  modified = dict(valid)
+                  modified[field] = value
+                  review = validate_market(modified, ref)
+                  checks.append(
+                      reason in review["rejection_reasons"]
+                      and not review["market_cap_candidate"]
+                  )
+
+              for i, check in enumerate(checks, 1):
+                  assert check, f"FAILED TEST {i}"
+                  print(f"PASS {i:02d}")
+
+              return len(checks)
+
+          def fetch_market(symbol):
+              retrieved = now()
+              try:
+                  info = yf.Ticker(symbol).get_info()
+
+                  retrieved = now()
+
+                  stamp = info.get("regularMarketTime")
+                  price = number(
+                      info.get("regularMarketPrice")
+                  )
+
+                  data = {
+                      "symbol": symbol,
+                      "source": "Yahoo Finance via yfinance",
+                      "source_url":
+                          f"https://finance.yahoo.com/quote/{symbol}/",
+                      "retrieved_at": retrieved.isoformat(),
+                      "price": price,
+                      "market_cap": number(info.get("marketCap")),
+                      "shares_outstanding": number(
+                          info.get("sharesOutstanding")
+                      ),
+                      "exchange": info.get("exchange"),
+                      "quote_type": info.get("quoteType"),
+                      "currency": info.get("currency"),
+                      "market_state": info.get("marketState"),
+                      "market_timestamp": stamp,
+                      "provider_symbol": info.get("symbol"),
+                      "error": None
+                  }
+
+                  if str(data["provider_symbol"]).upper() != symbol:
+                      data["error"] = "PROVIDER_SYMBOL_REVIEW"
+
+              except Exception as exc:
+                  data = {
+                      "symbol": symbol,
+                      "retrieved_at": retrieved.isoformat(),
+                      "error": str(exc)
+                  }
+
+              path = RAW / f"{symbol}.json"
+              save(path, data)
+
+              data["source_record_path"] = str(path)
+              data["source_record_sha256"] = digest(path)
+
+              return data
+
+          def main():
+              print(VERSION)
+              new_tests = tests()
+
+              before = snapshot(ROOT)
+              assert before, "Inherited artifacts missing"
+
+              previous = load(
+                  "short-compact-evidence-v222.json"
+              )
+
+              inherited_summary = previous["summary"]
+
+              assert inherited_summary["test_passed"]
+              assert inherited_summary["capital_protection_ok"]
+              assert inherited_summary[
+                  "cumulative_self_tests_passed"
+              ] == 886
+
+              assert inherited_summary[
+                  "final_verified_matches"
+              ] == 0
+
+              inherited_rows = previous["results"]
+              assert len(inherited_rows) == 14
+
+              symbols = [
+                  row["symbol"] for row in inherited_rows
+              ]
+
+              assert len(set(symbols)) == len(symbols)
+
+              results = []
+              reasons_count = {}
+
+              for old in inherited_rows:
+                  symbol = old["symbol"]
+
+                  print("Refreshing market data:", symbol)
+
+                  market = fetch_market(symbol)
+                  reference = now()
+
+                  review = validate_market(
+                      market, reference
+                  )
+
+                  if market.get("error"):
+                      review["rejection_reasons"].append(
+                          "MARKET_SOURCE_ERROR"
+                      )
+                      review["market_cap_candidate"] = False
+
+                  short_value = old.get(
+                      "short_shares_available"
+                  )
+
+                  short_age = age_seconds(
+                      old.get("short_timestamp"),
+                      reference
+                  )
+
+                  inherited_short_recent = recent(
+                      short_age, MAX_SHORT_AGE
+                  )
+
+                  short_candidate = (
+                      short_match(short_value)
+                      and inherited_short_recent
+                  )
+
+                  combined = (
+                      short_candidate
+                      and review["market_cap_candidate"]
+                  )
+
+                  if not inherited_short_recent:
+                      status = "SHORT_REFRESH_REQUIRED"
+                  elif short_value is None:
+                      status = "SHORT_DATA_MISSING"
+                  elif not short_match(short_value):
+                      status = "SHORT_OUTSIDE_RANGE"
+                  elif not review["market_cap_candidate"]:
+                      status = "MARKET_CAP_REVIEW"
+                  else:
+                      status = "PRELIMINARY_PROVIDER_MATCH"
+
+                  for reason in review["rejection_reasons"]:
+                      reasons_count[reason] = (
+                          reasons_count.get(reason, 0) + 1
+                      )
+
+                  row = {
+                      "symbol": symbol,
+                      "market_data": market,
+                      "market_validation": review,
+                      "short_shares_available": short_value,
+                      "borrow_fee_pct": old.get(
+                          "borrow_fee_pct"
+                      ),
+                      "short_timestamp": old.get(
+                          "short_timestamp"
+                      ),
+                      "short_age_seconds": short_age,
+                      "short_data_refreshed": False,
+                      "short_range_candidate": short_candidate,
+                      "historical_short_range_match":
+                          short_match(short_value),
+                      "preliminary_combined_candidate": combined,
+                      "short_data_verified": False,
+                      "market_cap_verified": False,
+                      "final_verified": False,
+                      "status": status,
+                      "inherited_result": old
+                  }
+
+                  results.append(row)
+
+                  print(
+                      symbol,
+                      status,
+                      "CAP:", review["market_cap"],
+                      "CALCULATED:",
+                      review["calculated_market_cap"],
+                      "REASONS:",
+                      review["rejection_reasons"]
+                  )
+
+                  time.sleep(2)
+
+              assert snapshot(ROOT) == before
+
+              for row in results:
+                  assert row["final_verified"] is False
+
+                  if row["preliminary_combined_candidate"]:
+                      assert row["short_range_candidate"]
+                      assert row["market_validation"][
+                          "market_cap_candidate"
+                      ]
+
+                  market = row["market_data"]
+
+                  assert digest(
+                      Path(market["source_record_path"])
+                  ) == market["source_record_sha256"]
+
+              preliminary = [
+                  row["symbol"]
+                  for row in results
+                  if row["preliminary_combined_candidate"]
+              ]
+
+              summary = {
+                  "version": VERSION,
+                  "checked_at": now().isoformat(),
+                  "inherited_self_tests_passed": 886,
+                  "new_self_tests_passed": new_tests,
+                  "cumulative_self_tests_passed":
+                      886 + new_tests,
+                  "inherited_tests_rerun": False,
+                  "previous_versions_preserved": True,
+                  "inherited_files_unchanged": True,
+                  "inherited_memory_preserved": True,
+                  "target_symbols": len(results),
+                  "market_cap_limit_usd": MAX_CAP,
+                  "short_minimum": 0,
+                  "short_maximum": MAX_SHORT,
+                  "missing_is_not_zero": True,
+                  "market_caps_received": sum(
+                      positive(
+                          r["market_validation"]["market_cap"]
+                      )
+                      for r in results
+                  ),
+                  "numeric_caps_below_limit": sum(
+                      r["market_validation"][
+                          "numeric_cap_below_limit"
+                      ]
+                      for r in results
+                  ),
+                  "provider_cap_agreements": sum(
+                      r["market_validation"][
+                          "provider_cap_agreement"
+                      ]
+                      for r in results
+                  ),
+                  "recent_market_cap_candidates": sum(
+                      r["market_validation"][
+                          "market_cap_candidate"
+                      ]
+                      for r in results
+                  ),
+                  "historical_short_range_matches": sum(
+                      r["historical_short_range_match"]
+                      for r in results
+                  ),
+                  "recent_short_range_candidates": sum(
+                      r["short_range_candidate"]
+                      for r in results
+                  ),
+                  "short_data_refreshed": False,
+                  "preliminary_combined_candidates":
+                      len(preliminary),
+                  "rejection_reason_counts": reasons_count,
+                  "market_cap_independently_verified": False,
+                  "capital_reconciliation_completed": False,
+                  "full_market_discovery_completed": False,
+                  "final_verified_matches": 0,
+                  "capital_protection_ok": True,
+                  "test_passed": True
+              }
+
+              report = {
+                  "version": VERSION,
+                  "summary": summary,
+                  "results": results,
+                  "preliminary_matches": preliminary
+              }
+
+              compact = {
+                  "summary": summary,
+                  "results": [
+                      {
+                          "symbol": r["symbol"],
+                          "status": r["status"],
+                          "market_cap":
+                              r["market_validation"]["market_cap"],
+                          "price":
+                              r["market_validation"]["price"],
+                          "shares_outstanding":
+                              r["market_validation"][
+                                  "shares_outstanding"
+                              ],
+                          "calculated_market_cap":
+                              r["market_validation"][
+                                  "calculated_market_cap"
+                              ],
+                          "cap_difference_pct":
+                              r["market_validation"][
+                                  "cap_difference_pct"
+                              ],
+                          "market_age_seconds":
+                              r["market_validation"][
+                                  "market_age_seconds"
+                              ],
+                          "market_state":
+                              r["market_data"].get(
+                                  "market_state"
+                              ),
+                          "market_timestamp":
+                              r["market_data"].get(
+                                  "market_timestamp"
+                              ),
+                          "short_shares_available":
+                              r["short_shares_available"],
+                          "short_age_seconds":
+                              r["short_age_seconds"],
+                          "borrow_fee_pct":
+                              r["borrow_fee_pct"],
+                          "market_cap_candidate":
+                              r["market_validation"][
+                                  "market_cap_candidate"
+                              ],
+                          "rejection_reasons":
+                              r["market_validation"][
+                                  "rejection_reasons"
+                              ],
+                          "final_verified": False
+                      }
+                      for r in results
+                  ],
+                  "preliminary_matches": preliminary
+              }
+
+              save(
+                  "short-intelligence-v223.json",
+                  report
+              )
+
+              save(
+                  "short-diagnostic-v223.json",
+                  summary
+              )
+
+              save(
+                  "short-compact-evidence-v223.json",
+                  compact
+              )
+
+              save(
+                  "short-memory-v223.json",
+                  {
+                      "version": VERSION,
+                      "inherited_memory": load(
+                          "short-memory-v222.json",
+                          required=False
+                      ),
+                      "inherited_report": previous,
+                      "market_validation": report
+                  }
+              )
+
+              save(
+                  "short-source-manifest-v223.json",
+                  {
+                      "version": VERSION,
+                      "inherited_file_hashes": before,
+                      "new_source_records": snapshot(RAW)
+                  }
+              )
+
+              print("=" * 60)
+              print(json.dumps(summary, indent=2))
+              print("V2.2.3 SOFTWARE TESTS PASSED")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Run Market Cap Intelligence V2.2.3
+        run: python short-engine-v223.py
+
+      - name: Show Market Cap Validation Results
+        run: cat short-compact-evidence-v223.json
+
+      - name: Upload Compact Evidence V2.2.3
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-compact-evidence-v223
+          path: |
+            short-compact-evidence-v223.json
+            short-diagnostic-v223.json
+          retention-days: 90
+
+      - name: Upload Full Intelligence V2.2.3
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-intelligence-v223-report
+          path: |
+            short-engine-v223.py
+            short-*-v223.json
+            market-source-v223/
+            inherited-v222/
+          retention-days: 90
