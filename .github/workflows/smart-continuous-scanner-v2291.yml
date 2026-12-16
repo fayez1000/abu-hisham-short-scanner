@@ -28,6 +28,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      FOUNDATION_RUN_ID: "49741498285"
+      BATCH_SIZE: ${{ inputs.batch_size || '100' }}
+      RETRY_LIMIT: ${{ inputs.retry_limit || '20' }}
+      DISCOVERY_RUN_ID: ${{ github.run_id }}
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -76,14 +83,15 @@ jobs:
 
           mkdir -p inherited-v226 original-memory
 
-          cat > validate-memory-v2291.py <<'PY'
+          cat > validate_memory_v2291.py <<'PY'
           import sys
           import json
           import math
           from pathlib import Path
 
-          path = Path(sys.argv[1])
-          memory = json.loads(path.read_text())
+          memory = json.loads(
+              Path(sys.argv[1]).read_text()
+          )
 
           assert memory["version"] == (
               "SMART-MARKET-DISCOVERY-V2.2.6.1"
@@ -104,6 +112,8 @@ jobs:
               assert row.get("short_shares_available") is None
 
               if row.get("provider_cap_candidate"):
+
+                  assert not row.get("directory_excluded")
 
                   for key in (
                       "market_cap",
@@ -139,7 +149,7 @@ jobs:
               --name "$artifact" \
               --dir recovery-download; then
 
-              if python validate-memory-v2291.py \
+              if python validate_memory_v2291.py \
                 recovery-download/market-discovery-memory-v226.json; then
 
                 cp recovery-download/market-discovery-memory-v226.json \
@@ -202,14 +212,11 @@ jobs:
 
           echo "MEMORY_SOURCE=$MEMORY_SOURCE" >> "$GITHUB_ENV"
           echo "MEMORY_RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
-          echo "FOUNDATION_RUN_ID=49741498285" >> "$GITHUB_ENV"
 
           echo "MEMORY SOURCE: $MEMORY_SOURCE"
           echo "MEMORY RUN ID: $RUN_ID"
 
       - name: Prepare previous tested engines
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
         run: |
           python - <<'PY'
           import ast
@@ -248,7 +255,10 @@ jobs:
           for filename, step_name in builders:
 
               path = Path(filename)
-              before = hashlib.sha256(path.read_bytes()).hexdigest()
+
+              before = hashlib.sha256(
+                  path.read_bytes()
+              ).hexdigest()
 
               config = yaml.load(
                   path.read_text(),
@@ -289,9 +299,9 @@ jobs:
 
           PY
 
-      - name: Build resilient discovery patch V2.2.9.1
+      - name: Build recovery policy V2.2.9.1
         run: |
-          cat > recovery-policy-v2291.py <<'PY'
+          cat > recovery_policy_v2291.py <<'PY'
           import re
 
           RETRY_COOLDOWN = 1800
@@ -351,6 +361,43 @@ jobs:
                   "SYSTEMIC_SOURCE_ERROR",
                   "UNKNOWN_SOURCE_ERROR"
               )
+
+          def next_failure_count(row, previous):
+
+              if systemic_failure(row):
+                  return previous + 1
+
+              if failure_category(row) == "NONE":
+                  return 0
+
+              return previous
+
+          def fair_queue(refresh, retry, new):
+
+              queue = []
+              queued = set()
+
+              def add(mode, directory):
+
+                  symbol = directory["symbol"]
+
+                  if symbol not in queued:
+
+                      queue.append((mode, directory))
+                      queued.add(symbol)
+
+              for directory in refresh:
+                  add("REFRESH", directory)
+
+              for index in range(max(len(new), len(retry))):
+
+                  if index < len(new):
+                      add("NEW", new[index])
+
+                  if index < len(retry):
+                      add("RETRY", retry[index])
+
+              return queue
 
           def run_tests():
 
@@ -413,12 +460,10 @@ jobs:
 
               for _ in range(10):
 
-                  if systemic_failure(
-                      row("SOURCE_ERROR", "HTTP 404")
-                  ):
-                      consecutive += 1
-                  else:
-                      consecutive = 0
+                  consecutive = next_failure_count(
+                      row("SOURCE_ERROR", "HTTP 404"),
+                      consecutive
+                  )
 
               checks.append(consecutive == 0)
 
@@ -426,14 +471,55 @@ jobs:
 
               for _ in range(5):
 
-                  if systemic_failure(
-                      row("SOURCE_ERROR", "HTTP 503")
-                  ):
-                      consecutive += 1
-                  else:
-                      consecutive = 0
+                  consecutive = next_failure_count(
+                      row("SOURCE_ERROR", "HTTP 503"),
+                      consecutive
+                  )
 
               checks.append(consecutive == 5)
+
+              checks.extend([
+                  next_failure_count(
+                      row("SOURCE_ERROR", "HTTP 404"), 3
+                  ) == 3,
+
+                  next_failure_count(
+                      row("PROVIDER_RESPONSE_RECEIVED"), 3
+                  ) == 0,
+
+                  next_failure_count(
+                      row("SOURCE_ERROR", "HTTP 503"), 3
+                  ) == 4
+              ])
+
+              queue = fair_queue(
+                  [{"symbol": "A"}],
+                  [{"symbol": "B"}, {"symbol": "C"}],
+                  [{"symbol": "D"}, {"symbol": "E"}]
+              )
+
+              checks.extend([
+                  len(queue) == 5,
+                  queue[0][0] == "REFRESH",
+                  queue[1][0] == "NEW",
+                  queue[2][0] == "RETRY",
+                  queue[3][0] == "NEW",
+                  queue[4][0] == "RETRY",
+
+                  len(fair_queue(
+                      [{"symbol": "A"}],
+                      [{"symbol": "A"}],
+                      [{"symbol": "A"}]
+                  )) == 1,
+
+                  fair_queue([], [], []) == [],
+
+                  len(fair_queue(
+                      [],
+                      [],
+                      [{"symbol": "A"}]
+                  )) == 1
+              ])
 
               for index, passed in enumerate(checks, 1):
 
@@ -444,10 +530,879 @@ jobs:
               return len(checks)
           PY
 
+      - name: Apply resilient discovery patch
+        run: |
           python - <<'PY'
           import ast
           import json
           import hashlib
           from pathlib import Path
           import recovery_policy_v2291 as policy
+
+          path = Path("market-discovery-v2261.py")
+
+          original = path.read_text()
+          original_hash = hashlib.sha256(
+              path.read_bytes()
+          ).hexdigest()
+
+          tree = ast.parse(original)
+
+          main = next(
+              node for node in tree.body
+              if isinstance(node, ast.FunctionDef)
+              and node.name == "main"
+          )
+
+          changes = {
+              "failure_counter": 0,
+              "queue_order": 0,
+              "failure_evidence": 0
+          }
+
+          def is_name(node, name):
+              return (
+                  isinstance(node, ast.Name)
+                  and node.id == name
+              )
+
+          class RecoveryPatch(ast.NodeTransformer):
+
+              def visit_If(self, node):
+
+                  node = self.generic_visit(node)
+
+                  test = node.test
+
+                  if (
+                      isinstance(test, ast.Compare)
+                      and len(test.ops) == 1
+                      and isinstance(test.ops[0], ast.In)
+                      and len(test.comparators) == 1
+                      and isinstance(
+                          test.comparators[0],
+                          (ast.List, ast.Tuple)
+                      )
+                  ):
+
+                      values = {
+                          item.value
+                          for item in test.comparators[0].elts
+                          if isinstance(item, ast.Constant)
+                      }
+
+                      if values == {
+                          "SOURCE_ERROR",
+                          "PROVIDER_IDENTITY_MISSING"
+                      }:
+
+                          replacement = ast.parse(
+                              "consecutive_failures = "
+                              "next_failure_count("
+                              "row, consecutive_failures)"
+                          ).body[0]
+
+                          changes["failure_counter"] += 1
+
+                          return ast.copy_location(
+                              replacement,
+                              node
+                          )
+
+                  return node
+
+              def visit_For(self, node):
+
+                  node = self.generic_visit(node)
+
+                  if (
+                      isinstance(node.target, ast.Tuple)
+                      and len(node.target.elts) == 2
+                      and is_name(node.target.elts[0], "mode")
+                      and is_name(node.target.elts[1], "entries")
+                      and isinstance(node.iter, ast.List)
+                  ):
+
+                      modes = []
+
+                      for item in node.iter.elts:
+
+                          if (
+                              isinstance(item, ast.Tuple)
+                              and item.elts
+                              and isinstance(
+                                  item.elts[0],
+                                  ast.Constant
+                              )
+                          ):
+                              modes.append(
+                                  item.elts[0].value
+                              )
+
+                      if modes == [
+                          "REFRESH",
+                          "RETRY",
+                          "NEW"
+                      ]:
+
+                          replacement = ast.parse(
+                              "queue = fair_queue("
+                              "refresh_queue, retry_queue, new_queue)"
+                          ).body[0]
+
+                          changes["queue_order"] += 1
+
+                          return ast.copy_location(
+                              replacement,
+                              node
+                          )
+
+                  return node
+
+              def visit_Assign(self, node):
+
+                  node = self.generic_visit(node)
+
+                  if (
+                      len(node.targets) == 1
+                      and isinstance(
+                          node.targets[0],
+                          ast.Subscript
+                      )
+                      and is_name(
+                          node.targets[0].value,
+                          "results"
+                      )
+                      and is_name(
+                          node.targets[0].slice,
+                          "symbol"
+                      )
+                      and is_name(node.value, "row")
+                  ):
+
+                      additions = ast.parse(
+                          "row['failure_category'] = "
+                          "failure_category(row)\n"
+                          "if row['failure_category'] == "
+                          "'ACCESS_RESTRICTED':\n"
+                          "    row['source_status'] = "
+                          "'ACCESS_RESTRICTED'\n"
+                          "row['recovery_policy_version'] = "
+                          "'V2.2.9.1'"
+                      ).body
+
+                      changes["failure_evidence"] += 1
+
+                      return additions + [node]
+
+                  return node
+
+          RecoveryPatch().visit(main)
+
+          assert changes == {
+              "failure_counter": 1,
+              "queue_order": 1,
+              "failure_evidence": 1
+          }, changes
+
+          additions = ast.parse('''
+          from recovery_policy_v2291 import (
+              failure_category,
+              next_failure_count,
+              fair_queue
+          )
+
+          _original_retry_allowed = retry_allowed
+
+          def retry_allowed(row):
+
+              if not _original_retry_allowed(row):
+                  return False
+
+              category = failure_category(row)
+
+              age = age_seconds(
+                  row.get("retrieved_at")
+              )
+
+              if age is None:
+                  return True
+
+              if category == "SYMBOL_NOT_FOUND":
+                  return age >= 86400
+
+              return age >= 1800
+          ''').body
+
+          entry = next(
+              index for index, node in enumerate(tree.body)
+              if isinstance(node, ast.If)
+              and "__name__" in ast.unparse(node.test)
+          )
+
+          tree.body[entry:entry] = additions
+
+          ast.fix_missing_locations(tree)
+
+          patched = ast.unparse(tree) + "\n"
+
+          compile(
+              patched,
+              str(path),
+              "exec"
+          )
+
+          Path(
+              "market-discovery-original-v2291.py"
+          ).write_text(original)
+
+          path.write_text(patched)
+
+          tests = policy.run_tests()
+
+          assert tests >= 40
+
+          manifest = {
+              "version": "DISCOVERY-RECOVERY-V2.2.9.1",
+              "original_sha256": original_hash,
+              "patched_sha256": hashlib.sha256(
+                  path.read_bytes()
+              ).hexdigest(),
+              "changes": changes,
+              "recovery_policy_tests_passed": tests,
+              "original_engine_preserved": True,
+              "compatibility_version_preserved": True
+          }
+
+          Path(
+              "recovery-patch-v2291.json"
+          ).write_text(
+              json.dumps(manifest, indent=2)
+          )
+
+          print(json.dumps(manifest, indent=2))
+
+          print("DISCOVERY RECOVERY PATCH READY")
+          PY
+
+      - name: Run recovery engine regression tests
+        run: |
+          python - <<'PY'
+          import json
+          import importlib.util
+          from pathlib import Path
+          from datetime import datetime, timezone, timedelta
+
+          spec = importlib.util.spec_from_file_location(
+              "recovered_engine",
+              "market-discovery-v2261.py"
+          )
+
+          engine = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(engine)
+
+          inherited_tests = engine.run_tests()
+
+          assert inherited_tests >= 61
+
+          def stamp(seconds):
+
+              return (
+                  datetime.now(timezone.utc)
+                  - timedelta(seconds=seconds)
+              ).isoformat()
+
+          row = {
+              "market_cap": None,
+              "retry_count": 0,
+              "directory_excluded": False,
+              "source_status": "SOURCE_ERROR",
+              "error": "HTTP 404",
+              "retrieved_at": stamp(3600)
+          }
+
+          checks = [
+              not engine.retry_allowed(row),
+
+              engine.retry_allowed({
+                  **row,
+                  "retrieved_at": stamp(90000)
+              }),
+
+              not engine.retry_allowed({
+                  **row,
+                  "retry_count": 3,
+                  "retrieved_at": stamp(90000)
+              }),
+
+              not engine.retry_allowed({
+                  **row,
+                  "directory_excluded": True,
+                  "retrieved_at": stamp(90000)
+              }),
+
+              not engine.retry_allowed({
+                  **row,
+                  "error": "HTTP 503",
+                  "retrieved_at": stamp(600)
+              }),
+
+              engine.retry_allowed({
+                  **row,
+                  "error": "HTTP 503",
+                  "retrieved_at": stamp(1900)
+              }),
+
+              engine.retry_allowed({
+                  **row,
+                  "retrieved_at": None
+              }),
+
+              not engine.retry_allowed({
+                  **row,
+                  "market_cap": 6000000,
+                  "error": "",
+                  "source_status":
+                      "PROVIDER_RESPONSE_RECEIVED",
+                  "retrieved_at": stamp(90000)
+              })
+          ]
+
+          for index, passed in enumerate(checks, 1):
+
+              assert passed, (
+                  f"Recovery regression {index} failed"
+              )
+
+              print(f"PASS RECOVERY-REGRESSION-{index:02d}")
+
+          Path(
+              "recovery-regression-v2291.json"
+          ).write_text(json.dumps({
+              "inherited_tests_rerun": inherited_tests,
+              "new_regression_tests_passed": len(checks),
+              "test_passed": True
+          }, indent=2))
+
+          PY
+
+      - name: Run Continuous Recheck
+        run: |
+          python -u continuous-scanner-v229.py prepare
+
+      - name: Run Automatic Preflight
+        run: |
+          python -u automatic-scanner-v228.py preflight
+
+      - name: Run Resilient Market Discovery
+        run: |
+          python -u market-discovery-v2261.py
+
+      - name: Validate Discovery Checkpoint
+        run: |
+          python validate_memory_v2291.py \
+            market-discovery-memory-v226.json
+
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          from collections import Counter
+
+          def load(name):
+              return json.loads(
+                  Path(name).read_text()
+              )
+
+          report = load(
+              "market-discovery-report-v226.json"
+          )
+
+          summary = report["summary"]
+
+          memory = load(
+              "market-discovery-memory-v226.json"
+          )
+
+          assert summary["test_passed"]
+          assert summary["missing_is_not_zero"]
+          assert summary["inherited_files_unchanged"]
+          assert summary["previous_versions_preserved"]
+          assert summary["final_verified_matches"] == 0
+
+          assert len(memory["results"]) == (
+              summary["total_accounted_symbols"]
+          )
+
+          assert (
+              summary["total_accounted_symbols"]
+              + summary["remaining_symbols"]
+              == summary["universe_symbols"]
+          )
+
+          categories = Counter(
+              row.get("failure_category", "UNCLASSIFIED")
+              for row in report["observations"]
+          )
+
+          review = {
+              "version": "DISCOVERY-RECOVERY-V2.2.9.1",
+              "checkpoint_validated": True,
+              "failure_categories": dict(categories),
+              "new_symbols_scanned":
+                  summary["new_symbols_scanned"],
+              "remaining_symbols":
+                  summary["remaining_symbols"],
+              "source_access_restricted":
+                  summary["source_access_restricted"],
+              "stopped_for_repeated_failures":
+                  summary["stopped_for_repeated_failures"],
+              "source_error_details": [
+                  {
+                      "symbol": row["symbol"],
+                      "category": row.get(
+                          "failure_category"
+                      ),
+                      "error": row.get("error"),
+                      "status": row.get("source_status")
+                  }
+                  for row in report["observations"]
+                  if row.get("failure_category") not in (
+                      None, "NONE"
+                  )
+              ]
+          }
+
+          Path(
+              "recovery-discovery-v2291.json"
+          ).write_text(
+              json.dumps(review, indent=2)
+          )
+
+          print(json.dumps(review, indent=2))
+          PY
+
+      - name: Preserve validated discovery memory
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuous-discovery-memory-v2291
+          path: market-discovery-memory-v226.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Preserve Discovery Checkpoint
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuous-discovery-checkpoint-v2291
+          path: |
+            market-discovery-memory-v226.json
+            market-discovery-diagnostic-v226.json
+            market-discovery-compact-v226.json
+            recovery-discovery-v2291.json
+          retention-days: 90
+
+      - name: Check market source health
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "market-discovery-diagnostic-v226.json"
+          ) as file:
+
+              summary = json.load(file)
+
+          assert not summary[
+              "source_access_restricted"
+          ], "Source restricted; checkpoint preserved."
+
+          assert not summary[
+              "stopped_for_repeated_failures"
+          ], "Repeated source failures; checkpoint preserved."
+
+          print("MARKET SOURCE HEALTH CHECK PASSED")
+          PY
+
+      - name: Prepare Short Integration
+        run: |
+          python -u automatic-scanner-v228.py prepare
+
+      - name: Run Continuous Short Integration
+        run: |
+          python -u short-integration-v227.py
+
+      - name: Finalize Automatic Foundation
+        run: |
+          python -u automatic-scanner-v228.py finalize
+
+      - name: Finalize Continuous Foundation
+        run: |
+          python -u continuous-scanner-v229.py finalize
+
+      - name: Finalize Recovery Scanner V2.2.9.1
+        run: |
+          python - <<'PY'
+          import os
+          import json
+          import math
+          import hashlib
+          from pathlib import Path
+          from datetime import datetime, timezone
+
+          VERSION = "SMART-CONTINUOUS-SCANNER-V2.2.9.1"
+
+          def load(name):
+              return json.loads(
+                  Path(name).read_text()
+              )
+
+          def save(name, data):
+
+              Path(name).write_text(
+                  json.dumps(
+                      data,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False
+                  )
+              )
+
+          def digest(name):
+
+              return hashlib.sha256(
+                  Path(name).read_bytes()
+              ).hexdigest()
+
+          old = load(
+              "continuous-report-v229.json"
+          )
+
+          compact = load(
+              "continuous-compact-v229.json"
+          )
+
+          patch = load(
+              "recovery-patch-v2291.json"
+          )
+
+          regression = load(
+              "recovery-regression-v2291.json"
+          )
+
+          recovery = load(
+              "recovery-discovery-v2291.json"
+          )
+
+          recheck = load(
+              "continuous-recheck-v229.json"
+          )
+
+          discovery = load(
+              "market-discovery-diagnostic-v226.json"
+          )
+
+          memory = load(
+              "market-discovery-memory-v226.json"
+          )
+
+          original = load(
+              "original-memory/"
+              "market-discovery-memory-v226.json"
+          )
+
+          source = old["summary"]
+
+          assert source["test_passed"]
+          assert source["missing_is_not_zero"]
+          assert source["inherited_files_unchanged"]
+          assert source["previous_versions_preserved"]
+          assert source["original_memory_preserved"]
+          assert source["final_verified_matches"] == 0
+
+          assert digest(
+              "original-memory/"
+              "market-discovery-memory-v226.json"
+          ) == recheck["original_memory_sha256"]
+
+          assert patch["original_sha256"] == digest(
+              "market-discovery-original-v2291.py"
+          )
+
+          assert patch["patched_sha256"] == digest(
+              "market-discovery-v2261.py"
+          )
+
+          assert regression["test_passed"]
+          assert recovery["checkpoint_validated"]
+
+          rows = old["results"]
+          matches = old["preliminary_matches"]
+
+          assert len(rows) == source[
+              "discovered_candidates"
+          ]
+
+          assert len(matches) == source[
+              "preliminary_combined_candidates"
+          ]
+
+          assert len({
+              row["symbol"] for row in rows
+          }) == len(rows)
+
+          for row in rows:
+
+              assert row["final_verified"] is False
+
+              assert not row.get(
+                  "market_cap_independently_verified"
+              )
+
+              assert not row.get(
+                  "short_data_independently_verified"
+              )
+
+              if row.get("short_shares_available") is None:
+
+                  assert not row.get(
+                      "preliminary_combined_candidate"
+                  )
+
+          for row in matches:
+
+              for key in (
+                  "market_cap",
+                  "calculated_market_cap"
+              ):
+
+                  value = row[key]
+
+                  assert isinstance(value, (int, float))
+                  assert not isinstance(value, bool)
+                  assert math.isfinite(value)
+                  assert 0 < value < 5000000
+
+              shares = row["short_shares_available"]
+
+              assert isinstance(shares, int)
+              assert not isinstance(shares, bool)
+              assert 0 <= shares <= 10000
+
+              assert row["short_status"] == (
+                  "RECENT_IB_CANDIDATE"
+              )
+
+              assert row[
+                  "preliminary_combined_candidate"
+              ] is True
+
+          tests = (
+              patch["recovery_policy_tests_passed"]
+              + regression["new_regression_tests_passed"]
+          )
+
+          progress = (
+              discovery["new_symbols_scanned"] > 0
+              or discovery["remaining_symbols"] == 0
+          )
+
+          cycle_passed = (
+              source["continuous_cycle_passed"]
+              and recovery["checkpoint_validated"]
+              and not discovery["source_access_restricted"]
+              and not discovery[
+                  "stopped_for_repeated_failures"
+              ]
+              and progress
+          )
+
+          summary = {
+              **source,
+              "version": VERSION,
+              "checked_at":
+                  datetime.now(timezone.utc).isoformat(),
+
+              "memory_source": os.environ.get(
+                  "MEMORY_SOURCE"
+              ),
+
+              "memory_run_id": os.environ.get(
+                  "MEMORY_RUN_ID"
+              ),
+
+              "recovered_memory_symbols":
+                  len(original["results"]),
+
+              "checkpoint_validated": True,
+
+              "recovery_policy_tests_passed":
+                  patch["recovery_policy_tests_passed"],
+
+              "recovery_regression_tests_passed":
+                  regression["new_regression_tests_passed"],
+
+              "inherited_self_tests_passed":
+                  source["cumulative_self_tests_passed"],
+
+              "new_self_tests_passed": tests,
+
+              "cumulative_self_tests_passed":
+                  source["cumulative_self_tests_passed"]
+                  + tests,
+
+              "failure_categories":
+                  recovery["failure_categories"],
+
+              "discovery_progress_confirmed":
+                  progress,
+
+              "automatic_schedule_enabled":
+                  False,
+
+              "planned_schedule_minutes":
+                  30,
+
+              "market_cap_independently_verified":
+                  False,
+
+              "capital_reconciliation_completed":
+                  False,
+
+              "final_verified_matches":
+                  0,
+
+              "recovery_cycle_passed":
+                  cycle_passed
+          }
+
+          report = {
+              **old,
+              "version": VERSION,
+              "summary": summary,
+              "recovery_review": recovery,
+              "patch_manifest": patch,
+              "regression_review": regression
+          }
+
+          save(
+              "continuous-diagnostic-v2291.json",
+              summary
+          )
+
+          save(
+              "continuous-compact-v2291.json",
+              {
+                  **compact,
+                  "summary": summary,
+                  "recovery_review": recovery
+              }
+          )
+
+          save(
+              "continuous-report-v2291.json",
+              report
+          )
+
+          save(
+              "continuous-memory-v2291.json",
+              {
+                  "version": VERSION,
+                  "missing_is_not_zero": True,
+                  "final_verified_matches": 0,
+                  "discovery_memory": memory,
+                  "summary": summary
+              }
+          )
+
+          print(json.dumps(summary, indent=2))
+
+          print("V2291 SOFTWARE VALIDATION COMPLETED")
+          PY
+
+      - name: Show Recovery Scanner Results
+        run: |
+          cat continuous-compact-v2291.json
+
+      - name: Upload Continuous Scanner Memory
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuous-scanner-memory-v2291
+          path: continuous-memory-v2291.json
+          retention-days: 90
+
+      - name: Upload Compact Recovery Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuous-scanner-compact-v2291
+          path: |
+            continuous-compact-v2291.json
+            continuous-diagnostic-v2291.json
+            recovery-discovery-v2291.json
+            recovery-patch-v2291.json
+            recovery-regression-v2291.json
+            market-discovery-diagnostic-v226.json
+            continuous-recheck-v229.json
+          retention-days: 90
+
+      - name: Upload Full Recovery Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuous-scanner-report-v2291
+          path: |
+            continuous-*-v2291.json
+            continuous-*-v229.json
+            recovery-*-v2291.json
+            recovery_policy_v2291.py
+            validate_memory_v2291.py
+            market-discovery-original-v2291.py
+            market-discovery-v2261.py
+            market-discovery-*-v226.json
+            market-discovery-sources-v226/
+            automatic-scanner-v228.py
+            automatic-*-v228.json
+            continuous-scanner-v229.py
+            short-integration-v227.py
+            short-integration-*-v227.json
+            integration-sources-v227/
+            inherited-v226/
+            original-memory/
+          retention-days: 90
+
+      - name: Validate Recovery Scanner V2.2.9.1
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "continuous-diagnostic-v2291.json",
+              encoding="utf-8"
+          ) as file:
+
+              summary = json.load(file)
+
+          assert summary["test_passed"]
+          assert summary["missing_is_not_zero"]
+          assert summary["inherited_files_unchanged"]
+          assert summary["previous_versions_preserved"]
+          assert summary["original_memory_preserved"]
+          assert summary["checkpoint_validated"]
+
+          assert summary["final_verified_matches"] == 0
+
+          assert summary["new_self_tests_passed"] >= 48
+
+          assert summary["discovery_progress_confirmed"], (
+              "No new discovery progress; "
+              "checkpoint preserved."
+          )
+
+          assert summary["recovery_cycle_passed"], (
+              "Recovery cycle requires review. "
+              "Diagnostic reports have been preserved."
+          )
+
+          print(
+              "V2.2.9.1 RECOVERY SCANNER VALIDATION PASSED"
+          )
           PY
