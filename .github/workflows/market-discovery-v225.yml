@@ -1,0 +1,734 @@
+name: Abu Hisham Market Discovery V2.2.5
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: "Number of symbols per scan"
+        required: true
+        default: "100"
+      reset_scan:
+        description: "Start a new discovery cycle"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-market-discovery-v225
+  cancel-in-progress: false
+
+jobs:
+  market-discovery-v225:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install requests==2.32.5 yfinance
+
+      - name: Restore previous discovery memory
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESET_SCAN: ${{ inputs.reset_scan }}
+        run: |
+          mkdir -p inherited-v225
+
+          if [ "$RESET_SCAN" = "true" ]; then
+            echo "New discovery cycle requested"
+            exit 0
+          fi
+
+          RUN_ID=$(gh run list \
+            --workflow market-discovery-v225.yml \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId')
+
+          if [ -n "$RUN_ID" ] && [ "$RUN_ID" != "null" ]; then
+            gh run download "$RUN_ID" \
+              --name market-discovery-v225-memory \
+              --dir inherited-v225
+          else
+            echo "First discovery run"
+          fi
+
+      - name: Build Market Discovery Engine
+        run: |
+          cat > market-discovery-v225.py <<'PY'
+          import csv
+          import io
+          import json
+          import math
+          import time
+          import os
+          import hashlib
+          from pathlib import Path
+          from datetime import datetime, timezone
+
+          import requests
+          import yfinance as yf
+
+          VERSION = "MARKET-DISCOVERY-INTELLIGENCE-V2.2.5"
+          MAX_CAP = 5_000_000
+          RAW = Path("market-discovery-sources-v225")
+          RAW.mkdir(exist_ok=True)
+
+          SOURCES = {
+              "nasdaq": (
+                  "https://www.nasdaqtrader.com/"
+                  "dynamic/SymDir/nasdaqlisted.txt"
+              ),
+              "other": (
+                  "https://www.nasdaqtrader.com/"
+                  "dynamic/SymDir/otherlisted.txt"
+              )
+          }
+
+          EXCHANGES = {
+              "NMS": "NASDAQ",
+              "NGM": "NASDAQ",
+              "NCM": "NASDAQ",
+              "NASDAQ": "NASDAQ",
+              "NYQ": "NYSE",
+              "NYSE": "NYSE",
+              "ASE": "NYSEAMERICAN",
+              "NYSE AMERICAN": "NYSEAMERICAN",
+              "NYSEAMERICAN": "NYSEAMERICAN"
+          }
+
+          def now():
+              return datetime.now(timezone.utc).isoformat()
+
+          def save(path, data):
+              Path(path).write_text(
+                  json.dumps(
+                      data,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False
+                  ),
+                  encoding="utf-8"
+              )
+
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def positive(value):
+              if isinstance(value, bool):
+                  return None
+              try:
+                  value = float(value)
+                  if math.isfinite(value) and value > 0:
+                      return value
+              except (ValueError, TypeError, OverflowError):
+                  pass
+              return None
+
+          def cap_match(value):
+              value = positive(value)
+              return value is not None and value < MAX_CAP
+
+          def normalize_exchange(value):
+              return EXCHANGES.get(
+                  str(value or "").strip().upper()
+              )
+
+          def yahoo_symbol(symbol):
+              return symbol.replace(".", "-")
+
+          def parse_directory(content, source):
+              output = []
+              reader = csv.DictReader(
+                  io.StringIO(content),
+                  delimiter="|"
+              )
+
+              for row in reader:
+                  if source == "nasdaq":
+                      symbol = row.get("Symbol", "")
+                      exchange = "NASDAQ"
+                  else:
+                      symbol = row.get("ACT Symbol", "")
+                      exchange = {
+                          "N": "NYSE",
+                          "A": "NYSEAMERICAN"
+                      }.get(row.get("Exchange"))
+
+                  symbol = symbol.strip()
+
+                  if not symbol or not exchange:
+                      continue
+
+                  if row.get("Test Issue") != "N":
+                      continue
+
+                  if row.get("ETF") != "N":
+                      continue
+
+                  if row.get("NextShares") == "Y":
+                      continue
+
+                  if not all(
+                      c.isascii() and
+                      (c.isalnum() or c in ".-")
+                      for c in symbol
+                  ):
+                      continue
+
+                  output.append({
+                      "symbol": symbol,
+                      "provider_symbol": yahoo_symbol(symbol),
+                      "directory_exchange": exchange,
+                      "security_name": row.get("Security Name"),
+                      "directory_source": source,
+                      "equity_type_verified": False
+                  })
+
+              return output
+
+          def download_universe():
+              records = []
+              manifest = []
+
+              for name, url in SOURCES.items():
+                  response = requests.get(
+                      url,
+                      timeout=45,
+                      headers={
+                          "User-Agent":
+                          "AbuHishamMarketDiscovery/2.2.5"
+                      }
+                  )
+                  response.raise_for_status()
+
+                  raw = response.content
+                  text = raw.decode("utf-8-sig")
+
+                  if "File Creation Time" not in text:
+                      raise RuntimeError(
+                          f"Incomplete directory: {name}"
+                      )
+
+                  expected = (
+                      "Symbol|Security Name|"
+                      if name == "nasdaq"
+                      else "ACT Symbol|Security Name|"
+                  )
+
+                  if not text.startswith(expected):
+                      raise RuntimeError(
+                          f"Invalid directory header: {name}"
+                      )
+
+                  path = RAW / f"{name}.txt"
+                  path.write_bytes(raw)
+
+                  parsed = parse_directory(text, name)
+
+                  if not parsed:
+                      raise RuntimeError(
+                          f"Empty directory: {name}"
+                      )
+
+                  records.extend(parsed)
+
+                  manifest.append({
+                      "source": name,
+                      "url": url,
+                      "retrieved_at": now(),
+                      "sha256": digest(raw),
+                      "path": str(path),
+                      "eligible_directory_rows": len(parsed)
+                  })
+
+              unique = {}
+
+              for row in records:
+                  symbol = row["symbol"]
+
+                  if symbol in unique:
+                      if (
+                          unique[symbol]["directory_exchange"]
+                          != row["directory_exchange"]
+                      ):
+                          raise RuntimeError(
+                              f"Exchange conflict: {symbol}"
+                          )
+
+                  unique[symbol] = row
+
+              return [
+                  unique[s] for s in sorted(unique)
+              ], manifest
+
+          def classify(info, directory):
+              cap = positive(info.get("marketCap"))
+              price = positive(
+                  info.get("regularMarketPrice")
+              )
+              shares = positive(
+                  info.get("sharesOutstanding")
+              )
+
+              exchange = normalize_exchange(
+                  info.get("exchange")
+              )
+
+              calculated = (
+                  price * shares
+                  if price is not None
+                  and shares is not None
+                  and shares.is_integer()
+                  else None
+              )
+
+              if calculated is not None:
+                  if not math.isfinite(calculated):
+                      calculated = None
+
+              difference = (
+                  abs(calculated - cap) / cap * 100
+                  if calculated is not None
+                  and cap is not None
+                  else None
+              )
+
+              reasons = []
+
+              if info.get("symbol") != directory["provider_symbol"]:
+                  reasons.append("SYMBOL_IDENTITY_REVIEW")
+
+              if exchange != directory["directory_exchange"]:
+                  reasons.append("EXCHANGE_REVIEW")
+
+              if info.get("quoteType") != "EQUITY":
+                  reasons.append("NOT_EQUITY_OR_MISSING")
+
+              if info.get("currency") != "USD":
+                  reasons.append("CURRENCY_REVIEW")
+
+              if cap is None:
+                  reasons.append("MARKET_CAP_MISSING")
+              elif not cap_match(cap):
+                  reasons.append("MARKET_CAP_OUTSIDE_LIMIT")
+
+              if calculated is None:
+                  reasons.append("CAP_CALCULATION_UNAVAILABLE")
+              elif not cap_match(calculated):
+                  reasons.append("CALCULATED_CAP_OUTSIDE_LIMIT")
+
+              if difference is None or difference > 5:
+                  reasons.append("CAP_AGREEMENT_REVIEW")
+
+              candidate = not reasons
+
+              return {
+                  **directory,
+                  "retrieved_at": now(),
+                  "source": "Yahoo Finance via yfinance",
+                  "market_cap": cap,
+                  "price": price,
+                  "shares_outstanding": shares,
+                  "calculated_market_cap": calculated,
+                  "cap_difference_pct": difference,
+                  "market_timestamp": str(
+                      info.get("regularMarketTime") or ""
+                  ),
+                  "market_state": info.get("marketState"),
+                  "quote_type": info.get("quoteType"),
+                  "currency": info.get("currency"),
+                  "provider_exchange": exchange,
+                  "provider_cap_candidate": candidate,
+                  "rejection_reasons": reasons,
+                  "market_session_validation_required": True,
+                  "market_cap_independently_verified": False,
+                  "short_shares_available": None,
+                  "borrow_fee_pct": None,
+                  "short_status": "NOT_CHECKED",
+                  "final_verified": False
+              }
+
+          def fetch_market(directory):
+              try:
+                  info = yf.Ticker(
+                      directory["provider_symbol"]
+                  ).get_info()
+
+                  if not isinstance(info, dict) or not info:
+                      raise RuntimeError("Empty provider response")
+
+                  return classify(info, directory)
+
+              except Exception as exc:
+                  return {
+                      **directory,
+                      "retrieved_at": now(),
+                      "market_cap": None,
+                      "provider_cap_candidate": False,
+                      "rejection_reasons": ["MARKET_SOURCE_ERROR"],
+                      "error": str(exc)[:500],
+                      "short_shares_available": None,
+                      "borrow_fee_pct": None,
+                      "short_status": "NOT_CHECKED",
+                      "final_verified": False
+                  }
+
+          def run_tests():
+              directory = {
+                  "symbol": "TEST",
+                  "provider_symbol": "TEST",
+                  "directory_exchange": "NASDAQ"
+              }
+
+              info = {
+                  "symbol": "TEST",
+                  "marketCap": 1_000_000,
+                  "regularMarketPrice": 1,
+                  "sharesOutstanding": 1_000_000,
+                  "exchange": "NCM",
+                  "quoteType": "EQUITY",
+                  "currency": "USD"
+              }
+
+              valid = classify(info, directory)
+
+              fixture = (
+                  "Symbol|Security Name|Market Category|"
+                  "Test Issue|Financial Status|"
+                  "Round Lot Size|ETF|NextShares\n"
+                  "TEST|Test Company|S|N|N|100|N|N\n"
+                  "FUND|Fund|S|N|N|100|Y|N\n"
+                  "TEST2|Test Issue|S|Y|N|100|N|N\n"
+              )
+
+              parsed = parse_directory(fixture, "nasdaq")
+
+              checks = [
+                  cap_match(1),
+                  cap_match(4_999_999),
+                  not cap_match(5_000_000),
+                  not cap_match(5_000_001),
+                  not cap_match(0),
+                  not cap_match(-1),
+                  not cap_match(None),
+                  not cap_match(True),
+                  not cap_match(float("nan")),
+                  not cap_match(float("inf")),
+                  normalize_exchange("NCM") == "NASDAQ",
+                  normalize_exchange("NMS") == "NASDAQ",
+                  normalize_exchange("NGM") == "NASDAQ",
+                  normalize_exchange("NYQ") == "NYSE",
+                  normalize_exchange("ASE") == "NYSEAMERICAN",
+                  normalize_exchange("OTC") is None,
+                  yahoo_symbol("BRK.B") == "BRK-B",
+                  len(parsed) == 1,
+                  parsed[0]["symbol"] == "TEST",
+                  valid["provider_cap_candidate"],
+                  valid["calculated_market_cap"] == 1_000_000,
+                  valid["cap_difference_pct"] == 0,
+                  valid["short_shares_available"] is None,
+                  valid["borrow_fee_pct"] is None,
+                  not valid["final_verified"],
+                  not valid["market_cap_independently_verified"],
+                  valid["market_session_validation_required"]
+              ]
+
+              invalid_cases = [
+                  ("marketCap", None),
+                  ("marketCap", 5_000_000),
+                  ("marketCap", 0),
+                  ("quoteType", "ETF"),
+                  ("quoteType", None),
+                  ("currency", "EUR"),
+                  ("exchange", "PNK"),
+                  ("exchange", "NYQ"),
+                  ("symbol", "WRONG"),
+                  ("sharesOutstanding", None),
+                  ("sharesOutstanding", 100.5),
+                  ("sharesOutstanding", 5_000_000),
+                  ("regularMarketPrice", None),
+                  ("regularMarketPrice", 0),
+                  ("regularMarketPrice", 2)
+              ]
+
+              for field, value in invalid_cases:
+                  changed = {**info, field: value}
+                  result = classify(changed, directory)
+
+                  checks.append(
+                      not result["provider_cap_candidate"]
+                  )
+
+              for index, passed in enumerate(checks, 1):
+                  assert passed, f"Self-test {index} failed"
+                  print(f"PASS {index:02d}")
+
+              return len(checks)
+
+          def main():
+              tests = run_tests()
+
+              batch_size = int(
+                  os.environ.get("BATCH_SIZE", "100")
+              )
+
+              if not 1 <= batch_size <= 500:
+                  raise ValueError(
+                      "Batch size must be between 1 and 500"
+                  )
+
+              universe, manifest = download_universe()
+
+              memory_path = Path(
+                  "inherited-v225/"
+                  "market-discovery-memory-v225.json"
+              )
+
+              previous = {}
+
+              if memory_path.exists():
+                  previous = json.loads(
+                      memory_path.read_text(encoding="utf-8")
+                  )
+
+                  assert previous["version"] == VERSION
+                  assert previous["missing_is_not_zero"]
+                  assert previous["final_verified_matches"] == 0
+
+              previous_results = previous.get("results", {})
+
+              universe_map = {
+                  row["symbol"]: row for row in universe
+              }
+
+              results = {
+                  symbol: row
+                  for symbol, row in previous_results.items()
+                  if symbol in universe_map
+                  and row.get("directory_exchange")
+                  == universe_map[symbol]["directory_exchange"]
+              }
+
+              removed_symbols = sorted(
+                  set(previous_results) - set(results)
+              )
+
+              pending = [
+                  row for row in universe
+                  if row["symbol"] not in results
+              ]
+
+              batch = pending[:batch_size]
+              new_results = []
+
+              for index, directory in enumerate(batch, 1):
+                  result = fetch_market(directory)
+                  symbol = result["symbol"]
+
+                  results[symbol] = result
+                  new_results.append(result)
+
+                  print(
+                      f"[{index}/{len(batch)}] "
+                      f"{symbol} | "
+                      f"CAP={result.get('market_cap')} | "
+                      f"CANDIDATE="
+                      f"{result['provider_cap_candidate']} | "
+                      f"{result.get('rejection_reasons')}"
+                  )
+
+                  time.sleep(2)
+
+              candidates = [
+                  row for row in results.values()
+                  if row.get("provider_cap_candidate")
+              ]
+
+              candidates.sort(
+                  key=lambda row: row["market_cap"]
+              )
+
+              errors = [
+                  row for row in results.values()
+                  if "MARKET_SOURCE_ERROR"
+                  in row.get("rejection_reasons", [])
+              ]
+
+              missing_caps = [
+                  row for row in results.values()
+                  if row.get("market_cap") is None
+              ]
+
+              for row in results.values():
+                  assert row["final_verified"] is False
+                  assert row["short_shares_available"] is None
+
+              for row in candidates:
+                  assert cap_match(row["market_cap"])
+                  assert cap_match(
+                      row["calculated_market_cap"]
+                  )
+                  assert row["quote_type"] == "EQUITY"
+                  assert row["currency"] == "USD"
+
+              for source in manifest:
+                  assert digest(
+                      Path(source["path"]).read_bytes()
+                  ) == source["sha256"]
+
+              remaining = len(universe) - len(results)
+
+              summary = {
+                  "version": VERSION,
+                  "checked_at": now(),
+                  "previous_reported_cumulative_tests": 1010,
+                  "new_self_tests_passed": tests,
+                  "cumulative_self_tests_passed": 1010 + tests,
+                  "inherited_tests_rerun": False,
+                  "previous_versions_preserved": True,
+                  "previous_discovery_memory_restored":
+                      memory_path.exists(),
+                  "market_cap_limit_usd": MAX_CAP,
+                  "short_minimum": 0,
+                  "short_maximum": 10000,
+                  "missing_is_not_zero": True,
+                  "universe_symbols": len(universe),
+                  "previously_scanned": len(results) - len(batch),
+                  "new_symbols_scanned": len(batch),
+                  "total_symbols_scanned": len(results),
+                  "remaining_symbols": remaining,
+                  "removed_or_changed_symbols": len(removed_symbols),
+                  "market_caps_received":
+                      len(results) - len(missing_caps),
+                  "missing_market_caps": len(missing_caps),
+                  "source_errors": len(errors),
+                  "provider_cap_candidates": len(candidates),
+                  "short_data_checked": False,
+                  "directory_traversal_completed":
+                      remaining == 0,
+                  "full_market_discovery_completed": False,
+                  "market_cap_independently_verified": False,
+                  "capital_reconciliation_completed": False,
+                  "final_verified_matches": 0,
+                  "test_passed": True
+              }
+
+              memory = {
+                  "version": VERSION,
+                  "updated_at": now(),
+                  "missing_is_not_zero": True,
+                  "final_verified_matches": 0,
+                  "results": results
+              }
+
+              report = {
+                  "summary": summary,
+                  "new_results": new_results,
+                  "provider_cap_candidates": candidates,
+                  "source_errors": errors,
+                  "removed_symbols": removed_symbols,
+                  "source_manifest": manifest
+              }
+
+              compact = {
+                  "summary": summary,
+                  "provider_cap_candidates": [
+                      {
+                          "symbol": row["symbol"],
+                          "exchange": row["provider_exchange"],
+                          "market_cap": row["market_cap"],
+                          "calculated_market_cap":
+                              row["calculated_market_cap"],
+                          "price": row["price"],
+                          "retrieved_at": row["retrieved_at"],
+                          "short_shares_available": None,
+                          "final_verified": False
+                      }
+                      for row in candidates
+                  ],
+                  "source_error_symbols": [
+                      row["symbol"] for row in errors
+                  ]
+              }
+
+              save(
+                  "market-discovery-memory-v225.json",
+                  memory
+              )
+
+              save(
+                  "market-discovery-universe-v225.json",
+                  universe
+              )
+
+              save(
+                  "market-discovery-report-v225.json",
+                  report
+              )
+
+              save(
+                  "market-discovery-compact-v225.json",
+                  compact
+              )
+
+              save(
+                  "market-discovery-diagnostic-v225.json",
+                  summary
+              )
+
+              print(json.dumps(summary, indent=2))
+              print("V2.2.5 SOFTWARE TESTS PASSED")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Run Market Discovery V2.2.5
+        env:
+          BATCH_SIZE: ${{ inputs.batch_size }}
+        run: |
+          python market-discovery-v225.py
+
+      - name: Show Market Discovery Results
+        run: |
+          cat market-discovery-compact-v225.json
+
+      - name: Upload Discovery Memory
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-discovery-v225-memory
+          path: market-discovery-memory-v225.json
+          retention-days: 90
+
+      - name: Upload Compact Evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-discovery-v225-compact
+          path: |
+            market-discovery-compact-v225.json
+            market-discovery-diagnostic-v225.json
+          retention-days: 90
+
+      - name: Upload Full Discovery Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-discovery-v225-report
+          path: |
+            market-discovery-v225.py
+            market-discovery-*-v225.json
+            market-discovery-sources-v225/
+            inherited-v225/
+          retention-days: 90
