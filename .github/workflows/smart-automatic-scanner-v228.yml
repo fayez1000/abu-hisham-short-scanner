@@ -1,0 +1,911 @@
+name: Abu Hisham Smart Automatic Scanner V2.2.8
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: "New symbols per scan"
+        required: true
+        default: "100"
+        type: string
+      retry_limit:
+        description: "Missing data retries"
+        required: true
+        default: "20"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-automatic-v228
+  cancel-in-progress: false
+
+jobs:
+  smart-automatic-scanner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install requests==2.32.5
+          pip install beautifulsoup4==4.13.4
+          pip install PyYAML==6.0.2
+          pip install yfinance pandas-market-calendars
+
+      - name: Restore discovery foundation
+        uses: actions/download-artifact@v4
+        with:
+          name: market-discovery-v225-report
+          path: inherited-v225
+          github-token: ${{ github.token }}
+          run-id: "49741498285"
+
+      - name: Restore successful discovery engine
+        uses: actions/download-artifact@v4
+        with:
+          name: market-discovery-v2261-report
+          path: foundation-v2261
+          github-token: ${{ github.token }}
+          run-id: "49744349501"
+
+      - name: Restore tested short parser
+        uses: actions/download-artifact@v4
+        with:
+          name: short-intelligence-v221-report
+          path: inherited-short
+          github-token: ${{ github.token }}
+          run-id: "49642885350"
+
+      - name: Restore latest automatic memory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p inherited-v226
+
+          RUN_ID=$(gh run list \
+            --workflow smart-automatic-scanner-v228.yml \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId // empty')
+
+          if [ -n "$RUN_ID" ]; then
+
+            gh run download "$RUN_ID" \
+              --name automatic-discovery-memory-v228 \
+              --dir inherited-v226
+
+            echo "MEMORY_SOURCE=V228" >> "$GITHUB_ENV"
+            echo "MEMORY_RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
+
+          else
+
+            python - <<'PY'
+          from pathlib import Path
+          import shutil
+
+          source = Path("foundation-v2261")
+
+          files = list(
+              source.glob("market-discovery-memory-v226.json")
+          )
+
+          assert len(files) == 1, (
+              "Original discovery memory not found"
+          )
+
+          shutil.copy2(
+              files[0],
+              "inherited-v226/market-discovery-memory-v226.json"
+          )
+
+          print("V2261 memory restored")
+          PY
+
+            echo "MEMORY_SOURCE=V2261" >> "$GITHUB_ENV"
+            echo "MEMORY_RUN_ID=49744349501" >> "$GITHUB_ENV"
+
+          fi
+
+          echo "FOUNDATION_RUN_ID=49741498285" >> "$GITHUB_ENV"
+
+      - name: Prepare tested engines
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python - <<'PY'
+          import ast
+          import yaml
+          import shutil
+          import hashlib
+          import subprocess
+          from pathlib import Path
+
+          source = Path(
+              "foundation-v2261/market-discovery-v2261.py"
+          )
+
+          assert source.is_file(), (
+              "Tested discovery engine not found"
+          )
+
+          shutil.copy2(
+              source,
+              "market-discovery-v2261.py"
+          )
+
+          workflow = Path(
+              ".github/workflows/short-integration-v227.yml"
+          )
+
+          assert workflow.is_file()
+
+          before = hashlib.sha256(
+              workflow.read_bytes()
+          ).hexdigest()
+
+          config = yaml.load(
+              workflow.read_text(encoding="utf-8"),
+              Loader=yaml.BaseLoader
+          )
+
+          builders = []
+
+          for job in config["jobs"].values():
+              for step in job.get("steps", []):
+                  if step.get("name") == "Build integration engine":
+                      builders.append(step["run"])
+
+          assert len(builders) == 1, (
+              "Expected exactly one V227 builder"
+          )
+
+          subprocess.run(
+              ["bash", "-e", "-c", builders[0]],
+              check=True
+          )
+
+          after = hashlib.sha256(
+              workflow.read_bytes()
+          ).hexdigest()
+
+          assert before == after
+
+          for filename in (
+              "market-discovery-v2261.py",
+              "short-integration-v227.py"
+          ):
+              path = Path(filename)
+              assert path.is_file()
+
+              code = path.read_text(encoding="utf-8")
+
+              ast.parse(code)
+              compile(code, filename, "exec")
+
+              print("ENGINE READY:", filename)
+
+          print("PREVIOUS ENGINES PRESERVED")
+          PY
+
+      - name: Build Automatic Scanner V2.2.8
+        run: |
+          cat > automatic-scanner-v228.py <<'PY'
+          import os
+          import json
+          import math
+          import shutil
+          import hashlib
+          from pathlib import Path
+          from datetime import datetime, timezone
+
+          VERSION = "SMART-AUTOMATIC-SCANNER-V2.2.8"
+
+          MAX_CAP = 5_000_000
+          MIN_SHORT = 0
+          MAX_SHORT = 10_000
+
+          def now():
+              return datetime.now(timezone.utc).isoformat()
+
+          def load(path):
+              return json.loads(
+                  Path(path).read_text(encoding="utf-8")
+              )
+
+          def save(path, data):
+              Path(path).write_text(
+                  json.dumps(
+                      data,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False,
+                      default=str
+                  ),
+                  encoding="utf-8"
+              )
+
+          def digest(path):
+              return hashlib.sha256(
+                  Path(path).read_bytes()
+              ).hexdigest()
+
+          def snapshot(root):
+              root = Path(root)
+
+              return {
+                  str(path.relative_to(root)): digest(path)
+                  for path in root.rglob("*")
+                  if path.is_file()
+              }
+
+          def valid_cap(value):
+              return (
+                  isinstance(value, (int, float))
+                  and not isinstance(value, bool)
+                  and math.isfinite(value)
+                  and 0 < value < MAX_CAP
+              )
+
+          def valid_short(value):
+              return (
+                  isinstance(value, int)
+                  and not isinstance(value, bool)
+                  and MIN_SHORT <= value <= MAX_SHORT
+              )
+
+          def combined(row):
+              return (
+                  row.get("market_cap_candidate") is True
+                  and row.get("short_range_candidate") is True
+                  and row.get("preliminary_combined_candidate") is True
+                  and valid_cap(row.get("market_cap"))
+                  and valid_cap(row.get("calculated_market_cap"))
+                  and valid_short(
+                      row.get("short_shares_available")
+                  )
+                  and row.get("short_status")
+                  == "RECENT_IB_CANDIDATE"
+              )
+
+          def classify(row):
+              if combined(row):
+                  return "PRELIMINARY_MATCH"
+
+              if not row.get("market_cap_candidate"):
+                  return "MARKET_REVIEW"
+
+              if row.get("short_shares_available") is None:
+                  return "SHORT_DATA_MISSING"
+
+              if row.get("short_status") != "RECENT_IB_CANDIDATE":
+                  return "SHORT_DATA_REVIEW"
+
+              if not valid_short(
+                  row.get("short_shares_available")
+              ):
+                  return "SHORT_OUTSIDE_RANGE"
+
+              return "COMBINED_REVIEW"
+
+          def run_tests():
+              sample = {
+                  "market_cap": 1_000_000,
+                  "calculated_market_cap": 1_000_000,
+                  "market_cap_candidate": True,
+                  "short_range_candidate": True,
+                  "preliminary_combined_candidate": True,
+                  "short_shares_available": 0,
+                  "short_status": "RECENT_IB_CANDIDATE",
+              }
+
+              checks = [
+                  valid_cap(1),
+                  valid_cap(4999999),
+                  not valid_cap(5000000),
+                  not valid_cap(5000001),
+                  not valid_cap(0),
+                  not valid_cap(-1),
+                  not valid_cap(None),
+                  not valid_cap(True),
+                  not valid_cap(float("nan")),
+                  not valid_cap(float("inf")),
+                  valid_short(0),
+                  valid_short(1),
+                  valid_short(10000),
+                  not valid_short(10001),
+                  not valid_short(-1),
+                  not valid_short(None),
+                  not valid_short(False),
+                  not valid_short("0"),
+                  not valid_short(1.5),
+                  combined(sample),
+                  combined({
+                      **sample,
+                      "short_shares_available": 10000
+                  }),
+                  not combined({
+                      **sample,
+                      "short_shares_available": None
+                  }),
+                  not combined({
+                      **sample,
+                      "short_shares_available": 10001
+                  }),
+                  not combined({
+                      **sample,
+                      "market_cap": 5000000
+                  }),
+                  not combined({
+                      **sample,
+                      "calculated_market_cap": 5000000
+                  }),
+                  not combined({
+                      **sample,
+                      "market_cap_candidate": False
+                  }),
+                  not combined({
+                      **sample,
+                      "short_range_candidate": False
+                  }),
+                  not combined({
+                      **sample,
+                      "preliminary_combined_candidate": False
+                  }),
+                  not combined({
+                      **sample,
+                      "short_status": "STALE"
+                  }),
+                  classify(sample) == "PRELIMINARY_MATCH",
+                  classify({
+                      **sample,
+                      "short_shares_available": None
+                  }) == "SHORT_DATA_MISSING",
+                  classify({
+                      **sample,
+                      "market_cap_candidate": False
+                  }) == "MARKET_REVIEW",
+                  classify({
+                      **sample,
+                      "short_shares_available": 15000
+                  }) == "SHORT_OUTSIDE_RANGE",
+                  classify({
+                      **sample,
+                      "short_status": "STALE"
+                  }) == "SHORT_DATA_REVIEW",
+                  classify({
+                      **sample,
+                      "preliminary_combined_candidate": False
+                  }) == "COMBINED_REVIEW",
+              ]
+
+              for index, passed in enumerate(checks, 1):
+                  assert passed, (
+                      f"V228 self-test {index} failed"
+                  )
+
+                  print(f"PASS V228-{index:02d}")
+
+              return len(checks)
+
+          def preflight():
+              tests = run_tests()
+
+              memory = load(
+                  "inherited-v226/"
+                  "market-discovery-memory-v226.json"
+              )
+
+              assert memory["missing_is_not_zero"]
+              assert memory["final_verified_matches"] == 0
+
+              assert memory["version"] == (
+                  "SMART-MARKET-DISCOVERY-V2.2.6.1"
+              )
+
+              assert len(memory["results"]) >= 1202
+
+              for row in memory["results"].values():
+                  assert row["final_verified"] is False
+
+              checkpoint = {
+                  "version": VERSION,
+                  "started_at": now(),
+                  "new_self_tests_passed": tests,
+                  "previous_memory_symbols": len(
+                      memory["results"]
+                  ),
+                  "memory_source": os.environ.get(
+                      "MEMORY_SOURCE"
+                  ),
+                  "memory_run_id": os.environ.get(
+                      "MEMORY_RUN_ID"
+                  ),
+                  "inherited_memory_hashes": snapshot(
+                      "inherited-v226"
+                  ),
+                  "foundation_hashes": snapshot(
+                      "inherited-v225"
+                  ),
+                  "engine_hashes": {
+                      filename: digest(filename)
+                      for filename in (
+                          "market-discovery-v2261.py",
+                          "short-integration-v227.py"
+                      )
+                  },
+              }
+
+              save(
+                  "automatic-checkpoint-v228.json",
+                  checkpoint
+              )
+
+              print(json.dumps(checkpoint, indent=2))
+              print("V228 PREFLIGHT PASSED")
+
+          def prepare_integration():
+              diagnostic = load(
+                  "market-discovery-diagnostic-v226.json"
+              )
+
+              compact = load(
+                  "market-discovery-compact-v226.json"
+              )
+
+              memory = load(
+                  "market-discovery-memory-v226.json"
+              )
+
+              assert diagnostic["test_passed"]
+              assert diagnostic["missing_is_not_zero"]
+              assert diagnostic["inherited_files_unchanged"]
+              assert diagnostic["final_verified_matches"] == 0
+
+              assert compact["summary"] == diagnostic
+
+              assert len(memory["results"]) == diagnostic[
+                  "total_accounted_symbols"
+              ]
+
+              assert len(
+                  compact["provider_cap_candidates"]
+              ) == diagnostic["provider_cap_candidates"]
+
+              target = Path("inherited-discovery")
+              target.mkdir(exist_ok=True)
+
+              for filename in (
+                  "market-discovery-compact-v226.json",
+                  "market-discovery-memory-v226.json",
+                  "market-discovery-diagnostic-v226.json",
+              ):
+                  shutil.copy2(filename, target / filename)
+
+                  assert digest(filename) == digest(
+                      target / filename
+                  )
+
+              print(
+                  "DISCOVERY CANDIDATES:",
+                  diagnostic["provider_cap_candidates"]
+              )
+
+              print("INTEGRATION INPUT READY")
+
+          def finalize():
+              checkpoint = load(
+                  "automatic-checkpoint-v228.json"
+              )
+
+              discovery = load(
+                  "market-discovery-diagnostic-v226.json"
+              )
+
+              integration = load(
+                  "short-integration-report-v227.json"
+              )
+
+              source_summary = integration["summary"]
+
+              assert source_summary["test_passed"]
+              assert source_summary["missing_is_not_zero"]
+              assert source_summary["inherited_files_unchanged"]
+              assert source_summary["final_verified_matches"] == 0
+
+              assert checkpoint["inherited_memory_hashes"] == (
+                  snapshot("inherited-v226")
+              )
+
+              assert checkpoint["foundation_hashes"] == (
+                  snapshot("inherited-v225")
+              )
+
+              for filename, expected in (
+                  checkpoint["engine_hashes"].items()
+              ):
+                  assert digest(filename) == expected
+
+              results = []
+
+              for source in integration["results"]:
+                  assert source["final_verified"] is False
+
+                  row = {
+                      **source,
+                      "automatic_status": classify(source),
+                      "final_verified": False,
+                      "market_cap_independently_verified": False,
+                      "capital_reconciliation_completed": False,
+                  }
+
+                  results.append(row)
+
+              assert len(results) == discovery[
+                  "provider_cap_candidates"
+              ]
+
+              assert len({
+                  row["symbol"] for row in results
+              }) == len(results)
+
+              matches = [
+                  row for row in results
+                  if combined(row)
+              ]
+
+              matches.sort(
+                  key=lambda row: (
+                      row["short_shares_available"],
+                      -row["borrow_fee_pct"]
+                  )
+              )
+
+              assert len(matches) == source_summary[
+                  "preliminary_combined_candidates"
+              ]
+
+              for row in results:
+                  if row["short_shares_available"] is None:
+                      assert not combined(row)
+
+              total = discovery["universe_symbols"]
+              accounted = discovery["total_accounted_symbols"]
+
+              assert total > 0
+              assert 0 <= accounted <= total
+
+              summary = {
+                  "version": VERSION,
+                  "checked_at": now(),
+                  "memory_source": checkpoint["memory_source"],
+                  "memory_run_id": checkpoint["memory_run_id"],
+                  "previous_memory_symbols": checkpoint[
+                      "previous_memory_symbols"
+                  ],
+                  "previous_versions_preserved": True,
+                  "inherited_files_unchanged": True,
+                  "missing_is_not_zero": True,
+                  "market_cap_limit_usd": MAX_CAP,
+                  "short_minimum": MIN_SHORT,
+                  "short_maximum": MAX_SHORT,
+                  "universe_symbols": total,
+                  "directory_excluded_symbols": discovery[
+                      "directory_excluded_symbols"
+                  ],
+                  "provider_scanned_symbols": discovery[
+                      "provider_scanned_symbols"
+                  ],
+                  "total_accounted_symbols": accounted,
+                  "remaining_symbols": discovery[
+                      "remaining_symbols"
+                  ],
+                  "discovery_progress_pct": round(
+                      accounted / total * 100, 4
+                  ),
+                  "new_symbols_scanned": discovery[
+                      "new_symbols_scanned"
+                  ],
+                  "missing_data_retries": discovery[
+                      "missing_data_retries"
+                  ],
+                  "candidate_refreshes": discovery[
+                      "candidate_refreshes"
+                  ],
+                  "unresolved_data_symbols": discovery[
+                      "unresolved_data_symbols"
+                  ],
+                  "discovered_candidates": len(results),
+                  "new_candidate_symbols": discovery[
+                      "new_candidate_symbols"
+                  ],
+                  "market_cap_candidates": source_summary[
+                      "market_cap_candidates"
+                  ],
+                  "short_values_received": source_summary[
+                      "short_values_received"
+                  ],
+                  "missing_short_values": source_summary[
+                      "missing_short_values"
+                  ],
+                  "explicit_zero_short_values": source_summary[
+                      "explicit_zero_short_values"
+                  ],
+                  "short_range_candidates": source_summary[
+                      "short_range_candidates"
+                  ],
+                  "preliminary_combined_candidates": len(matches),
+                  "controls_passed": source_summary[
+                      "controls_passed"
+                  ],
+                  "discovery_source_access_restricted": discovery[
+                      "source_access_restricted"
+                  ],
+                  "short_source_access_restricted": source_summary[
+                      "source_access_restricted"
+                  ],
+                  "discovery_stopped_for_repeated_failures": discovery[
+                      "stopped_for_repeated_failures"
+                  ],
+                  "integration_data_test_passed": source_summary[
+                      "integration_data_test_passed"
+                  ],
+                  "directory_traversal_completed": discovery[
+                      "directory_traversal_completed"
+                  ],
+                  "full_market_discovery_completed": False,
+                  "market_cap_independently_verified": False,
+                  "capital_reconciliation_completed": False,
+                  "final_verified_matches": 0,
+                  "inherited_self_tests_passed": source_summary[
+                      "cumulative_self_tests_passed"
+                  ],
+                  "new_self_tests_passed": checkpoint[
+                      "new_self_tests_passed"
+                  ],
+                  "cumulative_self_tests_passed": (
+                      source_summary[
+                          "cumulative_self_tests_passed"
+                      ]
+                      + checkpoint["new_self_tests_passed"]
+                  ),
+                  "test_passed": True,
+              }
+
+              summary["automatic_cycle_passed"] = (
+                  summary["integration_data_test_passed"]
+                  and not summary[
+                      "discovery_source_access_restricted"
+                  ]
+                  and not summary[
+                      "short_source_access_restricted"
+                  ]
+                  and not summary[
+                      "discovery_stopped_for_repeated_failures"
+                  ]
+              )
+
+              report = {
+                  "version": VERSION,
+                  "summary": summary,
+                  "results": results,
+                  "preliminary_matches": matches,
+                  "discovery_summary": discovery,
+                  "integration_summary": source_summary,
+                  "control_results": integration[
+                      "control_results"
+                  ],
+              }
+
+              def compact(row):
+                  return {
+                      key: value
+                      for key, value in row.items()
+                      if key not in (
+                          "market_evidence",
+                          "short_evidence",
+                          "inherited_discovery_candidate",
+                      )
+                  }
+
+              save(
+                  "automatic-report-v228.json",
+                  report
+              )
+
+              save(
+                  "automatic-diagnostic-v228.json",
+                  summary
+              )
+
+              save(
+                  "automatic-compact-v228.json",
+                  {
+                      "summary": summary,
+                      "results": [
+                          compact(row)
+                          for row in results
+                      ],
+                      "preliminary_matches": [
+                          compact(row)
+                          for row in matches
+                      ],
+                  }
+              )
+
+              save(
+                  "automatic-memory-v228.json",
+                  {
+                      "version": VERSION,
+                      "updated_at": now(),
+                      "missing_is_not_zero": True,
+                      "final_verified_matches": 0,
+                      "discovery_memory": load(
+                          "market-discovery-memory-v226.json"
+                      ),
+                      "integration_results": report,
+                  }
+              )
+
+              save(
+                  "automatic-manifest-v228.json",
+                  {
+                      "version": VERSION,
+                      "checkpoint": checkpoint,
+                      "discovery_sources": snapshot(
+                          "market-discovery-sources-v226"
+                      ),
+                      "integration_sources": snapshot(
+                          "integration-sources-v227"
+                      ),
+                      "discovery_memory_sha256": digest(
+                          "market-discovery-memory-v226.json"
+                      ),
+                  }
+              )
+
+              print(json.dumps(summary, indent=2))
+              print("V2.2.8 SOFTWARE TESTS PASSED")
+
+              if summary["automatic_cycle_passed"]:
+                  print("AUTOMATIC SCANNER CYCLE PASSED")
+              else:
+                  print("AUTOMATIC CYCLE REQUIRES REVIEW")
+
+          if __name__ == "__main__":
+              import sys
+
+              commands = {
+                  "preflight": preflight,
+                  "prepare": prepare_integration,
+                  "finalize": finalize,
+              }
+
+              assert len(sys.argv) == 2
+              assert sys.argv[1] in commands
+
+              commands[sys.argv[1]]()
+          PY
+
+      - name: Run V228 Preflight Tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -u automatic-scanner-v228.py preflight
+
+      - name: Run Automatic Market Discovery
+        env:
+          BATCH_SIZE: ${{ inputs.batch_size }}
+          RETRY_LIMIT: ${{ inputs.retry_limit }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -u market-discovery-v2261.py
+
+      - name: Preserve Discovery Checkpoint
+        uses: actions/upload-artifact@v4
+        with:
+          name: automatic-discovery-checkpoint-v228
+          path: |
+            market-discovery-memory-v226.json
+            market-discovery-diagnostic-v226.json
+            market-discovery-compact-v226.json
+          retention-days: 90
+
+      - name: Prepare Short Integration
+        run: |
+          python -u automatic-scanner-v228.py prepare
+
+      - name: Run Automatic Short Integration
+        env:
+          DISCOVERY_RUN_ID: ${{ github.run_id }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -u short-integration-v227.py
+
+      - name: Finalize Automatic Scanner Results
+        run: |
+          python -u automatic-scanner-v228.py finalize
+
+      - name: Show Automatic Scanner Results
+        run: |
+          cat automatic-compact-v228.json
+
+      - name: Upload Automatic Discovery Memory
+        uses: actions/upload-artifact@v4
+        with:
+          name: automatic-discovery-memory-v228
+          path: market-discovery-memory-v226.json
+          retention-days: 90
+
+      - name: Upload Automatic Scanner Memory
+        uses: actions/upload-artifact@v4
+        with:
+          name: automatic-scanner-memory-v228
+          path: automatic-memory-v228.json
+          retention-days: 90
+
+      - name: Upload Compact Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: automatic-scanner-compact-v228
+          path: |
+            automatic-compact-v228.json
+            automatic-diagnostic-v228.json
+          retention-days: 90
+
+      - name: Upload Full Automatic Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: automatic-scanner-report-v228
+          path: |
+            automatic-scanner-v228.py
+            automatic-*-v228.json
+            market-discovery-v2261.py
+            market-discovery-*-v226.json
+            market-discovery-sources-v226/
+            short-integration-v227.py
+            short-integration-*-v227.json
+            integration-sources-v227/
+            inherited-v226/
+          retention-days: 90
+
+      - name: Validate Automatic Scanner V2.2.8
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "automatic-diagnostic-v228.json",
+              encoding="utf-8"
+          ) as file:
+              summary = json.load(file)
+
+          assert summary["test_passed"]
+          assert summary["missing_is_not_zero"]
+          assert summary["inherited_files_unchanged"]
+          assert summary["previous_versions_preserved"]
+          assert summary["final_verified_matches"] == 0
+          assert summary["new_self_tests_passed"] == 35
+
+          assert summary["automatic_cycle_passed"], (
+              "Automatic cycle requires review. "
+              "Diagnostic reports have been preserved."
+          )
+
+          print("V2.2.8 AUTOMATIC SCANNER VALIDATION PASSED")
+          PY
