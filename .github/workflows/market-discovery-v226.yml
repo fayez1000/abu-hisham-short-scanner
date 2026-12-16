@@ -1,0 +1,1225 @@
+name: Abu Hisham Smart Market Discovery V2.2.6
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: "New symbols per scan"
+        required: true
+        default: "100"
+      retry_limit:
+        description: "Maximum missing-data retries"
+        required: true
+        default: "20"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-market-discovery-v226
+  cancel-in-progress: false
+
+jobs:
+  smart-discovery-v226:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install requests==2.32.5 yfinance
+
+      - name: Download V2.2.5 foundation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN_ID=$(gh run list \
+            --workflow market-discovery-v225.yml \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId')
+
+          test -n "$RUN_ID"
+          test "$RUN_ID" != "null"
+
+          gh run download "$RUN_ID" \
+            --name market-discovery-v225-report \
+            --dir inherited-v225
+
+          echo "FOUNDATION_RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
+
+      - name: Restore V2.2.6 memory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p inherited-v226
+
+          RUN_ID=$(gh run list \
+            --workflow market-discovery-v226.yml \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId')
+
+          if [ -n "$RUN_ID" ] && [ "$RUN_ID" != "null" ]; then
+            gh run download "$RUN_ID" \
+              --name market-discovery-v226-memory \
+              --dir inherited-v226
+          else
+            echo "First V2.2.6 run"
+          fi
+
+      - name: Build Smart Discovery Engine
+        run: |
+          cat > market-discovery-v226.py <<'PY'
+          import os
+          import re
+          import json
+          import time
+          import math
+          import hashlib
+          import importlib.util
+
+          from pathlib import Path
+          from datetime import datetime, timezone
+
+          import yfinance as yf
+
+          VERSION = "SMART-MARKET-DISCOVERY-V2.2.6"
+
+          MAX_CAP = 5_000_000
+          MIN_SHORT = 0
+          MAX_SHORT = 10_000
+
+          MAX_RETRIES = 3
+          RETRY_COOLDOWN = 300
+          CANDIDATE_REFRESH_AGE = 900
+          MAX_REFRESH_PER_RUN = 20
+          REQUEST_DELAY = 2
+
+          ROOT = Path("inherited-v225")
+          MEMORY_ROOT = Path("inherited-v226")
+          RAW = Path("market-discovery-sources-v226")
+
+          RAW.mkdir(exist_ok=True)
+
+          def now():
+              return datetime.now(timezone.utc).isoformat()
+
+          def digest(path):
+              return hashlib.sha256(
+                  Path(path).read_bytes()
+              ).hexdigest()
+
+          def snapshot(root):
+              return {
+                  str(p.relative_to(root)): digest(p)
+                  for p in root.rglob("*")
+                  if p.is_file()
+              }
+
+          def save(path, data):
+              Path(path).write_text(
+                  json.dumps(
+                      data,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False,
+                      default=str
+                  ),
+                  encoding="utf-8"
+              )
+
+          def load(path):
+              return json.loads(
+                  Path(path).read_text(encoding="utf-8")
+              )
+
+          def age_seconds(value):
+              try:
+                  stamp = datetime.fromisoformat(
+                      str(value).replace("Z", "+00:00")
+                  )
+
+                  if stamp.tzinfo is None:
+                      return None
+
+                  age = (
+                      datetime.now(timezone.utc) - stamp
+                  ).total_seconds()
+
+                  return age if age >= 0 else None
+
+              except (ValueError, TypeError):
+                  return None
+
+          def load_foundation():
+              path = ROOT / "market-discovery-v225.py"
+
+              spec = importlib.util.spec_from_file_location(
+                  "foundation_v225",
+                  path
+              )
+
+              module = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(module)
+
+              module.RAW = RAW
+
+              return module
+
+          def instrument_review(row):
+              name = str(
+                  row.get("security_name") or ""
+              ).strip()
+
+              if not name:
+                  return {
+                      "status": "NAME_REVIEW_REQUIRED",
+                      "excluded": False,
+                      "reason": None
+                  }
+
+              # Use the security description rather than
+              # the final letter of the ticker.
+              description = re.split(
+                  r"\s+-\s+",
+                  name,
+                  maxsplit=1
+              )[-1]
+
+              rules = [
+                  (
+                      "WARRANT",
+                      r"\b(?:warrants?|wts)\b"
+                  ),
+                  (
+                      "UNIT",
+                      r"\bunits?\b"
+                  ),
+                  (
+                      "RIGHT",
+                      r"\brights?\b"
+                  ),
+                  (
+                      "PREFERRED",
+                      r"\b(?:preferred|preference)\b"
+                  ),
+                  (
+                      "DEBT",
+                      r"\b(?:senior notes?|subordinated notes?|"
+                      r"debentures?|bonds?)\b"
+                  ),
+                  (
+                      "FUND",
+                      r"\b(?:closed.end fund|exchange.traded fund|"
+                      r"exchange.traded notes?)\b"
+                  )
+              ]
+
+              # A unit can represent an eligible ownership
+              # interest, so ambiguous units need review.
+              if re.search(
+                  r"\b(?:limited partnership|"
+                  r"beneficial interest|"
+                  r"limited liability company)\b",
+                  description,
+                  re.I
+              ):
+                  return {
+                      "status": "INSTRUMENT_REVIEW_REQUIRED",
+                      "excluded": False,
+                      "reason": "OWNERSHIP_STRUCTURE_REVIEW"
+                  }
+
+              # Only exclude clear instrument descriptions.
+              for reason, pattern in rules:
+                  match = re.search(
+                      pattern,
+                      description,
+                      re.I
+                  )
+
+                  if not match:
+                      continue
+
+                  explicit_description = (
+                      " - " in name
+                      or reason == "DEBT"
+                      or reason == "FUND"
+                  )
+
+                  if explicit_description:
+                      return {
+                          "status": "DIRECTORY_EXCLUDED",
+                          "excluded": True,
+                          "reason": reason
+                      }
+
+                  return {
+                      "status": "INSTRUMENT_REVIEW_REQUIRED",
+                      "excluded": False,
+                      "reason": reason
+                  }
+
+              return {
+                  "status": "DIRECTORY_ELIGIBLE_FOR_REVIEW",
+                  "excluded": False,
+                  "reason": None
+              }
+
+          def missing_data(row):
+              reasons = row.get(
+                  "rejection_reasons", []
+              )
+
+              return (
+                  row.get("market_cap") is None
+                  or "MARKET_SOURCE_ERROR" in reasons
+                  or "CAP_CALCULATION_UNAVAILABLE" in reasons
+                  or "SYMBOL_IDENTITY_REVIEW" in reasons
+                  or "EXCHANGE_REVIEW" in reasons
+                  or "CURRENCY_REVIEW" in reasons
+              )
+
+          def retry_allowed(row):
+              if not missing_data(row):
+                  return False
+
+              if row.get("directory_excluded"):
+                  return False
+
+              if row.get("retry_count", 0) >= MAX_RETRIES:
+                  return False
+
+              age = age_seconds(
+                  row.get("retrieved_at")
+              )
+
+              return (
+                  age is None
+                  or age >= RETRY_COOLDOWN
+              )
+
+          def rate_limited(error):
+              value = str(error or "").lower()
+
+              return any(
+                  term in value
+                  for term in [
+                      "429",
+                      "too many requests",
+                      "rate limit",
+                      "ratelimit",
+                      "rate limited"
+                  ]
+              )
+
+          def access_restricted(error):
+              value = str(error or "").lower()
+
+              return (
+                  rate_limited(value)
+                  or bool(re.search(
+                      r"\b(?:401|403)\b",
+                      value
+                  ))
+                  or "access denied" in value
+                  or "forbidden" in value
+              )
+
+          def valid_cap(value):
+              if isinstance(value, bool):
+                  return False
+
+              try:
+                  value = float(value)
+
+                  return (
+                      math.isfinite(value)
+                      and 0 < value < MAX_CAP
+                  )
+
+              except (ValueError, TypeError):
+                  return False
+
+          def refresh_required(row):
+              if not row.get("provider_cap_candidate"):
+                  return False
+
+              if row.get("directory_excluded"):
+                  return False
+
+              age = age_seconds(
+                  row.get("retrieved_at")
+              )
+
+              return (
+                  age is None
+                  or age >= CANDIDATE_REFRESH_AGE
+              )
+
+          def excluded_record(directory, review):
+              return {
+                  **directory,
+                  "retrieved_at": None,
+                  "market_cap": None,
+                  "provider_cap_candidate": False,
+                  "directory_excluded": True,
+                  "instrument_review": review,
+                  "retry_count": 0,
+                  "rejection_reasons": [
+                      "NON_TARGET_INSTRUMENT"
+                  ],
+                  "short_shares_available": None,
+                  "borrow_fee_pct": None,
+                  "short_status": "NOT_CHECKED",
+                  "market_cap_independently_verified": False,
+                  "final_verified": False
+              }
+
+          def fetch_market(base, directory, previous, mode):
+              symbol = directory["symbol"]
+
+              try:
+                  info = yf.Ticker(
+                      directory["provider_symbol"]
+                  ).get_info()
+
+                  if not isinstance(info, dict) or not info:
+                      raise RuntimeError(
+                          "Empty provider response"
+                      )
+
+                  row = base.classify(info, directory)
+
+                  if not info.get("symbol"):
+                      row["source_status"] = (
+                          "PROVIDER_IDENTITY_MISSING"
+                      )
+                  elif row.get("market_cap") is None:
+                      row["source_status"] = (
+                          "MARKET_CAP_MISSING"
+                      )
+                  else:
+                      row["source_status"] = (
+                          "PROVIDER_RESPONSE_RECEIVED"
+                      )
+
+              except Exception as exc:
+                  error = str(exc)[:500]
+
+                  row = {
+                      **directory,
+                      "retrieved_at": now(),
+                      "market_cap": None,
+                      "provider_cap_candidate": False,
+                      "source_status": (
+                          "ACCESS_RESTRICTED"
+                          if access_restricted(error)
+                          else "SOURCE_ERROR"
+                      ),
+                      "error": error,
+                      "rejection_reasons": [
+                          "MARKET_SOURCE_ERROR"
+                      ],
+                      "short_shares_available": None,
+                      "borrow_fee_pct": None,
+                      "short_status": "NOT_CHECKED",
+                      "final_verified": False
+                  }
+
+              row["directory_excluded"] = False
+              row["instrument_review"] = instrument_review(
+                  directory
+              )
+
+              row["retry_count"] = (
+                  previous.get("retry_count", 0)
+                  + int(mode == "RETRY")
+              )
+
+              row["attempt_count"] = (
+                  previous.get("attempt_count", 0) + 1
+              )
+
+              row["scan_mode"] = mode
+              row["market_cap_independently_verified"] = False
+              row["market_session_validation_required"] = True
+
+              if previous:
+                  row["previous_observation"] = {
+                      "retrieved_at": previous.get(
+                          "retrieved_at"
+                      ),
+                      "market_cap": previous.get(
+                          "market_cap"
+                      ),
+                      "provider_cap_candidate": previous.get(
+                          "provider_cap_candidate", False
+                      ),
+                      "source_status": previous.get(
+                          "source_status"
+                      )
+                  }
+
+              assert row["symbol"] == symbol
+              assert row["final_verified"] is False
+
+              return row
+
+          def run_tests():
+              def review(name):
+                  return instrument_review({
+                      "security_name": name
+                  })
+
+              checks = [
+                  review(
+                      "ABC Inc. - Common Stock"
+                  )["excluded"] is False,
+
+                  review(
+                      "ABC Inc. - Ordinary Shares"
+                  )["excluded"] is False,
+
+                  review(
+                      "ABC Inc. - Class A Common Stock"
+                  )["excluded"] is False,
+
+                  review(
+                      "ABC Inc. - Warrants"
+                  )["excluded"] is True,
+
+                  review(
+                      "ABC Inc. - Units"
+                  )["excluded"] is True,
+
+                  review(
+                      "ABC Inc. - Rights"
+                  )["excluded"] is True,
+
+                  review(
+                      "ABC Inc. - Preferred Stock"
+                  )["excluded"] is True,
+
+                  review(
+                      "ABC Inc. - Senior Notes"
+                  )["excluded"] is True,
+
+                  review(
+                      "ABC Inc. - American Depositary Shares"
+                  )["excluded"] is False,
+
+                  review(
+                      "ABC Limited Partnership - Units"
+                  )["excluded"] is False,
+
+                  review(
+                      "United Rights Corporation"
+                  )["excluded"] is False,
+
+                  review("")["excluded"] is False,
+
+                  instrument_review({
+                      "symbol": "ADVB",
+                      "security_name": "ABC - Common Stock"
+                  })["excluded"] is False,
+
+                  instrument_review({
+                      "symbol": "AGMH",
+                      "security_name": "ABC - Ordinary Shares"
+                  })["excluded"] is False,
+
+                  valid_cap(1),
+                  valid_cap(4_999_999),
+                  not valid_cap(5_000_000),
+                  not valid_cap(5_000_001),
+                  not valid_cap(0),
+                  not valid_cap(-1),
+                  not valid_cap(None),
+                  not valid_cap(True),
+                  not valid_cap(float("nan")),
+                  not valid_cap(float("inf")),
+
+                  rate_limited("HTTP 429"),
+                  rate_limited("Too Many Requests"),
+                  rate_limited("YFRateLimitError"),
+                  not rate_limited("HTTP 404"),
+                  access_restricted("HTTP 403"),
+                  access_restricted("HTTP 401"),
+                  not access_restricted("HTTP 404"),
+
+                  missing_data({
+                      "market_cap": None
+                  }),
+
+                  not missing_data({
+                      "market_cap": 10_000_000,
+                      "rejection_reasons": [
+                          "MARKET_CAP_OUTSIDE_LIMIT"
+                      ]
+                  }),
+
+                  missing_data({
+                      "market_cap": 1_000_000,
+                      "rejection_reasons": [
+                          "CAP_CALCULATION_UNAVAILABLE"
+                      ]
+                  }),
+
+                  not retry_allowed({
+                      "market_cap": None,
+                      "retry_count": 3
+                  }),
+
+                  not retry_allowed({
+                      "market_cap": None,
+                      "directory_excluded": True
+                  }),
+
+                  retry_allowed({
+                      "market_cap": None,
+                      "retry_count": 0
+                  }),
+
+                  not retry_allowed({
+                      "market_cap": None,
+                      "retrieved_at": now(),
+                      "retry_count": 0
+                  }),
+
+                  age_seconds(None) is None,
+                  age_seconds("invalid") is None,
+
+                  age_seconds(
+                      "2099-01-01T00:00:00+00:00"
+                  ) is None,
+
+                  not refresh_required({
+                      "provider_cap_candidate": False
+                  }),
+
+                  refresh_required({
+                      "provider_cap_candidate": True,
+                      "retrieved_at":
+                          "2020-01-01T00:00:00+00:00"
+                  }),
+
+                  not refresh_required({
+                      "provider_cap_candidate": True,
+                      "retrieved_at": now()
+                  }),
+
+                  not refresh_required({
+                      "provider_cap_candidate": True,
+                      "directory_excluded": True
+                  })
+              ]
+
+              excluded = excluded_record(
+                  {"symbol": "TEST"},
+                  {
+                      "status": "DIRECTORY_EXCLUDED",
+                      "excluded": True,
+                      "reason": "WARRANT"
+                  }
+              )
+
+              checks.extend([
+                  excluded["directory_excluded"],
+                  excluded["market_cap"] is None,
+                  excluded["short_shares_available"] is None,
+                  excluded["borrow_fee_pct"] is None,
+                  not excluded["provider_cap_candidate"],
+                  not excluded["final_verified"]
+              ])
+
+              for index, passed in enumerate(checks, 1):
+                  assert passed, (
+                      f"Self-test {index} failed"
+                  )
+
+                  print(
+                      f"PASS V226-{index:02d}",
+                      flush=True
+                  )
+
+              return len(checks)
+
+          def main():
+              batch_size = int(
+                  os.environ.get("BATCH_SIZE", "100")
+              )
+
+              retry_limit = int(
+                  os.environ.get("RETRY_LIMIT", "20")
+              )
+
+              if not 1 <= batch_size <= 300:
+                  raise ValueError(
+                      "Batch size must be 1-300"
+                  )
+
+              if not 0 <= retry_limit <= 50:
+                  raise ValueError(
+                      "Retry limit must be 0-50"
+                  )
+
+              before = snapshot(ROOT)
+              memory_before = snapshot(MEMORY_ROOT)
+
+              base = load_foundation()
+
+              foundation_summary = load(
+                  ROOT /
+                  "market-discovery-diagnostic-v225.json"
+              )
+
+              assert foundation_summary["test_passed"]
+              assert foundation_summary["missing_is_not_zero"]
+              assert foundation_summary[
+                  "final_verified_matches"
+              ] == 0
+
+              inherited_tests = foundation_summary[
+                  "cumulative_self_tests_passed"
+              ]
+
+              foundation_tests = base.run_tests()
+              new_tests = run_tests()
+
+              universe, manifest = base.download_universe()
+
+              universe_map = {
+                  row["symbol"]: row
+                  for row in universe
+              }
+
+              foundation_memory = load(
+                  ROOT /
+                  "market-discovery-memory-v225.json"
+              )
+
+              current_memory_path = (
+                  MEMORY_ROOT /
+                  "market-discovery-memory-v226.json"
+              )
+
+              if current_memory_path.exists():
+                  memory = load(current_memory_path)
+
+                  assert memory["version"] == VERSION
+                  assert memory["missing_is_not_zero"]
+                  assert memory["final_verified_matches"] == 0
+
+                  memory_source = "V226"
+              else:
+                  memory = foundation_memory
+                  memory_source = "V225"
+
+              old_results = memory.get("results", {})
+
+              results = {}
+
+              for symbol, row in old_results.items():
+                  directory = universe_map.get(symbol)
+
+                  if directory is None:
+                      continue
+
+                  if row.get("directory_exchange") != (
+                      directory["directory_exchange"]
+                  ):
+                      continue
+
+                  if row.get("security_name") != (
+                      directory.get("security_name")
+                  ):
+                      continue
+
+                  results[symbol] = {
+                      **row,
+                      "retry_count": row.get(
+                          "retry_count", 0
+                      ),
+                      "attempt_count": row.get(
+                          "attempt_count", 1
+                      ),
+                      "directory_excluded": row.get(
+                          "directory_excluded", False
+                      )
+                  }
+
+              restored_count = len(results)
+
+              inherited_candidates = sorted([
+                  symbol
+                  for symbol, row in results.items()
+                  if row.get("provider_cap_candidate")
+              ])
+
+              excluded_symbols = []
+              exclusion_records = []
+
+              for directory in universe:
+                  symbol = directory["symbol"]
+
+                  review = instrument_review(directory)
+
+                  if review["excluded"]:
+                      old = results.get(symbol)
+
+                      record = excluded_record(
+                          directory,
+                          review
+                      )
+
+                      if old and not old.get(
+                          "directory_excluded"
+                      ):
+                          record["previous_observation"] = old
+
+                      results[symbol] = record
+
+                      excluded_symbols.append(symbol)
+                      exclusion_records.append(record)
+
+                  elif (
+                      symbol in results
+                      and results[symbol].get(
+                          "directory_excluded"
+                      )
+                  ):
+                      del results[symbol]
+
+              retry_queue = [
+                  universe_map[symbol]
+                  for symbol, row in sorted(results.items())
+                  if retry_allowed(row)
+              ][:retry_limit]
+
+              refresh_queue = [
+                  universe_map[symbol]
+                  for symbol, row in sorted(results.items())
+                  if refresh_required(row)
+              ][:MAX_REFRESH_PER_RUN]
+
+              pending = [
+                  row for row in universe
+                  if row["symbol"] not in results
+              ]
+
+              new_queue = pending[:batch_size]
+
+              queue = []
+              queued = set()
+
+              for mode, entries in [
+                  ("REFRESH", refresh_queue),
+                  ("RETRY", retry_queue),
+                  ("NEW", new_queue)
+              ]:
+                  for directory in entries:
+                      symbol = directory["symbol"]
+
+                      if symbol not in queued:
+                          queue.append((mode, directory))
+                          queued.add(symbol)
+
+              observations = []
+              restricted = False
+              consecutive_failures = 0
+
+              for index, (mode, directory) in enumerate(
+                  queue, 1
+              ):
+                  symbol = directory["symbol"]
+
+                  previous = results.get(symbol, {})
+
+                  row = fetch_market(
+                      base,
+                      directory,
+                      previous,
+                      mode
+                  )
+
+                  results[symbol] = row
+                  observations.append(row)
+
+                  print(
+                      f"[{index}/{len(queue)}] "
+                      f"{mode} | {symbol} | "
+                      f"CAP={row.get('market_cap')} | "
+                      f"STATUS={row.get('source_status')} | "
+                      f"CANDIDATE="
+                      f"{row['provider_cap_candidate']}",
+                      flush=True
+                  )
+
+                  if row.get("source_status") == (
+                      "ACCESS_RESTRICTED"
+                  ):
+                      restricted = True
+
+                      print(
+                          "Source restricted. "
+                          "Saving checkpoint and stopping.",
+                          flush=True
+                      )
+
+                      break
+
+                  if row.get("source_status") in [
+                      "SOURCE_ERROR",
+                      "PROVIDER_IDENTITY_MISSING"
+                  ]:
+                      consecutive_failures += 1
+                  else:
+                      consecutive_failures = 0
+
+                  if consecutive_failures >= 5:
+                      print(
+                          "Repeated provider failures. "
+                          "Stopping current batch.",
+                          flush=True
+                      )
+
+                      break
+
+                  time.sleep(REQUEST_DELAY)
+
+              candidates = [
+                  row for row in results.values()
+                  if row.get("provider_cap_candidate")
+                  and not row.get("directory_excluded")
+              ]
+
+              candidates.sort(
+                  key=lambda row: row["market_cap"]
+              )
+
+              scanned = [
+                  row for row in results.values()
+                  if not row.get("directory_excluded")
+              ]
+
+              missing = [
+                  row for row in scanned
+                  if missing_data(row)
+              ]
+
+              missing_caps = [
+                  row for row in scanned
+                  if row.get("market_cap") is None
+              ]
+
+              source_errors = [
+                  row for row in scanned
+                  if row.get("source_status") in [
+                      "SOURCE_ERROR",
+                      "ACCESS_RESTRICTED",
+                      "PROVIDER_IDENTITY_MISSING"
+                  ]
+              ]
+
+              remaining = [
+                  row for row in universe
+                  if row["symbol"] not in results
+              ]
+
+              candidate_symbols = {
+                  row["symbol"]
+                  for row in candidates
+              }
+
+              historical_candidates = sorted(
+                  set(inherited_candidates)
+                  - candidate_symbols
+              )
+
+              for row in results.values():
+                  assert row["final_verified"] is False
+                  assert row.get(
+                      "short_shares_available"
+                  ) is None
+
+              for row in candidates:
+                  assert valid_cap(row["market_cap"])
+                  assert valid_cap(
+                      row["calculated_market_cap"]
+                  )
+                  assert row["quote_type"] == "EQUITY"
+                  assert row["currency"] == "USD"
+
+              assert len(results) == (
+                  len(scanned) + len(excluded_symbols)
+              )
+
+              assert len(universe) == (
+                  len(results) + len(remaining)
+              )
+
+              assert snapshot(ROOT) == before
+              assert snapshot(MEMORY_ROOT) == memory_before
+
+              for source in manifest:
+                  assert digest(
+                      source["path"]
+                  ) == source["sha256"]
+
+              summary = {
+                  "version": VERSION,
+                  "checked_at": now(),
+                  "foundation_run_id": os.environ.get(
+                      "FOUNDATION_RUN_ID"
+                  ),
+                  "inherited_self_tests_passed":
+                      inherited_tests,
+                  "foundation_tests_rerun":
+                      foundation_tests,
+                  "new_self_tests_passed": new_tests,
+                  "cumulative_self_tests_passed":
+                      inherited_tests + new_tests,
+                  "memory_source": memory_source,
+                  "previous_memory_restored": True,
+                  "restored_symbols": restored_count,
+                  "inherited_candidate_symbols":
+                      inherited_candidates,
+                  "previous_versions_preserved": True,
+                  "inherited_files_unchanged": True,
+                  "market_cap_limit_usd": MAX_CAP,
+                  "short_minimum": MIN_SHORT,
+                  "short_maximum": MAX_SHORT,
+                  "missing_is_not_zero": True,
+                  "universe_symbols": len(universe),
+                  "directory_excluded_symbols":
+                      len(excluded_symbols),
+                  "provider_scanned_symbols":
+                      len(scanned),
+                  "total_accounted_symbols":
+                      len(results),
+                  "remaining_symbols":
+                      len(remaining),
+                  "new_symbols_scanned": sum(
+                      row["scan_mode"] == "NEW"
+                      for row in observations
+                  ),
+                  "missing_data_retries": sum(
+                      row["scan_mode"] == "RETRY"
+                      for row in observations
+                  ),
+                  "candidate_refreshes": sum(
+                      row["scan_mode"] == "REFRESH"
+                      for row in observations
+                  ),
+                  "provider_requests":
+                      len(observations),
+                  "market_caps_received": sum(
+                      row.get("market_cap") is not None
+                      for row in scanned
+                  ),
+                  "missing_market_caps":
+                      len(missing_caps),
+                  "unresolved_data_symbols":
+                      len(missing),
+                  "source_errors":
+                      len(source_errors),
+                  "retry_limit_reached_symbols": sum(
+                      row.get("retry_count", 0)
+                      >= MAX_RETRIES
+                      for row in missing
+                  ),
+                  "source_access_restricted":
+                      restricted,
+                  "stopped_for_repeated_failures":
+                      consecutive_failures >= 5,
+                  "provider_cap_candidates":
+                      len(candidates),
+                  "new_candidate_symbols": sorted(
+                      candidate_symbols
+                      - set(inherited_candidates)
+                  ),
+                  "previous_candidates_requiring_review":
+                      historical_candidates,
+                  "directory_traversal_completed":
+                      len(remaining) == 0,
+                  "full_market_discovery_completed":
+                      False,
+                  "market_session_validation_required":
+                      True,
+                  "market_cap_independently_verified":
+                      False,
+                  "capital_reconciliation_completed":
+                      False,
+                  "short_data_checked": False,
+                  "final_verified_matches": 0,
+                  "test_passed": True
+              }
+
+              memory_output = {
+                  "version": VERSION,
+                  "updated_at": now(),
+                  "missing_is_not_zero": True,
+                  "final_verified_matches": 0,
+                  "results": results,
+                  "historical_candidate_symbols": sorted(
+                      set(memory.get(
+                          "historical_candidate_symbols", []
+                      ))
+                      | set(inherited_candidates)
+                      | candidate_symbols
+                  )
+              }
+
+              compact_candidates = [
+                  {
+                      "symbol": row["symbol"],
+                      "exchange": row.get(
+                          "provider_exchange"
+                      ),
+                      "market_cap": row["market_cap"],
+                      "calculated_market_cap":
+                          row["calculated_market_cap"],
+                      "price": row.get("price"),
+                      "retrieved_at": row.get(
+                          "retrieved_at"
+                      ),
+                      "market_timestamp": row.get(
+                          "market_timestamp"
+                      ),
+                      "refresh_required":
+                          refresh_required(row),
+                      "short_shares_available": None,
+                      "borrow_fee_pct": None,
+                      "market_session_validation_required":
+                          True,
+                      "final_verified": False
+                  }
+                  for row in candidates
+              ]
+
+              report = {
+                  "summary": summary,
+                  "observations": observations,
+                  "provider_cap_candidates": candidates,
+                  "unresolved_data": missing,
+                  "source_errors": source_errors,
+                  "directory_exclusions": exclusion_records,
+                  "source_manifest": manifest,
+                  "inherited_file_hashes": before,
+                  "inherited_memory_hashes": memory_before
+              }
+
+              compact = {
+                  "summary": summary,
+                  "provider_cap_candidates":
+                      compact_candidates,
+                  "unresolved_symbols": [
+                      row["symbol"] for row in missing
+                  ],
+                  "source_error_symbols": [
+                      row["symbol"] for row in source_errors
+                  ]
+              }
+
+              save(
+                  "market-discovery-memory-v226.json",
+                  memory_output
+              )
+
+              save(
+                  "market-discovery-universe-v226.json",
+                  universe
+              )
+
+              save(
+                  "market-discovery-report-v226.json",
+                  report
+              )
+
+              save(
+                  "market-discovery-compact-v226.json",
+                  compact
+              )
+
+              save(
+                  "market-discovery-diagnostic-v226.json",
+                  summary
+              )
+
+              save(
+                  "market-discovery-source-manifest-v226.json",
+                  {
+                      "version": VERSION,
+                      "directory_sources": manifest,
+                      "inherited_file_hashes": before,
+                      "inherited_memory_hashes":
+                          memory_before
+                  }
+              )
+
+              print(
+                  json.dumps(summary, indent=2),
+                  flush=True
+              )
+
+              print(
+                  "V2.2.6 SOFTWARE TESTS PASSED",
+                  flush=True
+              )
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Run Smart Market Discovery V2.2.6
+        env:
+          BATCH_SIZE: ${{ inputs.batch_size }}
+          RETRY_LIMIT: ${{ inputs.retry_limit }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -u market-discovery-v226.py
+
+      - name: Show Smart Discovery Results
+        run: |
+          cat market-discovery-compact-v226.json
+
+      - name: Upload Discovery Memory
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-discovery-v226-memory
+          path: market-discovery-memory-v226.json
+          retention-days: 90
+
+      - name: Upload Compact Evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-discovery-v226-compact
+          path: |
+            market-discovery-compact-v226.json
+            market-discovery-diagnostic-v226.json
+          retention-days: 90
+
+      - name: Upload Full Discovery Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-discovery-v226-report
+          path: |
+            market-discovery-v226.py
+            market-discovery-*-v226.json
+            market-discovery-sources-v226/
+            inherited-v225/
+            inherited-v226/
+          retention-days: 90
