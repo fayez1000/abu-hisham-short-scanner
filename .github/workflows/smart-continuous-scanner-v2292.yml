@@ -1,0 +1,1399 @@
+
+name: Abu Hisham Smart Continuous Scanner V2.2.9.2
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: "New symbols per scan"
+        required: true
+        default: "100"
+        type: string
+      retry_limit:
+        description: "Missing market data retries"
+        required: true
+        default: "20"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-continuous-v229
+  cancel-in-progress: false
+
+jobs:
+  resilient-scanner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      FOUNDATION_RUN_ID: "49741498285"
+      BATCH_SIZE: ${{ inputs.batch_size || '100' }}
+      RETRY_LIMIT: ${{ inputs.retry_limit || '20' }}
+      DISCOVERY_RUN_ID: ${{ github.run_id }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install requests==2.32.5
+          pip install beautifulsoup4==4.13.4
+          pip install PyYAML==6.0.2
+          pip install yfinance pandas-market-calendars
+
+      - name: Restore discovery foundation
+        uses: actions/download-artifact@v4
+        with:
+          name: market-discovery-v225-report
+          path: inherited-v225
+          github-token: ${{ github.token }}
+          run-id: "49741498285"
+
+      - name: Restore tested discovery engine
+        uses: actions/download-artifact@v4
+        with:
+          name: market-discovery-v2261-report
+          path: foundation-v2261
+          github-token: ${{ github.token }}
+          run-id: "49744349501"
+
+      - name: Restore tested short parser
+        uses: actions/download-artifact@v4
+        with:
+          name: short-intelligence-v221-report
+          path: inherited-short
+          github-token: ${{ github.token }}
+          run-id: "49642885350"
+
+      - name: Build inherited workflow runner
+        run: |
+          cat > inherited_runner_v2292.py <<'PY'
+          import sys
+          import yaml
+          import hashlib
+          import subprocess
+          from pathlib import Path
+
+          SOURCE = Path(
+              ".github/workflows/"
+              "smart-continuous-scanner-v2291.yml"
+          )
+
+          before = hashlib.sha256(
+              SOURCE.read_bytes()
+          ).hexdigest()
+
+          config = yaml.load(
+              SOURCE.read_text(),
+              Loader=yaml.BaseLoader
+          )
+
+          name = sys.argv[1]
+
+          commands = [
+              step["run"]
+              for job in config["jobs"].values()
+              for step in job.get("steps", [])
+              if step.get("name") == name
+              and "run" in step
+          ]
+
+          assert len(commands) == 1, name
+
+          command = commands[0]
+
+          if name == "Restore validated recovery memory":
+
+              command = command.replace(
+                  "assert len(rows) >= 1302",
+                  "assert len(rows) >= 1402"
+              )
+
+              marker = 'LATEST=$(gh run list'
+
+              assert command.count(marker) == 1
+
+              addition = '''
+          NEW_LATEST=$(gh run list \
+            --workflow smart-continuous-scanner-v2292.yml \
+            --status completed \
+            --limit 10 \
+            --json databaseId \
+            --jq '.[].databaseId')
+
+          for ID in $NEW_LATEST; do
+            if restore_memory "$ID" \
+              continuous-discovery-memory-v2292 V2292; then
+              break
+            fi
+          done
+
+          if [ -z "$RUN_ID" ]; then
+            restore_memory 49843482339 \
+              continuous-discovery-memory-v2291 V2291_RECOVERED || true
+          fi
+
+          '''
+
+              command = command.replace(
+                  marker,
+                  addition + marker,
+                  1
+              )
+
+              marker = 'for ID in $LATEST; do'
+
+              assert command.count(marker) == 1
+
+              command = command.replace(
+                  marker,
+                  'if [ -z "$RUN_ID" ]; then\n'
+                  + marker,
+                  1
+              )
+
+              marker = 'if [ -z "$RUN_ID" ]; then\n\n  if restore_memory 49772249385'
+
+              assert command.count(marker) == 1
+
+              command = command.replace(
+                  marker,
+                  'fi\n\n' + marker,
+                  1
+              )
+
+          subprocess.run(
+              ["bash", "-e", "-c", command],
+              check=True
+          )
+
+          assert before == hashlib.sha256(
+              SOURCE.read_bytes()
+          ).hexdigest()
+
+          print("INHERITED STEP PASSED:", name)
+          PY
+
+      - name: Restore validated memory V2.2.9.2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python inherited_runner_v2292.py \
+            "Restore validated recovery memory"
+
+      - name: Prepare previous tested engines
+        run: |
+          python inherited_runner_v2292.py \
+            "Prepare previous tested engines"
+
+      - name: Restore discovery recovery policy
+        run: |
+          python inherited_runner_v2292.py \
+            "Build recovery policy V2.2.9.1"
+
+      - name: Apply tested discovery patch
+        run: |
+          python inherited_runner_v2292.py \
+            "Apply resilient discovery patch"
+
+      - name: Run inherited regression tests
+        run: |
+          python inherited_runner_v2292.py \
+            "Run recovery engine regression tests"
+
+      - name: Build Short Recovery Policy V2.2.9.2
+        run: |
+          cat > short_recovery_v2292.py <<'PY'
+          import json
+          import time
+          import re
+          import math
+          from pathlib import Path
+          from datetime import datetime, timezone
+
+          VERSION = "SHORT-RECOVERY-V2.2.9.2"
+
+          MAX_RETRIES = 2
+          MAX_SYSTEMIC_FAILURES = 3
+
+          RETRY_DELAYS = (10, 20)
+
+          AUDIT = Path(
+              "short-recovery-attempts-v2292.jsonl"
+          )
+
+          STATE = {
+              "systemic_failures": 0,
+              "source_stopped": False
+          }
+
+          def category(row):
+
+              status = row.get("short_status")
+              code = row.get("http_status")
+              error = str(
+                  row.get("error") or ""
+              ).lower()
+
+              if (
+                  row.get("access_restricted")
+                  or status == "ACCESS_RESTRICTED"
+                  or code in (401, 403, 429)
+              ):
+                  return "ACCESS_RESTRICTED"
+
+              if (
+                  status == "RECENT_IB_CANDIDATE"
+                  and isinstance(
+                      row.get("short_shares_available"),
+                      int
+                  )
+                  and not isinstance(
+                      row.get("short_shares_available"),
+                      bool
+                  )
+                  and row["short_shares_available"] >= 0
+              ):
+                  return "VALID_DATA"
+
+              if code in (404, 410):
+                  return "SYMBOL_NOT_FOUND"
+
+              if code in (
+                  408, 425, 500, 502, 503, 504
+              ):
+                  return "TEMPORARY_HTTP_ERROR"
+
+              if (
+                  status == "SOURCE_OR_INTERFACE_REVIEW"
+                  and (
+                      "timeout" in error
+                      or "timed out" in error
+                      or "connection" in error
+                      or "network" in error
+                      or "dns" in error
+                  )
+              ):
+                  return "TEMPORARY_CONNECTION_ERROR"
+
+              if isinstance(code, int) and 300 <= code < 400:
+                  return "REDIRECT_REVIEW"
+
+              if status in (
+                  "SKIPPED_ACCESS_RESTRICTED",
+                  "SKIPPED_CONTROL_REVIEW",
+                  "SYSTEMIC_SOURCE_STOP"
+              ):
+                  return "SOURCE_STOPPED"
+
+              if status == "SOURCE_OR_INTERFACE_REVIEW":
+                  return "SOURCE_OR_INTERFACE_ERROR"
+
+              return "DATA_REVIEW_REQUIRED"
+
+          def retryable(row):
+
+              return category(row) in (
+                  "TEMPORARY_HTTP_ERROR",
+                  "TEMPORARY_CONNECTION_ERROR"
+              )
+
+          def audit(row, attempt):
+
+              evidence = {
+                  "version": VERSION,
+                  "symbol": row.get("symbol"),
+                  "attempt": attempt,
+                  "http_status": row.get("http_status"),
+                  "short_status": row.get("short_status"),
+                  "category": category(row),
+                  "error": row.get("error"),
+                  "source_url": row.get("source_url"),
+                  "document_sha256":
+                      row.get("document_sha256"),
+                  "local_path": row.get("local_path"),
+                  "retrieved_at": row.get("retrieved_at"),
+                  "recorded_at":
+                      datetime.now(timezone.utc).isoformat()
+              }
+
+              with AUDIT.open(
+                  "a", encoding="utf-8"
+              ) as file:
+
+                  file.write(
+                      json.dumps(
+                          evidence,
+                          ensure_ascii=False
+                      ) + "\n"
+                  )
+
+              print(
+                  "SHORT RECOVERY",
+                  evidence["symbol"],
+                  "ATTEMPT=", attempt,
+                  "HTTP=", evidence["http_status"],
+                  "CATEGORY=", evidence["category"]
+              )
+
+              return evidence
+
+          def recover(fetch, engine, symbol, ex):
+
+              if STATE["source_stopped"]:
+
+                  return {
+                      "symbol": symbol,
+                      "short_shares_available": None,
+                      "borrow_fee_pct": None,
+                      "source_timestamp": None,
+                      "short_status":
+                          "SYSTEMIC_SOURCE_STOP",
+                      "access_restricted": False,
+                      "short_data_independently_verified":
+                          False,
+                      "recovery_category":
+                          "SOURCE_STOPPED",
+                      "recovery_attempts": []
+                  }
+
+              attempts = []
+
+              for index in range(MAX_RETRIES + 1):
+
+                  row = fetch(
+                      engine, symbol, ex
+                  )
+
+                  attempts.append(
+                      audit(row, index + 1)
+                  )
+
+                  kind = category(row)
+
+                  if kind == "ACCESS_RESTRICTED":
+
+                      row["access_restricted"] = True
+                      STATE["source_stopped"] = True
+
+                      break
+
+                  if kind == "VALID_DATA":
+                      break
+
+                  if not retryable(row):
+                      break
+
+                  if index < MAX_RETRIES:
+
+                      time.sleep(
+                          RETRY_DELAYS[index]
+                      )
+
+              kind = category(row)
+
+              if kind == "VALID_DATA":
+
+                  STATE["systemic_failures"] = 0
+
+              elif kind in (
+                  "TEMPORARY_HTTP_ERROR",
+                  "TEMPORARY_CONNECTION_ERROR",
+                  "SOURCE_OR_INTERFACE_ERROR"
+              ):
+
+                  STATE["systemic_failures"] += 1
+
+              if (
+                  STATE["systemic_failures"]
+                  >= MAX_SYSTEMIC_FAILURES
+              ):
+                  STATE["source_stopped"] = True
+
+              row["recovery_category"] = kind
+              row["recovery_attempts"] = attempts
+              row["retry_count"] = len(attempts) - 1
+
+              if kind != "VALID_DATA":
+
+                  row["short_shares_available"] = None
+                  row["borrow_fee_pct"] = None
+                  row["source_timestamp"] = None
+
+              return row
+
+          def cycle_status(
+              controls_passed,
+              restricted,
+              systemic,
+              total,
+              received
+          ):
+
+              if (
+                  not controls_passed
+                  or restricted
+                  or systemic
+                  or received < 0
+                  or received > total
+              ):
+                  return "FAILED_SOURCE_REVIEW"
+
+              if total > 0 and received == 0:
+                  return "FAILED_SOURCE_REVIEW"
+
+              if received == total:
+                  return "COMPLETE"
+
+              return "PARTIAL_RETRY_REQUIRED"
+
+          def run_tests():
+
+              def row(code=None, status="HTTP_REVIEW",
+                      error="", shares=None):
+
+                  return {
+                      "http_status": code,
+                      "short_status": status,
+                      "error": error,
+                      "short_shares_available": shares
+                  }
+
+              checks = [
+                  category(row(401))
+                      == "ACCESS_RESTRICTED",
+                  category(row(403))
+                      == "ACCESS_RESTRICTED",
+                  category(row(429))
+                      == "ACCESS_RESTRICTED",
+                  category(row(404))
+                      == "SYMBOL_NOT_FOUND",
+                  category(row(410))
+                      == "SYMBOL_NOT_FOUND",
+                  retryable(row(408)),
+                  retryable(row(425)),
+                  retryable(row(500)),
+                  retryable(row(502)),
+                  retryable(row(503)),
+                  retryable(row(504)),
+                  not retryable(row(404)),
+                  not retryable(row(401)),
+                  not retryable(row(403)),
+                  not retryable(row(429)),
+                  not retryable(row(302)),
+                  category(row(302))
+                      == "REDIRECT_REVIEW",
+                  category(row(
+                      None,
+                      "SOURCE_OR_INTERFACE_REVIEW",
+                      "Connection timeout"
+                  )) == "TEMPORARY_CONNECTION_ERROR",
+                  retryable(row(
+                      None,
+                      "SOURCE_OR_INTERFACE_REVIEW",
+                      "Read timed out"
+                  )),
+                  not retryable(row(
+                      None,
+                      "SOURCE_OR_INTERFACE_REVIEW",
+                      "Invalid parser interface"
+                  )),
+                  category(row(
+                      200,
+                      "RECENT_IB_CANDIDATE",
+                      shares=0
+                  )) == "VALID_DATA",
+                  category(row(
+                      200,
+                      "RECENT_IB_CANDIDATE",
+                      shares=10000
+                  )) == "VALID_DATA",
+                  category(row(
+                      200,
+                      "RECENT_IB_CANDIDATE",
+                      shares=None
+                  )) != "VALID_DATA",
+                  category(row(
+                      200,
+                      "RECENT_IB_CANDIDATE",
+                      shares=False
+                  )) != "VALID_DATA",
+                  category(row(
+                      200,
+                      "RECENT_IB_CANDIDATE",
+                      shares=-1
+                  )) != "VALID_DATA",
+                  cycle_status(
+                      True, False, False, 20, 20
+                  ) == "COMPLETE",
+                  cycle_status(
+                      True, False, False, 20, 19
+                  ) == "PARTIAL_RETRY_REQUIRED",
+                  cycle_status(
+                      True, False, False, 20, 0
+                  ) == "FAILED_SOURCE_REVIEW",
+                  cycle_status(
+                      False, False, False, 20, 19
+                  ) == "FAILED_SOURCE_REVIEW",
+                  cycle_status(
+                      True, True, False, 20, 19
+                  ) == "FAILED_SOURCE_REVIEW",
+                  cycle_status(
+                      True, False, True, 20, 19
+                  ) == "FAILED_SOURCE_REVIEW",
+                  cycle_status(
+                      True, False, False, 0, 0
+                  ) == "COMPLETE",
+                  cycle_status(
+                      True, False, False, 20, 21
+                  ) == "FAILED_SOURCE_REVIEW",
+                  MAX_RETRIES == 2,
+                  len(RETRY_DELAYS) == MAX_RETRIES,
+                  MAX_SYSTEMIC_FAILURES == 3
+              ]
+
+              for index, passed in enumerate(
+                  checks, 1
+              ):
+
+                  assert passed, (
+                      f"V2292 test {index} failed"
+                  )
+
+                  print(f"PASS V2292-{index:02d}")
+
+              return len(checks)
+          PY
+
+      - name: Patch short integration safely
+        run: |
+          python - <<'PY'
+          import ast
+          import json
+          import hashlib
+          from pathlib import Path
+          import short_recovery_v2292 as policy
+
+          path = Path("short-integration-v227.py")
+
+          original = path.read_text()
+
+          original_hash = hashlib.sha256(
+              path.read_bytes()
+          ).hexdigest()
+
+          tree = ast.parse(original)
+
+          functions = [
+              node for node in tree.body
+              if isinstance(node, ast.FunctionDef)
+              and node.name == "fetch_short"
+          ]
+
+          assert len(functions) == 1
+
+          functions[0].name = "_original_fetch_short"
+
+          entry = [
+              index
+              for index, node in enumerate(tree.body)
+              if isinstance(node, ast.If)
+              and "__name__" in ast.unparse(node.test)
+          ]
+
+          assert len(entry) == 1
+
+          additions = ast.parse('''
+          import short_recovery_v2292 as recovery
+
+          def fetch_short(engine, symbol, ex):
+
+              return recovery.recover(
+                  _original_fetch_short,
+                  engine,
+                  symbol,
+                  ex
+              )
+          ''').body
+
+          tree.body[entry[0]:entry[0]] = additions
+
+          ast.fix_missing_locations(tree)
+
+          patched = ast.unparse(tree) + "\n"
+
+          compile(
+              patched,
+              str(path),
+              "exec"
+          )
+
+          Path(
+              "short-integration-original-v2292.py"
+          ).write_text(original)
+
+          path.write_text(patched)
+
+          tests = policy.run_tests()
+
+          manifest = {
+              "version": "SHORT-RECOVERY-V2.2.9.2",
+              "original_sha256": original_hash,
+              "patched_sha256": hashlib.sha256(
+                  path.read_bytes()
+              ).hexdigest(),
+              "new_self_tests_passed": tests,
+              "original_engine_preserved": True,
+              "compatibility_version_preserved": True,
+              "maximum_retries": policy.MAX_RETRIES
+          }
+
+          Path(
+              "short-recovery-patch-v2292.json"
+          ).write_text(
+              json.dumps(manifest, indent=2)
+          )
+
+          print(json.dumps(manifest, indent=2))
+          PY
+
+      - name: Run Short Recovery Regression Tests
+        run: |
+          python - <<'PY'
+          import json
+          import importlib.util
+          from pathlib import Path
+          from unittest.mock import patch
+          import short_recovery_v2292 as policy
+
+          spec = importlib.util.spec_from_file_location(
+              "patched_short_engine",
+              "short-integration-v227.py"
+          )
+
+          engine = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(engine)
+
+          inherited = engine.run_tests()
+
+          assert inherited == 38
+
+          def simulate(responses):
+
+              policy.STATE.update({
+                  "systemic_failures": 0,
+                  "source_stopped": False
+              })
+
+              with patch.object(
+                  policy,
+                  "AUDIT",
+                  Path("short-recovery-test-audit.jsonl")
+              ), patch.object(
+                  policy.time,
+                  "sleep"
+              ), patch.object(
+                  policy,
+                  "audit",
+                  side_effect=lambda row, attempt: {
+                      "attempt": attempt,
+                      "http_status": row.get("http_status")
+                  }
+              ):
+
+                  values = iter(responses)
+
+                  def fetch(*args):
+                      return next(values).copy()
+
+                  return policy.recover(
+                      fetch, None, "TEST", "NASDAQ"
+                  )
+
+          temporary = {
+              "symbol": "TEST",
+              "http_status": 503,
+              "short_status": "HTTP_REVIEW",
+              "short_shares_available": None
+          }
+
+          success = {
+              "symbol": "TEST",
+              "http_status": 200,
+              "short_status": "RECENT_IB_CANDIDATE",
+              "short_shares_available": 0,
+              "borrow_fee_pct": 50,
+              "source_timestamp":
+                  "2026-12-16T16:15:20+00:00"
+          }
+
+          result = simulate([
+              temporary,
+              success
+          ])
+
+          checks = [
+              result["short_shares_available"] == 0,
+              result["retry_count"] == 1,
+              len(result["recovery_attempts"]) == 2,
+              result["recovery_category"] == "VALID_DATA"
+          ]
+
+          result = simulate([
+              temporary,
+              temporary,
+              temporary
+          ])
+
+          checks.extend([
+              result["short_shares_available"] is None,
+              result["retry_count"] == 2,
+              len(result["recovery_attempts"]) == 3
+          ])
+
+          result = simulate([{
+              **temporary,
+              "http_status": 404
+          }])
+
+          checks.extend([
+              result["retry_count"] == 0,
+              result["short_shares_available"] is None,
+              result["recovery_category"]
+                  == "SYMBOL_NOT_FOUND"
+          ])
+
+          result = simulate([{
+              **temporary,
+              "http_status": 429
+          }])
+
+          checks.extend([
+              result["retry_count"] == 0,
+              result["access_restricted"] is True,
+              policy.STATE["source_stopped"] is True
+          ])
+
+          for index, passed in enumerate(checks, 1):
+
+              assert passed, (
+                  f"Short recovery regression {index} failed"
+              )
+
+              print(
+                  f"PASS SHORT-RECOVERY-REGRESSION-{index:02d}"
+              )
+
+          Path(
+              "short-recovery-regression-v2292.json"
+          ).write_text(json.dumps({
+              "inherited_tests_rerun": inherited,
+              "new_regression_tests_passed": len(checks),
+              "test_passed": True
+          }, indent=2))
+          PY
+
+      - name: Run Continuous Recheck
+        run: |
+          python -u continuous-scanner-v229.py prepare
+
+      - name: Run Automatic Preflight
+        run: |
+          python -u automatic-scanner-v228.py preflight
+
+      - name: Run Resilient Market Discovery
+        run: |
+          python -u market-discovery-v2261.py
+
+      - name: Validate Discovery Checkpoint
+        run: |
+          python inherited_runner_v2292.py \
+            "Validate Discovery Checkpoint"
+
+      - name: Preserve validated discovery memory
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuous-discovery-memory-v2292
+          path: market-discovery-memory-v226.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Preserve Discovery Checkpoint
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuous-discovery-checkpoint-v2292
+          path: |
+            market-discovery-memory-v226.json
+            market-discovery-diagnostic-v226.json
+            market-discovery-compact-v226.json
+            recovery-discovery-v2291.json
+          retention-days: 90
+
+      - name: Check market source health
+        run: |
+          python inherited_runner_v2292.py \
+            "Check market source health"
+
+      - name: Prepare Short Integration
+        run: |
+          python -u automatic-scanner-v228.py prepare
+
+      - name: Run Resilient Short Integration
+        run: |
+          python -u short-integration-v227.py
+
+      - name: Finalize Automatic Foundation
+        run: |
+          python -u automatic-scanner-v228.py finalize
+
+      - name: Finalize Continuous Foundation
+        run: |
+          python -u continuous-scanner-v229.py finalize
+
+      - name: Finalize Recovery Foundation
+        run: |
+          python inherited_runner_v2292.py \
+            "Finalize Recovery Scanner V2.2.9.1"
+
+      - name: Finalize Smart Recovery V2.2.9.2
+        run: |
+          python - <<'PY'
+          import os
+          import json
+          import math
+          import hashlib
+          from pathlib import Path
+          from collections import Counter
+          from datetime import datetime, timezone
+          import short_recovery_v2292 as policy
+
+          VERSION = (
+              "SMART-CONTINUOUS-SCANNER-V2.2.9.2"
+          )
+
+          def load(name):
+              return json.loads(
+                  Path(name).read_text()
+              )
+
+          def save(name, data):
+
+              Path(name).write_text(
+                  json.dumps(
+                      data,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False
+                  )
+              )
+
+          def digest(name):
+
+              return hashlib.sha256(
+                  Path(name).read_bytes()
+              ).hexdigest()
+
+          old = load(
+              "continuous-report-v2291.json"
+          )
+
+          compact = load(
+              "continuous-compact-v2291.json"
+          )
+
+          integration = load(
+              "short-integration-report-v227.json"
+          )
+
+          patch = load(
+              "short-recovery-patch-v2292.json"
+          )
+
+          regression = load(
+              "short-recovery-regression-v2292.json"
+          )
+
+          memory = load(
+              "market-discovery-memory-v226.json"
+          )
+
+          source = old["summary"]
+
+          assert source["test_passed"]
+          assert source["missing_is_not_zero"]
+          assert source["previous_versions_preserved"]
+          assert source["inherited_files_unchanged"]
+          assert source["original_memory_preserved"]
+          assert source["checkpoint_validated"]
+          assert source["final_verified_matches"] == 0
+          assert regression["test_passed"]
+
+          assert patch["original_sha256"] == digest(
+              "short-integration-original-v2292.py"
+          )
+
+          assert patch["patched_sha256"] == digest(
+              "short-integration-v227.py"
+          )
+
+          assert len(memory["results"]) >= 1402
+
+          rows = integration["results"]
+
+          assert len(rows) == source[
+              "discovered_candidates"
+          ]
+
+          assert len({
+              row["symbol"] for row in rows
+          }) == len(rows)
+
+          received = 0
+          pending = []
+          categories = Counter()
+          details = {}
+          systemic = False
+
+          for row in rows:
+
+              evidence = row["short_evidence"]
+
+              kind = evidence.get(
+                  "recovery_category",
+                  policy.category(evidence)
+              )
+
+              categories[kind] += 1
+
+              if kind == "SOURCE_STOPPED":
+                  systemic = True
+
+              assert row["final_verified"] is False
+
+              assert not row.get(
+                  "market_cap_independently_verified"
+              )
+
+              assert not row.get(
+                  "short_data_independently_verified"
+              )
+
+              value = row.get(
+                  "short_shares_available"
+              )
+
+              if value is None:
+
+                  assert not row[
+                      "short_range_candidate"
+                  ]
+
+                  assert not row[
+                      "preliminary_combined_candidate"
+                  ]
+
+                  pending.append({
+                      "symbol": row["symbol"],
+                      "exchange": row["exchange"],
+                      "http_status":
+                          evidence.get("http_status"),
+                      "short_status":
+                          row["short_status"],
+                      "recovery_category": kind,
+                      "retry_count":
+                          evidence.get("retry_count", 0),
+                      "error": evidence.get("error"),
+                      "next_action":
+                          "RECHECK_NEXT_ELIGIBLE_CYCLE",
+                      "short_shares_available": None,
+                      "final_verified": False
+                  })
+
+              else:
+
+                  assert isinstance(value, int)
+                  assert not isinstance(value, bool)
+                  assert value >= 0
+
+                  received += 1
+
+              if row["preliminary_combined_candidate"]:
+
+                  assert row["market_cap_candidate"]
+                  assert row["short_range_candidate"]
+
+                  for key in (
+                      "market_cap",
+                      "calculated_market_cap"
+                  ):
+
+                      cap = row[key]
+
+                      assert isinstance(cap, (int, float))
+                      assert not isinstance(cap, bool)
+                      assert math.isfinite(cap)
+                      assert 0 < cap < 5000000
+
+                  assert isinstance(value, int)
+                  assert not isinstance(value, bool)
+                  assert 0 <= value <= 10000
+
+                  assert row["short_status"] == (
+                      "RECENT_IB_CANDIDATE"
+                  )
+
+              details[row["symbol"]] = {
+                  "http_status":
+                      evidence.get("http_status"),
+                  "recovery_category": kind,
+                  "retry_count":
+                      evidence.get("retry_count", 0),
+                  "recovery_attempts":
+                      evidence.get("recovery_attempts", [])
+              }
+
+          assert received + len(pending) == len(rows)
+
+          assert received == source[
+              "short_values_received"
+          ]
+
+          assert len(pending) == source[
+              "missing_short_values"
+          ]
+
+          audit_path = Path(
+              "short-recovery-attempts-v2292.jsonl"
+          )
+
+          attempts = []
+
+          if audit_path.exists():
+
+              attempts = [
+                  json.loads(line)
+                  for line in audit_path.read_text().splitlines()
+                  if line.strip()
+              ]
+
+          for attempt in attempts:
+
+              if attempt.get("local_path"):
+
+                  assert digest(
+                      attempt["local_path"]
+                  ) == attempt["document_sha256"]
+
+          systemic_count = 0
+
+          for row in rows:
+
+              kind = details[
+                  row["symbol"]
+              ]["recovery_category"]
+
+              if kind == "VALID_DATA":
+                  systemic_count = 0
+
+              elif kind in (
+                  "TEMPORARY_HTTP_ERROR",
+                  "TEMPORARY_CONNECTION_ERROR",
+                  "SOURCE_OR_INTERFACE_ERROR"
+              ):
+                  systemic_count += 1
+
+              if systemic_count >= (
+                  policy.MAX_SYSTEMIC_FAILURES
+              ):
+                  systemic = True
+
+          restricted = (
+              source["short_source_access_restricted"]
+              or any(
+                  item["category"] == "ACCESS_RESTRICTED"
+                  for item in attempts
+              )
+          )
+
+          status = policy.cycle_status(
+              source["controls_passed"],
+              restricted,
+              systemic,
+              len(rows),
+              received
+          )
+
+          market_healthy = (
+              not source[
+                  "discovery_source_access_restricted"
+              ]
+              and not source[
+                  "discovery_stopped_for_repeated_failures"
+              ]
+              and not old.get(
+                  "recheck_summary", {}
+              ).get("source_access_restricted", False)
+              and not old.get(
+                  "recheck_summary", {}
+              ).get("stopped_for_repeated_errors", False)
+          )
+
+          progress = source[
+              "discovery_progress_confirmed"
+          ]
+
+          if not market_healthy or not progress:
+
+              status = "FAILED_SOURCE_REVIEW"
+
+          tests = (
+              patch["new_self_tests_passed"]
+              + regression["new_regression_tests_passed"]
+          )
+
+          summary = {
+              **source,
+              "version": VERSION,
+              "checked_at":
+                  datetime.now(timezone.utc).isoformat(),
+              "cycle_status": status,
+              "software_validation_passed": True,
+              "short_source_healthy": (
+                  source["controls_passed"]
+                  and not restricted
+                  and not systemic
+                  and (not rows or received > 0)
+              ),
+              "market_source_healthy": market_healthy,
+              "short_data_complete":
+                  received == len(rows),
+              "short_data_coverage_pct": (
+                  round(received / len(rows) * 100, 2)
+                  if rows else None
+              ),
+              "short_recovery_categories":
+                  dict(categories),
+              "short_http_attempts": len(attempts),
+              "short_retry_attempts": sum(
+                  item["attempt"] > 1
+                  for item in attempts
+              ),
+              "pending_short_rechecks": len(pending),
+              "systemic_short_failure": systemic,
+              "short_source_access_restricted":
+                  restricted,
+              "inherited_self_tests_passed":
+                  source["cumulative_self_tests_passed"],
+              "new_self_tests_passed": tests,
+              "cumulative_self_tests_passed":
+                  source["cumulative_self_tests_passed"]
+                  + tests,
+              "automatic_schedule_enabled": False,
+              "planned_schedule_minutes": 30,
+              "operational_cycle_passed": status in (
+                  "COMPLETE",
+                  "PARTIAL_RETRY_REQUIRED"
+              ),
+              "complete_cycle_passed": (
+                  status == "COMPLETE"
+              ),
+              "market_cap_independently_verified":
+                  False,
+              "capital_reconciliation_completed":
+                  False,
+              "final_verified_matches": 0
+          }
+
+          for row in compact["results"]:
+
+              row.update(
+                  details[row["symbol"]]
+              )
+
+          for row in compact["preliminary_matches"]:
+
+              row.update(
+                  details[row["symbol"]]
+              )
+
+          save(
+              "continuous-diagnostic-v2292.json",
+              summary
+          )
+
+          save(
+              "short-pending-rechecks-v2292.json",
+              {
+                  "version": VERSION,
+                  "pending_symbols": pending,
+                  "missing_is_not_zero": True
+              }
+          )
+
+          save(
+              "continuous-compact-v2292.json",
+              {
+                  **compact,
+                  "summary": summary,
+                  "pending_short_rechecks": pending
+              }
+          )
+
+          save(
+              "continuous-report-v2292.json",
+              {
+                  **old,
+                  "version": VERSION,
+                  "summary": summary,
+                  "short_recovery_details": details,
+                  "short_attempts": attempts,
+                  "pending_short_rechecks": pending,
+                  "integration_report": integration,
+                  "short_recovery_patch": patch,
+                  "short_recovery_regression": regression
+              }
+          )
+
+          save(
+              "continuous-memory-v2292.json",
+              {
+                  "version": VERSION,
+                  "discovery_memory": memory,
+                  "pending_short_rechecks": pending,
+                  "summary": summary,
+                  "missing_is_not_zero": True,
+                  "final_verified_matches": 0
+              }
+          )
+
+          print(json.dumps(summary, indent=2))
+
+          print("CYCLE STATUS:", status)
+          PY
+
+      - name: Show Smart Recovery Results
+        run: |
+          cat continuous-compact-v2292.json
+
+      - name: Upload Continuous Scanner Memory
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuous-scanner-memory-v2292
+          path: continuous-memory-v2292.json
+          retention-days: 90
+
+      - name: Upload Compact Recovery Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuous-scanner-compact-v2292
+          path: |
+            continuous-compact-v2292.json
+            continuous-diagnostic-v2292.json
+            short-pending-rechecks-v2292.json
+            short-recovery-patch-v2292.json
+            short-recovery-regression-v2292.json
+            short-recovery-attempts-v2292.jsonl
+            recovery-discovery-v2291.json
+            market-discovery-diagnostic-v226.json
+          retention-days: 90
+
+      - name: Upload Full Recovery Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuous-scanner-report-v2292
+          path: |
+            continuous-*.json
+            short-*.json
+            short-recovery-attempts-v2292.jsonl
+            short_recovery_v2292.py
+            inherited_runner_v2292.py
+            short-integration-original-v2292.py
+            short-integration-v227.py
+            recovery-*.json
+            recovery_policy_v2291.py
+            validate_memory_v2291.py
+            market-discovery-original-v2291.py
+            market-discovery-v2261.py
+            market-discovery-*-v226.json
+            market-discovery-sources-v226/
+            automatic-scanner-v228.py
+            automatic-*-v228.json
+            continuous-scanner-v229.py
+            integration-sources-v227/
+            inherited-v226/
+            original-memory/
+          retention-days: 90
+
+      - name: Validate Smart Recovery V2.2.9.2
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "continuous-diagnostic-v2292.json",
+              encoding="utf-8"
+          ) as file:
+
+              summary = json.load(file)
+
+          assert summary["test_passed"]
+          assert summary["software_validation_passed"]
+          assert summary["missing_is_not_zero"]
+          assert summary["previous_versions_preserved"]
+          assert summary["inherited_files_unchanged"]
+          assert summary["original_memory_preserved"]
+          assert summary["checkpoint_validated"]
+
+          assert summary["final_verified_matches"] == 0
+
+          assert summary["new_self_tests_passed"] >= 49
+
+          assert summary["discovery_progress_confirmed"]
+
+          assert not summary["automatic_schedule_enabled"]
+
+          assert summary["operational_cycle_passed"], (
+              "Source health requires review. "
+              "Validated discovery memory preserved."
+          )
+
+          if summary["cycle_status"] == "COMPLETE":
+
+              assert summary["short_data_complete"]
+              assert summary["pending_short_rechecks"] == 0
+
+              print(
+                  "V2.2.9.2 COMPLETE CYCLE PASSED"
+              )
+
+          elif summary["cycle_status"] == (
+              "PARTIAL_RETRY_REQUIRED"
+          ):
+
+              assert not summary["short_data_complete"]
+              assert summary["pending_short_rechecks"] > 0
+
+              print(
+                  "WARNING: PARTIAL CYCLE PASSED. "
+                  "Missing symbols require recheck."
+              )
+
+          else:
+
+              raise AssertionError(
+                  "Unexpected cycle status"
+              )
+
+          PY
