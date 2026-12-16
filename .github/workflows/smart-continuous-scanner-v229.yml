@@ -1,0 +1,952 @@
+name: Abu Hisham Smart Continuous Scanner V2.2.9
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: "New symbols per scan"
+        required: true
+        default: "100"
+        type: string
+      retry_limit:
+        description: "Missing data retries"
+        required: true
+        default: "20"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-continuous-v229
+  cancel-in-progress: false
+
+jobs:
+  continuous-scanner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install requests==2.32.5
+          pip install beautifulsoup4==4.13.4
+          pip install PyYAML==6.0.2
+          pip install yfinance pandas-market-calendars
+
+      - name: Restore discovery foundation
+        uses: actions/download-artifact@v4
+        with:
+          name: market-discovery-v225-report
+          path: inherited-v225
+          github-token: ${{ github.token }}
+          run-id: "49741498285"
+
+      - name: Restore tested discovery engine
+        uses: actions/download-artifact@v4
+        with:
+          name: market-discovery-v2261-report
+          path: foundation-v2261
+          github-token: ${{ github.token }}
+          run-id: "49744349501"
+
+      - name: Restore tested short parser
+        uses: actions/download-artifact@v4
+        with:
+          name: short-intelligence-v221-report
+          path: inherited-short
+          github-token: ${{ github.token }}
+          run-id: "49642885350"
+
+      - name: Restore latest continuous memory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p inherited-v226
+          mkdir -p original-memory
+
+          RUN_ID=$(gh run list \
+            --workflow smart-continuous-scanner-v229.yml \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId // empty')
+
+          if [ -n "$RUN_ID" ]; then
+
+            gh run download "$RUN_ID" \
+              --name continuous-discovery-memory-v229 \
+              --dir inherited-v226
+
+            echo "MEMORY_SOURCE=V229" >> "$GITHUB_ENV"
+
+          else
+
+            RUN_ID=$(gh run list \
+              --workflow smart-automatic-scanner-v228.yml \
+              --status success \
+              --limit 1 \
+              --json databaseId \
+              --jq '.[0].databaseId // empty')
+
+            test -n "$RUN_ID"
+
+            gh run download "$RUN_ID" \
+              --name automatic-discovery-memory-v228 \
+              --dir inherited-v226
+
+            echo "MEMORY_SOURCE=V228" >> "$GITHUB_ENV"
+
+          fi
+
+          cp inherited-v226/market-discovery-memory-v226.json \
+             original-memory/market-discovery-memory-v226.json
+
+          echo "MEMORY_RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
+          echo "FOUNDATION_RUN_ID=49741498285" >> "$GITHUB_ENV"
+
+          echo "MEMORY RESTORED FROM RUN $RUN_ID"
+
+      - name: Prepare previous tested engines
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python - <<'PY'
+          import ast
+          import yaml
+          import shutil
+          import hashlib
+          import subprocess
+          from pathlib import Path
+
+          source = Path(
+              "foundation-v2261/market-discovery-v2261.py"
+          )
+
+          assert source.is_file()
+
+          shutil.copy2(
+              source,
+              "market-discovery-v2261.py"
+          )
+
+          builders = [
+              (
+                  ".github/workflows/short-integration-v227.yml",
+                  "Build integration engine"
+              ),
+              (
+                  ".github/workflows/smart-automatic-scanner-v228.yml",
+                  "Build Automatic Scanner V2.2.8"
+              )
+          ]
+
+          for filename, step_name in builders:
+
+              path = Path(filename)
+
+              before = hashlib.sha256(
+                  path.read_bytes()
+              ).hexdigest()
+
+              config = yaml.load(
+                  path.read_text(encoding="utf-8"),
+                  Loader=yaml.BaseLoader
+              )
+
+              commands = [
+                  step["run"]
+                  for job in config["jobs"].values()
+                  for step in job.get("steps", [])
+                  if step.get("name") == step_name
+              ]
+
+              assert len(commands) == 1
+
+              subprocess.run(
+                  ["bash", "-e", "-c", commands[0]],
+                  check=True
+              )
+
+              assert before == hashlib.sha256(
+                  path.read_bytes()
+              ).hexdigest()
+
+          for filename in (
+              "market-discovery-v2261.py",
+              "short-integration-v227.py",
+              "automatic-scanner-v228.py"
+          ):
+
+              code = Path(filename).read_text(
+                  encoding="utf-8"
+              )
+
+              ast.parse(code)
+              compile(code, filename, "exec")
+
+              print("ENGINE READY:", filename)
+
+          print("PREVIOUS ENGINES PRESERVED")
+          PY
+
+      - name: Build Continuous Scanner V2.2.9
+        run: |
+          cat > continuous-scanner-v229.py <<'PY'
+          import sys
+          import json
+          import math
+          import time
+          import hashlib
+          import importlib.util
+          from pathlib import Path
+          from datetime import datetime, timezone
+
+          VERSION = "SMART-CONTINUOUS-SCANNER-V2.2.9"
+
+          MAX_CAP = 5_000_000
+          MIN_SHORT = 0
+          MAX_SHORT = 10_000
+
+          MAX_RECHECK = 20
+          RECHECK_AGE = 86400
+          REQUEST_DELAY = 2
+
+          MEMORY = Path(
+              "inherited-v226/"
+              "market-discovery-memory-v226.json"
+          )
+
+          ORIGINAL = Path(
+              "original-memory/"
+              "market-discovery-memory-v226.json"
+          )
+
+          def now():
+              return datetime.now(timezone.utc)
+
+          def load(path):
+              return json.loads(
+                  Path(path).read_text(encoding="utf-8")
+              )
+
+          def save(path, data):
+              Path(path).write_text(
+                  json.dumps(
+                      data,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False,
+                      default=str
+                  ),
+                  encoding="utf-8"
+              )
+
+          def digest(path):
+              return hashlib.sha256(
+                  Path(path).read_bytes()
+              ).hexdigest()
+
+          def valid_number(value):
+              return (
+                  isinstance(value, (int, float))
+                  and not isinstance(value, bool)
+                  and math.isfinite(value)
+              )
+
+          def valid_cap(value):
+              return (
+                  valid_number(value)
+                  and 0 < value < MAX_CAP
+              )
+
+          def valid_short(value):
+              return (
+                  isinstance(value, int)
+                  and not isinstance(value, bool)
+                  and MIN_SHORT <= value <= MAX_SHORT
+              )
+
+          def age(value, reference=None):
+
+              if not value:
+                  return float("inf")
+
+              try:
+                  stamp = datetime.fromisoformat(
+                      str(value).replace("Z", "+00:00")
+                  )
+
+                  if stamp.tzinfo is None:
+                      return float("inf")
+
+                  return (
+                      (reference or now()) - stamp
+                  ).total_seconds()
+
+              except (TypeError, ValueError):
+                  return float("inf")
+
+          def recheck_required(row, reference=None):
+
+              if row.get("directory_excluded"):
+                  return False
+
+              if row.get("provider_cap_candidate"):
+                  return False
+
+              cap = row.get("market_cap")
+
+              if not valid_number(cap):
+                  return False
+
+              if cap < MAX_CAP:
+                  return False
+
+              stamp = (
+                  row.get("last_continuous_recheck_at")
+                  or row.get("retrieved_at")
+              )
+
+              return age(
+                  stamp,
+                  reference
+              ) >= RECHECK_AGE
+
+          def build_queue(results):
+
+              eligible = [
+                  (symbol, row)
+                  for symbol, row in results.items()
+                  if recheck_required(row)
+              ]
+
+              eligible.sort(
+                  key=lambda item: (
+                      -age(
+                          item[1].get(
+                              "last_continuous_recheck_at"
+                          )
+                          or item[1].get("retrieved_at")
+                      ),
+                      item[0]
+                  )
+              )
+
+              return eligible[:MAX_RECHECK]
+
+          def run_tests():
+
+              old = {
+                  "market_cap": 6_000_000,
+                  "retrieved_at": "2020-01-01T00:00:00+00:00",
+                  "provider_cap_candidate": False,
+                  "directory_excluded": False,
+              }
+
+              checks = [
+                  valid_cap(1),
+                  valid_cap(4999999),
+                  not valid_cap(5000000),
+                  not valid_cap(0),
+                  not valid_cap(None),
+                  not valid_cap(True),
+                  not valid_cap(float("nan")),
+                  not valid_cap(float("inf")),
+                  valid_short(0),
+                  valid_short(10000),
+                  not valid_short(10001),
+                  not valid_short(-1),
+                  not valid_short(None),
+                  not valid_short(False),
+                  not valid_short("0"),
+                  recheck_required(old),
+                  recheck_required({
+                      **old,
+                      "market_cap": 5000000
+                  }),
+                  not recheck_required({
+                      **old,
+                      "market_cap": 4999999
+                  }),
+                  not recheck_required({
+                      **old,
+                      "market_cap": None
+                  }),
+                  not recheck_required({
+                      **old,
+                      "directory_excluded": True
+                  }),
+                  not recheck_required({
+                      **old,
+                      "provider_cap_candidate": True
+                  }),
+                  not recheck_required({
+                      **old,
+                      "last_continuous_recheck_at":
+                          now().isoformat()
+                  }),
+                  len(build_queue({
+                      str(i): dict(old)
+                      for i in range(50)
+                  })) == MAX_RECHECK,
+                  len(build_queue({})) == 0,
+                  age(None) == float("inf"),
+                  age("invalid") == float("inf"),
+                  age("2020-01-01") == float("inf"),
+                  age(now().isoformat()) < 5,
+                  not recheck_required({
+                      **old,
+                      "market_cap": True
+                  }),
+                  not recheck_required({
+                      **old,
+                      "market_cap": float("nan")
+                  }),
+              ]
+
+              for index, passed in enumerate(checks, 1):
+
+                  assert passed, (
+                      f"V229 self-test {index} failed"
+                  )
+
+                  print(f"PASS V229-{index:02d}")
+
+              return len(checks)
+
+          def load_engine():
+
+              spec = importlib.util.spec_from_file_location(
+                  "discovery_engine",
+                  "market-discovery-v2261.py"
+              )
+
+              engine = importlib.util.module_from_spec(spec)
+
+              spec.loader.exec_module(engine)
+
+              assert callable(engine.load_foundation)
+              assert callable(engine.fetch_market)
+
+              return engine
+
+          def prepare():
+
+              tests = run_tests()
+
+              memory = load(MEMORY)
+
+              assert memory["missing_is_not_zero"]
+              assert memory["final_verified_matches"] == 0
+
+              assert memory["version"] == (
+                  "SMART-MARKET-DISCOVERY-V2.2.6.1"
+              )
+
+              assert digest(MEMORY) == digest(ORIGINAL)
+
+              original_hash = digest(ORIGINAL)
+
+              results = memory["results"]
+
+              previous_count = len(results)
+
+              assert previous_count >= 1302
+
+              for row in results.values():
+                  assert row["final_verified"] is False
+
+              queue = build_queue(results)
+
+              engine = load_engine()
+              foundation = engine.load_foundation()
+
+              reviewed = []
+              recovered = []
+              errors = []
+
+              restricted = False
+              consecutive_errors = 0
+
+              for symbol, previous in queue:
+
+                  try:
+
+                      directory = {
+                          key: previous[key]
+                          for key in (
+                              "symbol",
+                              "provider_symbol",
+                              "directory_exchange",
+                              "security_name",
+                              "directory_source"
+                          )
+                      }
+
+                      directory["equity_type_verified"] = False
+
+                      updated = engine.fetch_market(
+                          foundation,
+                          directory,
+                          previous,
+                          "RECHECK"
+                      )
+
+                      assert updated["symbol"] == symbol
+
+                      status = updated.get(
+                          "source_status"
+                      )
+
+                      if status == "ACCESS_RESTRICTED":
+
+                          restricted = True
+
+                          errors.append({
+                              "symbol": symbol,
+                              "status": status
+                          })
+
+                          break
+
+                      if (
+                          status != "PROVIDER_RESPONSE_RECEIVED"
+                          or not valid_number(
+                              updated.get("market_cap")
+                          )
+                          or updated.get("market_cap") <= 0
+                      ):
+
+                          raise ValueError(
+                              str(status)
+                          )
+
+                      updated[
+                          "last_continuous_recheck_at"
+                      ] = now().isoformat()
+
+                      updated["final_verified"] = False
+
+                      updated[
+                          "market_cap_independently_verified"
+                      ] = False
+
+                      updated["short_shares_available"] = None
+                      updated["borrow_fee_pct"] = None
+                      updated["short_status"] = "NOT_CHECKED"
+
+                      results[symbol] = updated
+
+                      reviewed.append({
+                          "symbol": symbol,
+                          "previous_market_cap":
+                              previous.get("market_cap"),
+                          "current_market_cap":
+                              updated.get("market_cap"),
+                          "provider_cap_candidate":
+                              updated.get(
+                                  "provider_cap_candidate"
+                              )
+                      })
+
+                      if (
+                          updated.get(
+                              "provider_cap_candidate"
+                          ) is True
+                          and valid_cap(
+                              updated.get("market_cap")
+                          )
+                          and valid_cap(
+                              updated.get(
+                                  "calculated_market_cap"
+                              )
+                          )
+                      ):
+
+                          recovered.append(symbol)
+
+                      consecutive_errors = 0
+
+                      print(
+                          "RECHECK",
+                          symbol,
+                          previous.get("market_cap"),
+                          "->",
+                          updated.get("market_cap"),
+                          "CANDIDATE:",
+                          updated.get(
+                              "provider_cap_candidate"
+                          )
+                      )
+
+                  except Exception as exc:
+
+                      results[symbol] = {
+                          **previous,
+                          "last_continuous_recheck_at":
+                              now().isoformat(),
+                          "last_continuous_recheck_error":
+                              str(exc)
+                      }
+
+                      errors.append({
+                          "symbol": symbol,
+                          "error": str(exc)
+                      })
+
+                      consecutive_errors += 1
+
+                      print("RECHECK ERROR", symbol, exc)
+
+                      if consecutive_errors >= 5:
+                          break
+
+                  time.sleep(REQUEST_DELAY)
+
+              assert len(results) == previous_count
+              assert digest(ORIGINAL) == original_hash
+
+              historical = set(
+                  memory.get(
+                      "historical_candidate_symbols",
+                      []
+                  )
+              )
+
+              historical.update(recovered)
+
+              memory[
+                  "historical_candidate_symbols"
+              ] = sorted(historical)
+
+              memory["updated_at"] = now().isoformat()
+
+              save(MEMORY, memory)
+
+              report = {
+                  "version": VERSION,
+                  "checked_at": now().isoformat(),
+                  "new_self_tests_passed": tests,
+                  "original_memory_sha256": original_hash,
+                  "previous_memory_symbols": previous_count,
+                  "recheck_interval_hours": 24,
+                  "recheck_limit": MAX_RECHECK,
+                  "recheck_queue_size": len(queue),
+                  "rechecked_symbols": len(reviewed),
+                  "recovered_candidate_symbols": recovered,
+                  "recheck_results": reviewed,
+                  "recheck_errors": errors,
+                  "source_access_restricted": restricted,
+                  "stopped_for_repeated_errors":
+                      consecutive_errors >= 5,
+                  "original_memory_preserved": True,
+                  "missing_is_not_zero": True,
+                  "final_verified_matches": 0
+              }
+
+              save(
+                  "continuous-recheck-v229.json",
+                  report
+              )
+
+              print(json.dumps(report, indent=2))
+
+              assert not restricted, (
+                  "Market source access restricted"
+              )
+
+              assert consecutive_errors < 5, (
+                  "Repeated source errors"
+              )
+
+              print("V229 RECHECK STAGE PASSED")
+
+          def finalize():
+
+              recheck = load(
+                  "continuous-recheck-v229.json"
+              )
+
+              automatic = load(
+                  "automatic-report-v228.json"
+              )
+
+              compact = load(
+                  "automatic-compact-v228.json"
+              )
+
+              source = automatic["summary"]
+
+              assert source["test_passed"]
+              assert source["missing_is_not_zero"]
+              assert source["inherited_files_unchanged"]
+              assert source["previous_versions_preserved"]
+              assert source["final_verified_matches"] == 0
+
+              assert digest(ORIGINAL) == recheck[
+                  "original_memory_sha256"
+              ]
+
+              assert len(automatic["results"]) == source[
+                  "discovered_candidates"
+              ]
+
+              for row in automatic["results"]:
+
+                  assert row["final_verified"] is False
+
+                  if row.get(
+                      "short_shares_available"
+                  ) is None:
+
+                      assert not row.get(
+                          "preliminary_combined_candidate"
+                      )
+
+              for row in automatic["preliminary_matches"]:
+
+                  assert valid_cap(row["market_cap"])
+
+                  assert valid_cap(
+                      row["calculated_market_cap"]
+                  )
+
+                  assert valid_short(
+                      row["short_shares_available"]
+                  )
+
+                  assert row["short_status"] == (
+                      "RECENT_IB_CANDIDATE"
+                  )
+
+              summary = {
+                  **source,
+                  "version": VERSION,
+                  "checked_at": now().isoformat(),
+                  "scheduled_interval_minutes": 30,
+                  "original_memory_preserved": True,
+                  "above_cap_recheck_limit": MAX_RECHECK,
+                  "above_cap_recheck_interval_hours": 24,
+                  "above_cap_rechecked_symbols":
+                      recheck["rechecked_symbols"],
+                  "recovered_candidate_symbols":
+                      recheck["recovered_candidate_symbols"],
+                  "above_cap_recheck_errors":
+                      len(recheck["recheck_errors"]),
+                  "inherited_self_tests_passed":
+                      source["cumulative_self_tests_passed"],
+                  "new_self_tests_passed":
+                      recheck["new_self_tests_passed"],
+                  "cumulative_self_tests_passed": (
+                      source["cumulative_self_tests_passed"]
+                      + recheck["new_self_tests_passed"]
+                  ),
+                  "final_verified_matches": 0,
+              }
+
+              summary["continuous_cycle_passed"] = (
+                  source["automatic_cycle_passed"]
+                  and not recheck[
+                      "source_access_restricted"
+                  ]
+                  and not recheck[
+                      "stopped_for_repeated_errors"
+                  ]
+              )
+
+              save(
+                  "continuous-diagnostic-v229.json",
+                  summary
+              )
+
+              save(
+                  "continuous-compact-v229.json",
+                  {
+                      **compact,
+                      "summary": summary,
+                      "recheck_summary": recheck
+                  }
+              )
+
+              save(
+                  "continuous-report-v229.json",
+                  {
+                      **automatic,
+                      "version": VERSION,
+                      "summary": summary,
+                      "recheck_review": recheck
+                  }
+              )
+
+              save(
+                  "continuous-memory-v229.json",
+                  {
+                      "version": VERSION,
+                      "updated_at": now().isoformat(),
+                      "missing_is_not_zero": True,
+                      "final_verified_matches": 0,
+                      "discovery_memory": load(
+                          "market-discovery-memory-v226.json"
+                      ),
+                      "summary": summary
+                  }
+              )
+
+              print(json.dumps(summary, indent=2))
+
+              print("V2.2.9 SOFTWARE TESTS PASSED")
+
+          if __name__ == "__main__":
+
+              commands = {
+                  "prepare": prepare,
+                  "finalize": finalize
+              }
+
+              assert len(sys.argv) == 2
+              assert sys.argv[1] in commands
+
+              commands[sys.argv[1]]()
+          PY
+
+      - name: Run Continuous Recheck V2.2.9
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -u continuous-scanner-v229.py prepare
+
+      - name: Run Automatic Preflight
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -u automatic-scanner-v228.py preflight
+
+      - name: Run Continuous Market Discovery
+        env:
+          BATCH_SIZE: ${{ inputs.batch_size || '100' }}
+          RETRY_LIMIT: ${{ inputs.retry_limit || '20' }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -u market-discovery-v2261.py
+
+      - name: Preserve Discovery Checkpoint
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuous-discovery-checkpoint-v229
+          path: |
+            market-discovery-memory-v226.json
+            market-discovery-diagnostic-v226.json
+            market-discovery-compact-v226.json
+          retention-days: 90
+
+      - name: Prepare Short Integration
+        run: |
+          python -u automatic-scanner-v228.py prepare
+
+      - name: Run Continuous Short Integration
+        env:
+          DISCOVERY_RUN_ID: ${{ github.run_id }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -u short-integration-v227.py
+
+      - name: Finalize Automatic Foundation
+        run: |
+          python -u automatic-scanner-v228.py finalize
+
+      - name: Finalize Continuous Scanner V2.2.9
+        run: |
+          python -u continuous-scanner-v229.py finalize
+
+      - name: Show Continuous Scanner Results
+        run: |
+          cat continuous-compact-v229.json
+
+      - name: Upload Continuous Discovery Memory
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuous-discovery-memory-v229
+          path: market-discovery-memory-v226.json
+          retention-days: 90
+
+      - name: Upload Continuous Scanner Memory
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuous-scanner-memory-v229
+          path: continuous-memory-v229.json
+          retention-days: 90
+
+      - name: Upload Compact Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuous-scanner-compact-v229
+          path: |
+            continuous-compact-v229.json
+            continuous-diagnostic-v229.json
+            continuous-recheck-v229.json
+          retention-days: 90
+
+      - name: Upload Full Continuous Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuous-scanner-report-v229
+          path: |
+            continuous-scanner-v229.py
+            continuous-*-v229.json
+            automatic-scanner-v228.py
+            automatic-*-v228.json
+            market-discovery-v2261.py
+            market-discovery-*-v226.json
+            market-discovery-sources-v226/
+            short-integration-v227.py
+            short-integration-*-v227.json
+            integration-sources-v227/
+            inherited-v226/
+            original-memory/
+          retention-days: 90
+
+      - name: Validate Continuous Scanner V2.2.9
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "continuous-diagnostic-v229.json",
+              encoding="utf-8"
+          ) as file:
+              summary = json.load(file)
+
+          assert summary["test_passed"]
+          assert summary["missing_is_not_zero"]
+          assert summary["inherited_files_unchanged"]
+          assert summary["previous_versions_preserved"]
+          assert summary["original_memory_preserved"]
+          assert summary["final_verified_matches"] == 0
+          assert summary["new_self_tests_passed"] == 30
+
+          assert summary["continuous_cycle_passed"], (
+              "Continuous cycle requires review. "
+              "Diagnostic reports have been preserved."
+          )
+
+          print(
+              "V2.2.9 CONTINUOUS SCANNER VALIDATION PASSED"
+          )
+          PY
