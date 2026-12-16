@@ -1,0 +1,70 @@
+name: Abu Hisham V2.2.9.3 Smart Scheduler
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,37 * * * *'
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: abu-hisham-scheduler-v2293
+  cancel-in-progress: false
+
+jobs:
+  schedule-scanner:
+    if: github.event_name == 'workflow_dispatch' || github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TARGET_WORKFLOW: smart-continuous-scanner-v2292.yml
+      TARGET_BRANCH: main
+
+    steps:
+      - name: Check scanner and launch next cycle
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          api="repos/$GH_REPO/actions/workflows/$TARGET_WORKFLOW"
+
+          state=$(gh api "$api" --jq '.state')
+
+          if [[ "$state" != "active" ]]; then
+            echo "::error::V2.2.9.2 workflow is not active."
+            exit 1
+          fi
+
+          for status in queued in_progress requested waiting pending; do
+            count=$(gh api --method GET "$api/runs" \
+              -f status="$status" -f per_page=1 \
+              --jq '.total_count')
+
+            if [[ "$count" -gt 0 ]]; then
+              echo "SKIPPED: scanner already active ($status)."
+              exit 0
+            fi
+          done
+
+          last=$(gh api --method GET "$api/runs" \
+            -f branch="$TARGET_BRANCH" -f per_page=1 \
+            --jq '.workflow_runs[0].conclusion // "unknown"')
+
+          if [[ "$last" != "success" ]]; then
+            echo "::error::Last V2.2.9.2 cycle needs review ($last)."
+            exit 1
+          fi
+
+          gh workflow run "$TARGET_WORKFLOW" \
+            --repo "$GH_REPO" \
+            --ref "$TARGET_BRANCH" \
+            -f batch_size=100 \
+            -f retry_limit=20
+
+          echo "V2.2.9.3 DISPATCH ACCEPTED"
+          echo "Check V2.2.9.2 for actual scanner results."
