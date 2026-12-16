@@ -1,0 +1,581 @@
+name: Abu Hisham Smart Market Discovery V2.2.6.1
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: "New symbols per scan"
+        required: true
+        default: "100"
+
+      retry_limit:
+        description: "Maximum missing-data retries"
+        required: true
+        default: "20"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-market-discovery-v2261
+  cancel-in-progress: false
+
+jobs:
+  smart-discovery-v2261:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install requests==2.32.5 yfinance PyYAML==6.0.2
+
+      - name: Restore successful V2.2.5 foundation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN_ID="49741498285"
+
+          gh run download "$RUN_ID" \
+            --name market-discovery-v225-report \
+            --dir inherited-v225
+
+          echo "FOUNDATION_RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
+
+          test -f inherited-v225/market-discovery-memory-v225.json
+          test -f inherited-v225/market-discovery-v225.py
+
+      - name: Restore V2.2.6.1 memory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p inherited-v226
+
+          RUN_ID=$(gh run list \
+            --workflow market-discovery-v2261.yml \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId')
+
+          if [ -n "$RUN_ID" ] && [ "$RUN_ID" != "null" ]; then
+            gh run download "$RUN_ID" \
+              --name market-discovery-v2261-memory \
+              --dir inherited-v226
+          else
+            echo "First V2.2.6.1 run"
+            echo "Using successful V2.2.5 memory"
+          fi
+
+      - name: Recover original V2.2.6 engine
+        run: |
+          python - <<'PY'
+          import yaml
+          import subprocess
+          import hashlib
+
+          from pathlib import Path
+
+          workflow = Path(
+              ".github/workflows/market-discovery-v226.yml"
+          )
+
+          assert workflow.is_file(), (
+              "Original V2.2.6 workflow not found"
+          )
+
+          original_hash = hashlib.sha256(
+              workflow.read_bytes()
+          ).hexdigest()
+
+          data = yaml.load(
+              workflow.read_text(encoding="utf-8"),
+              Loader=yaml.BaseLoader
+          )
+
+          builders = []
+
+          for job in data["jobs"].values():
+              for step in job.get("steps", []):
+                  if step.get("name") == (
+                      "Build Smart Discovery Engine"
+                  ):
+                      builders.append(step["run"])
+
+          assert len(builders) == 1, (
+              "Expected exactly one original builder"
+          )
+
+          subprocess.run(
+              ["bash", "-e", "-c", builders[0]],
+              check=True
+          )
+
+          engine = Path("market-discovery-v226.py")
+
+          assert engine.is_file()
+
+          assert hashlib.sha256(
+              workflow.read_bytes()
+          ).hexdigest() == original_hash
+
+          print("Original V2.2.6 engine recovered")
+          print("Original workflow preserved")
+          PY
+
+      - name: Apply instrument classification fix
+        run: |
+          python - <<'PY'
+          import ast
+          import json
+          import hashlib
+
+          from pathlib import Path
+
+          original = Path("market-discovery-v226.py")
+
+          source = original.read_text(
+              encoding="utf-8"
+          )
+
+          original_hash = hashlib.sha256(
+              original.read_bytes()
+          ).hexdigest()
+
+          tree = ast.parse(source)
+
+          functions = [
+              node
+              for node in tree.body
+              if isinstance(node, ast.FunctionDef)
+              and node.name == "instrument_review"
+          ]
+
+          assert len(functions) == 1
+
+          function = functions[0]
+
+          targets = []
+
+          for node in ast.walk(function):
+              if not isinstance(node, ast.Call):
+                  continue
+
+              if not isinstance(
+                  node.func, ast.Attribute
+              ):
+                  continue
+
+              if node.func.attr != "search":
+                  continue
+
+              if len(node.args) < 2:
+                  continue
+
+              pattern = node.args[0]
+              argument = node.args[1]
+
+              if not isinstance(
+                  pattern, ast.Constant
+              ):
+                  continue
+
+              if not isinstance(pattern.value, str):
+                  continue
+
+              if (
+                  "limited partnership"
+                  not in pattern.value
+              ):
+                  continue
+
+              if (
+                  isinstance(argument, ast.Name)
+                  and argument.id == "description"
+              ):
+                  targets.append(argument)
+
+          assert len(targets) == 1, (
+              "Expected exactly one ownership "
+              "classification target"
+          )
+
+          target = targets[0]
+
+          lines = source.splitlines(
+              keepends=True
+          )
+
+          index = target.lineno - 1
+
+          line = lines[index]
+
+          start = target.col_offset
+          end = target.end_col_offset
+
+          assert line[start:end] == "description"
+
+          lines[index] = (
+              line[:start]
+              + "name"
+              + line[end:]
+          )
+
+          patched = "".join(lines)
+
+          old_version = (
+              'VERSION = '
+              '"SMART-MARKET-DISCOVERY-V2.2.6"'
+          )
+
+          new_version = (
+              'VERSION = '
+              '"SMART-MARKET-DISCOVERY-V2.2.6.1"'
+          )
+
+          assert patched.count(old_version) == 1
+
+          patched = patched.replace(
+              old_version,
+              new_version,
+              1
+          )
+
+          entry = (
+              'if __name__ == "__main__":'
+          )
+
+          assert patched.count(entry) == 1
+
+          regression_tests = '''
+          original_run_tests = run_tests
+
+          def run_tests():
+              original_count = original_run_tests()
+
+              cases = [
+                  (
+                      "ABC Limited Partnership - Units",
+                      False
+                  ),
+                  (
+                      "ABC Limited Liability Company - Units",
+                      False
+                  ),
+                  (
+                      "ABC - Units of Beneficial Interest",
+                      False
+                  ),
+                  (
+                      "ABC - Common Stock",
+                      False
+                  ),
+                  (
+                      "ABC - Ordinary Shares",
+                      False
+                  ),
+                  (
+                      "ABC - Warrants",
+                      True
+                  ),
+                  (
+                      "ABC - Preferred Stock",
+                      True
+                  ),
+                  (
+                      "ABC - Rights",
+                      True
+                  ),
+                  (
+                      "ABC - Units",
+                      True
+                  ),
+                  (
+                      "ABC - American Depositary Shares",
+                      False
+                  )
+              ]
+
+              for index, (name, expected) in enumerate(
+                  cases, 1
+              ):
+                  result = instrument_review({
+                      "security_name": name
+                  })
+
+                  assert result["excluded"] is expected, (
+                      f"Regression test {index} failed: "
+                      f"{name}"
+                  )
+
+                  print(
+                      f"PASS V2261-REGRESSION-{index:02d}",
+                      flush=True
+                  )
+
+              return original_count + len(cases)
+
+          '''
+
+          patched = patched.replace(
+              entry,
+              regression_tests + "\n" + entry,
+              1
+          )
+
+          compile(
+              patched,
+              "market-discovery-v2261.py",
+              "exec"
+          )
+
+          destination = Path(
+              "market-discovery-v2261.py"
+          )
+
+          destination.write_text(
+              patched,
+              encoding="utf-8"
+          )
+
+          assert hashlib.sha256(
+              original.read_bytes()
+          ).hexdigest() == original_hash
+
+          manifest = {
+              "version":
+                  "SMART-MARKET-DISCOVERY-V2.2.6.1",
+
+              "original_engine":
+                  str(original),
+
+              "patched_engine":
+                  str(destination),
+
+              "original_sha256":
+                  original_hash,
+
+              "patched_sha256":
+                  hashlib.sha256(
+                      destination.read_bytes()
+                  ).hexdigest(),
+
+              "patch":
+                  "Ownership review uses full security name",
+
+              "original_tests_preserved":
+                  True,
+
+              "additional_regression_tests":
+                  10,
+
+              "original_engine_unchanged":
+                  True,
+
+              "previous_versions_preserved":
+                  True
+          }
+
+          Path(
+              "market-discovery-patch-v2261.json"
+          ).write_text(
+              json.dumps(manifest, indent=2),
+              encoding="utf-8"
+          )
+
+          print(json.dumps(manifest, indent=2))
+
+          print("V2.2.6.1 PATCH APPLIED SUCCESSFULLY")
+          PY
+
+      - name: Verify restored discovery memory
+        run: |
+          python - <<'PY'
+          import json
+
+          from pathlib import Path
+
+          path = Path(
+              "inherited-v225/"
+              "market-discovery-memory-v225.json"
+          )
+
+          memory = json.loads(
+              path.read_text(encoding="utf-8")
+          )
+
+          assert memory["missing_is_not_zero"]
+          assert memory["final_verified_matches"] == 0
+
+          results = memory["results"]
+
+          assert len(results) >= 200
+
+          expected = {
+              "ABTS",
+              "ADGM",
+              "AGMH",
+              "ADVB",
+              "ACON"
+          }
+
+          candidates = {
+              symbol
+              for symbol, row in results.items()
+              if row.get("provider_cap_candidate")
+          }
+
+          assert expected.issubset(candidates), (
+              "Expected historical candidates missing"
+          )
+
+          print("FOUNDATION MEMORY VERIFIED")
+          print("Restored symbols:", len(results))
+          print("Historical candidates:", sorted(candidates))
+          PY
+
+      - name: Run Smart Market Discovery V2.2.6.1
+        env:
+          BATCH_SIZE: ${{ inputs.batch_size }}
+          RETRY_LIMIT: ${{ inputs.retry_limit }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -u market-discovery-v2261.py
+
+      - name: Validate V2.2.6.1 results
+        run: |
+          python - <<'PY'
+          import json
+
+          from pathlib import Path
+
+          def load(path):
+              return json.loads(
+                  Path(path).read_text(
+                      encoding="utf-8"
+                  )
+              )
+
+          summary = load(
+              "market-discovery-diagnostic-v226.json"
+          )
+
+          memory = load(
+              "market-discovery-memory-v226.json"
+          )
+
+          assert summary["version"] == (
+              "SMART-MARKET-DISCOVERY-V2.2.6.1"
+          )
+
+          assert summary["test_passed"]
+          assert summary["foundation_tests_rerun"] == 42
+
+          assert summary["new_self_tests_passed"] >= 61
+
+          assert summary[
+              "previous_memory_restored"
+          ]
+
+          assert summary[
+              "inherited_files_unchanged"
+          ]
+
+          assert summary[
+              "previous_versions_preserved"
+          ]
+
+          assert summary["missing_is_not_zero"]
+
+          assert summary[
+              "final_verified_matches"
+          ] == 0
+
+          assert not summary[
+              "market_cap_independently_verified"
+          ]
+
+          assert not summary["short_data_checked"]
+
+          assert memory["version"] == summary["version"]
+
+          assert memory[
+              "final_verified_matches"
+          ] == 0
+
+          assert len(memory["results"]) == summary[
+              "total_accounted_symbols"
+          ]
+
+          for row in memory["results"].values():
+              assert row["final_verified"] is False
+
+              assert row.get(
+                  "short_shares_available"
+              ) is None
+
+          print("V2.2.6.1 RESULT VALIDATION PASSED")
+
+          if summary["source_access_restricted"]:
+              print(
+                  "WARNING: Provider restricted access. "
+                  "Partial checkpoint preserved."
+              )
+
+          if summary["stopped_for_repeated_failures"]:
+              print(
+                  "WARNING: Scan stopped after "
+                  "repeated provider failures."
+              )
+
+          print(
+              json.dumps(summary, indent=2)
+          )
+          PY
+
+      - name: Show Smart Discovery Results
+        run: |
+          cat market-discovery-compact-v226.json
+
+      - name: Upload Discovery Memory
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-discovery-v2261-memory
+          path: market-discovery-memory-v226.json
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload Compact Evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-discovery-v2261-compact
+          path: |
+            market-discovery-compact-v226.json
+            market-discovery-diagnostic-v226.json
+            market-discovery-patch-v2261.json
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload Full Discovery Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-discovery-v2261-report
+          path: |
+            market-discovery-v226.py
+            market-discovery-v2261.py
+            market-discovery-*-v226.json
+            market-discovery-patch-v2261.json
+            market-discovery-sources-v226/
+            inherited-v225/
+            inherited-v226/
+          retention-days: 90
+          if-no-files-found: error
