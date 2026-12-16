@@ -1,0 +1,453 @@
+
+name: Abu Hisham Smart Continuous Scanner V2.2.9.1
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: "New symbols per scan"
+        required: true
+        default: "100"
+        type: string
+      retry_limit:
+        description: "Missing data retries"
+        required: true
+        default: "20"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-continuous-v229
+  cancel-in-progress: false
+
+jobs:
+  recovery-scanner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install requests==2.32.5
+          pip install beautifulsoup4==4.13.4
+          pip install PyYAML==6.0.2
+          pip install yfinance pandas-market-calendars
+
+      - name: Restore discovery foundation
+        uses: actions/download-artifact@v4
+        with:
+          name: market-discovery-v225-report
+          path: inherited-v225
+          github-token: ${{ github.token }}
+          run-id: "49741498285"
+
+      - name: Restore tested discovery engine
+        uses: actions/download-artifact@v4
+        with:
+          name: market-discovery-v2261-report
+          path: foundation-v2261
+          github-token: ${{ github.token }}
+          run-id: "49744349501"
+
+      - name: Restore tested short parser
+        uses: actions/download-artifact@v4
+        with:
+          name: short-intelligence-v221-report
+          path: inherited-short
+          github-token: ${{ github.token }}
+          run-id: "49642885350"
+
+      - name: Restore validated recovery memory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p inherited-v226 original-memory
+
+          cat > validate-memory-v2291.py <<'PY'
+          import sys
+          import json
+          import math
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          memory = json.loads(path.read_text())
+
+          assert memory["version"] == (
+              "SMART-MARKET-DISCOVERY-V2.2.6.1"
+          )
+
+          assert memory["missing_is_not_zero"] is True
+          assert memory["final_verified_matches"] == 0
+
+          rows = memory["results"]
+
+          assert isinstance(rows, dict)
+          assert len(rows) >= 1302
+
+          for symbol, row in rows.items():
+
+              assert row["symbol"] == symbol
+              assert row["final_verified"] is False
+              assert row.get("short_shares_available") is None
+
+              if row.get("provider_cap_candidate"):
+
+                  for key in (
+                      "market_cap",
+                      "calculated_market_cap"
+                  ):
+
+                      value = row[key]
+
+                      assert isinstance(value, (int, float))
+                      assert not isinstance(value, bool)
+                      assert math.isfinite(value)
+                      assert 0 < value < 5_000_000
+
+                  assert row["quote_type"] == "EQUITY"
+                  assert row["currency"] == "USD"
+
+          print("VALIDATED MEMORY SYMBOLS:", len(rows))
+          PY
+
+          RUN_ID=""
+          MEMORY_SOURCE=""
+
+          restore_memory() {
+
+            local run="$1"
+            local artifact="$2"
+            local source="$3"
+
+            rm -rf recovery-download
+            mkdir -p recovery-download
+
+            if gh run download "$run" \
+              --name "$artifact" \
+              --dir recovery-download; then
+
+              if python validate-memory-v2291.py \
+                recovery-download/market-discovery-memory-v226.json; then
+
+                cp recovery-download/market-discovery-memory-v226.json \
+                  inherited-v226/market-discovery-memory-v226.json
+
+                RUN_ID="$run"
+                MEMORY_SOURCE="$source"
+
+                return 0
+
+              fi
+
+            fi
+
+            return 1
+          }
+
+          LATEST=$(gh run list \
+            --workflow smart-continuous-scanner-v2291.yml \
+            --status completed \
+            --limit 10 \
+            --json databaseId \
+            --jq '.[].databaseId')
+
+          for ID in $LATEST; do
+
+            if restore_memory "$ID" \
+              continuous-discovery-memory-v2291 V2291; then
+              break
+            fi
+
+          done
+
+          if [ -z "$RUN_ID" ]; then
+
+            if restore_memory 49772249385 \
+              continuous-discovery-memory-v229 V229_RECOVERED; then
+
+              echo "V229 CHECKPOINT RECOVERED"
+
+            else
+
+              echo "V229 checkpoint unavailable or invalid"
+
+            fi
+
+          fi
+
+          if [ -z "$RUN_ID" ]; then
+
+            restore_memory 49747152575 \
+              automatic-discovery-memory-v228 V228_FALLBACK
+
+          fi
+
+          test -n "$RUN_ID"
+
+          cp inherited-v226/market-discovery-memory-v226.json \
+            original-memory/market-discovery-memory-v226.json
+
+          echo "MEMORY_SOURCE=$MEMORY_SOURCE" >> "$GITHUB_ENV"
+          echo "MEMORY_RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
+          echo "FOUNDATION_RUN_ID=49741498285" >> "$GITHUB_ENV"
+
+          echo "MEMORY SOURCE: $MEMORY_SOURCE"
+          echo "MEMORY RUN ID: $RUN_ID"
+
+      - name: Prepare previous tested engines
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python - <<'PY'
+          import ast
+          import yaml
+          import shutil
+          import hashlib
+          import subprocess
+          from pathlib import Path
+
+          source = Path(
+              "foundation-v2261/market-discovery-v2261.py"
+          )
+
+          assert source.is_file()
+
+          shutil.copy2(
+              source,
+              "market-discovery-v2261.py"
+          )
+
+          builders = [
+              (
+                  ".github/workflows/short-integration-v227.yml",
+                  "Build integration engine"
+              ),
+              (
+                  ".github/workflows/smart-automatic-scanner-v228.yml",
+                  "Build Automatic Scanner V2.2.8"
+              ),
+              (
+                  ".github/workflows/smart-continuous-scanner-v229.yml",
+                  "Build Continuous Scanner V2.2.9"
+              )
+          ]
+
+          for filename, step_name in builders:
+
+              path = Path(filename)
+              before = hashlib.sha256(path.read_bytes()).hexdigest()
+
+              config = yaml.load(
+                  path.read_text(),
+                  Loader=yaml.BaseLoader
+              )
+
+              commands = [
+                  step["run"]
+                  for job in config["jobs"].values()
+                  for step in job.get("steps", [])
+                  if step.get("name") == step_name
+              ]
+
+              assert len(commands) == 1
+
+              subprocess.run(
+                  ["bash", "-e", "-c", commands[0]],
+                  check=True
+              )
+
+              assert before == hashlib.sha256(
+                  path.read_bytes()
+              ).hexdigest()
+
+          for filename in (
+              "market-discovery-v2261.py",
+              "short-integration-v227.py",
+              "automatic-scanner-v228.py",
+              "continuous-scanner-v229.py"
+          ):
+
+              code = Path(filename).read_text()
+
+              ast.parse(code)
+              compile(code, filename, "exec")
+
+              print("ENGINE READY:", filename)
+
+          PY
+
+      - name: Build resilient discovery patch V2.2.9.1
+        run: |
+          cat > recovery-policy-v2291.py <<'PY'
+          import re
+
+          RETRY_COOLDOWN = 1800
+          NOT_FOUND_COOLDOWN = 86400
+
+          def failure_category(row):
+
+              status = row.get("source_status")
+              error = str(row.get("error") or "").lower()
+
+              if (
+                  status == "ACCESS_RESTRICTED"
+                  or re.search(r"\b(?:401|403|429)\b", error)
+                  or "rate limit" in error
+                  or "ratelimit" in error
+                  or "too many requests" in error
+                  or "forbidden" in error
+                  or "access denied" in error
+              ):
+                  return "ACCESS_RESTRICTED"
+
+              if (
+                  re.search(r"\b404\b", error)
+                  or "not found" in error
+                  or "possibly delisted" in error
+                  or "no data found" in error
+              ):
+                  return "SYMBOL_NOT_FOUND"
+
+              if status == "PROVIDER_IDENTITY_MISSING":
+                  return "SYMBOL_IDENTITY_MISSING"
+
+              if status == "MARKET_CAP_MISSING":
+                  return "SYMBOL_DATA_MISSING"
+
+              if status == "SOURCE_ERROR":
+
+                  if (
+                      re.search(r"\b(?:500|502|503|504)\b", error)
+                      or "timeout" in error
+                      or "timed out" in error
+                      or "connection" in error
+                      or "network" in error
+                      or "dns" in error
+                      or "ssl" in error
+                      or "certificate" in error
+                  ):
+                      return "SYSTEMIC_SOURCE_ERROR"
+
+                  return "UNKNOWN_SOURCE_ERROR"
+
+              return "NONE"
+
+          def systemic_failure(row):
+
+              return failure_category(row) in (
+                  "SYSTEMIC_SOURCE_ERROR",
+                  "UNKNOWN_SOURCE_ERROR"
+              )
+
+          def run_tests():
+
+              def row(status, error=""):
+                  return {
+                      "source_status": status,
+                      "error": error
+                  }
+
+              checks = [
+                  failure_category(row("SOURCE_ERROR", "HTTP 404"))
+                      == "SYMBOL_NOT_FOUND",
+                  failure_category(row("SOURCE_ERROR", "Not Found"))
+                      == "SYMBOL_NOT_FOUND",
+                  failure_category(row("SOURCE_ERROR", "possibly delisted"))
+                      == "SYMBOL_NOT_FOUND",
+                  failure_category(row("SOURCE_ERROR", "no data found"))
+                      == "SYMBOL_NOT_FOUND",
+                  failure_category(row("PROVIDER_IDENTITY_MISSING"))
+                      == "SYMBOL_IDENTITY_MISSING",
+                  failure_category(row("MARKET_CAP_MISSING"))
+                      == "SYMBOL_DATA_MISSING",
+                  failure_category(row("ACCESS_RESTRICTED"))
+                      == "ACCESS_RESTRICTED",
+                  failure_category(row("SOURCE_ERROR", "HTTP 429"))
+                      == "ACCESS_RESTRICTED",
+                  failure_category(row("SOURCE_ERROR", "HTTP 403"))
+                      == "ACCESS_RESTRICTED",
+                  failure_category(row("SOURCE_ERROR", "HTTP 401"))
+                      == "ACCESS_RESTRICTED",
+                  failure_category(row("SOURCE_ERROR", "Too Many Requests"))
+                      == "ACCESS_RESTRICTED",
+                  failure_category(row("SOURCE_ERROR", "YFRateLimitError"))
+                      == "ACCESS_RESTRICTED",
+                  failure_category(row("SOURCE_ERROR", "HTTP 503"))
+                      == "SYSTEMIC_SOURCE_ERROR",
+                  failure_category(row("SOURCE_ERROR", "Connection timeout"))
+                      == "SYSTEMIC_SOURCE_ERROR",
+                  failure_category(row("SOURCE_ERROR", "DNS failure"))
+                      == "SYSTEMIC_SOURCE_ERROR",
+                  failure_category(row("SOURCE_ERROR", "SSL error"))
+                      == "SYSTEMIC_SOURCE_ERROR",
+                  failure_category(row("SOURCE_ERROR", "Unknown failure"))
+                      == "UNKNOWN_SOURCE_ERROR",
+                  failure_category(row("PROVIDER_RESPONSE_RECEIVED"))
+                      == "NONE",
+                  not systemic_failure(row("SOURCE_ERROR", "HTTP 404")),
+                  not systemic_failure(row("PROVIDER_IDENTITY_MISSING")),
+                  not systemic_failure(row("MARKET_CAP_MISSING")),
+                  systemic_failure(row("SOURCE_ERROR", "HTTP 502")),
+                  systemic_failure(row("SOURCE_ERROR", "HTTP 504")),
+                  systemic_failure(row("SOURCE_ERROR", "Connection reset")),
+                  systemic_failure(row("SOURCE_ERROR", "Unknown failure")),
+                  not systemic_failure(row("PROVIDER_RESPONSE_RECEIVED")),
+                  RETRY_COOLDOWN == 1800,
+                  NOT_FOUND_COOLDOWN == 86400,
+              ]
+
+              consecutive = 0
+
+              for _ in range(10):
+
+                  if systemic_failure(
+                      row("SOURCE_ERROR", "HTTP 404")
+                  ):
+                      consecutive += 1
+                  else:
+                      consecutive = 0
+
+              checks.append(consecutive == 0)
+
+              consecutive = 0
+
+              for _ in range(5):
+
+                  if systemic_failure(
+                      row("SOURCE_ERROR", "HTTP 503")
+                  ):
+                      consecutive += 1
+                  else:
+                      consecutive = 0
+
+              checks.append(consecutive == 5)
+
+              for index, passed in enumerate(checks, 1):
+
+                  assert passed, f"V2291 test {index} failed"
+
+                  print(f"PASS V2291-{index:02d}")
+
+              return len(checks)
+          PY
+
+          python - <<'PY'
+          import ast
+          import json
+          import hashlib
+          from pathlib import Path
+          import recovery_policy_v2291 as policy
+          PY
