@@ -1,0 +1,1200 @@
+name: Abu Hisham Short Integration V2.2.7
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-short-v227
+  cancel-in-progress: false
+
+jobs:
+  short-integration-v227:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download successful discovery report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          RUN_ID=$(gh run list \
+            --workflow market-discovery-v2261.yml \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId')
+
+          test -n "$RUN_ID"
+          test "$RUN_ID" != "null"
+
+          gh run download "$RUN_ID" \
+            --name market-discovery-v2261-report \
+            --dir inherited-discovery
+
+          echo "DISCOVERY_RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
+
+      - name: Download tested short engine
+        uses: actions/download-artifact@v4
+        with:
+          name: short-intelligence-v221-report
+          path: inherited-short
+          github-token: ${{ github.token }}
+          run-id: "49642885350"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install requests==2.32.5
+          pip install beautifulsoup4==4.13.4
+          pip install yfinance pandas-market-calendars
+
+      - name: Build integration engine
+        run: |
+          cat > short-integration-v227.py <<'PY'
+          import os
+          import json
+          import math
+          import time
+          import hashlib
+          import importlib.util
+          from pathlib import Path
+          from datetime import datetime, timezone, timedelta
+          from zoneinfo import ZoneInfo
+
+          import requests
+          import yfinance as yf
+          import pandas_market_calendars as mcal
+
+          VERSION = "SMART-SHORT-INTEGRATION-V2.2.7"
+
+          MAX_CAP = 5_000_000
+          MIN_SHORT = 0
+          MAX_SHORT = 10_000
+          MAX_SHORT_AGE = 3600
+          MAX_PRICE_AGE = 900
+          MAX_CAP_DIFFERENCE = 5.0
+
+          NY = ZoneInfo("America/New_York")
+
+          DISCOVERY = Path("inherited-discovery")
+          SHORT = Path("inherited-short")
+          RAW = Path("integration-sources-v227")
+
+          RAW.mkdir(exist_ok=True)
+
+          EXCHANGES = {
+              "NMS": "NASDAQ",
+              "NGM": "NASDAQ",
+              "NCM": "NASDAQ",
+              "NASDAQ": "NASDAQ",
+              "NYQ": "NYSE",
+              "NYSE": "NYSE",
+              "ASE": "NYSEAMERICAN",
+              "NYSE AMERICAN": "NYSEAMERICAN",
+              "NYSEAMERICAN": "NYSEAMERICAN",
+          }
+
+          SESSION = requests.Session()
+          SESSION.headers.update({
+              "User-Agent": "AbuHishamShortResearch/2.2.7",
+              "Accept": "text/html,application/xhtml+xml",
+          })
+
+          def now():
+              return datetime.now(timezone.utc)
+
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def snapshot(root):
+              return {
+                  str(p.relative_to(root)): sha(p.read_bytes())
+                  for p in root.rglob("*")
+                  if p.is_file()
+              }
+
+          def save(path, data):
+              Path(path).write_text(
+                  json.dumps(
+                      data,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False,
+                      default=str,
+                  ),
+                  encoding="utf-8",
+              )
+
+          def find(root, name):
+              files = list(root.rglob(name))
+              assert files, f"Missing required file: {name}"
+              hashes = {
+                  sha(p.read_bytes()) for p in files
+              }
+              assert len(hashes) == 1, (
+                  f"Conflicting inherited files: {name}"
+              )
+              return files[0]
+
+          def load(root, name):
+              return json.loads(
+                  find(root, name).read_text(
+                      encoding="utf-8"
+                  )
+              )
+
+          def number(value):
+              if value is None or isinstance(value, bool):
+                  return None
+              try:
+                  result = float(value)
+                  return result if math.isfinite(result) else None
+              except (TypeError, ValueError):
+                  return None
+
+          def positive(value):
+              value = number(value)
+              return value if value is not None and value > 0 else None
+
+          def cap_match(value):
+              value = positive(value)
+              return value is not None and value < MAX_CAP
+
+          def short_match(value):
+              return (
+                  isinstance(value, int)
+                  and not isinstance(value, bool)
+                  and MIN_SHORT <= value <= MAX_SHORT
+              )
+
+          def exchange(value):
+              return EXCHANGES.get(
+                  str(value or "").strip().upper()
+              )
+
+          def parse_time(value):
+              try:
+                  if value is None or isinstance(value, bool):
+                      return None
+
+                  if isinstance(value, (int, float)):
+                      return datetime.fromtimestamp(
+                          value, timezone.utc
+                      )
+
+                  value = str(value).strip()
+
+                  if value.isdigit():
+                      return datetime.fromtimestamp(
+                          int(value), timezone.utc
+                      )
+
+                  result = datetime.fromisoformat(
+                      value.replace("Z", "+00:00")
+                  )
+
+                  if result.tzinfo is None:
+                      return None
+
+                  return result.astimezone(timezone.utc)
+
+              except (ValueError, TypeError, OverflowError, OSError):
+                  return None
+
+          def age(value, reference):
+              stamp = parse_time(value)
+
+              if stamp is None:
+                  return None
+
+              return (
+                  reference - stamp
+              ).total_seconds()
+
+          def recent(value, reference, maximum):
+              seconds = age(value, reference)
+              return (
+                  seconds is not None
+                  and 0 <= seconds <= maximum
+              )
+
+          def market_session(reference, ex):
+              assert ex in (
+                  "NASDAQ", "NYSE", "NYSEAMERICAN"
+              )
+
+              calendar_name = (
+                  "NASDAQ" if ex == "NASDAQ" else "NYSE"
+              )
+
+              calendar = mcal.get_calendar(calendar_name)
+              local = reference.astimezone(NY)
+              day = local.date()
+
+              schedule = calendar.schedule(
+                  start_date=day - timedelta(days=30),
+                  end_date=day + timedelta(days=1),
+              )
+
+              completed = []
+              active = None
+
+              for index, row in schedule.iterrows():
+                  opening = row["market_open"].to_pydatetime()
+                  closing = row["market_close"].to_pydatetime()
+
+                  if closing <= reference:
+                      completed.append(closing)
+
+                  if opening <= reference < closing:
+                      active = opening
+
+              if active is not None:
+                  return {
+                      "session": "REGULAR",
+                      "opening": active,
+                      "latest_close": (
+                          completed[-1] if completed else None
+                      ),
+                      "calendar": calendar_name,
+                  }
+
+              return {
+                  "session": "OUTSIDE_REGULAR",
+                  "opening": None,
+                  "latest_close": (
+                      completed[-1] if completed else None
+                  ),
+                  "calendar": calendar_name,
+              }
+
+          def price_review(stamp, reference, ex):
+              stamp = parse_time(stamp)
+
+              if stamp is None or stamp > reference:
+                  return False, "PRICE_TIMESTAMP_REVIEW"
+
+              context = market_session(reference, ex)
+
+              if context["session"] == "REGULAR":
+                  accepted = (
+                      stamp >= context["opening"]
+                      and recent(
+                          stamp,
+                          reference,
+                          MAX_PRICE_AGE,
+                      )
+                  )
+
+                  return (
+                      accepted,
+                      "INTRADAY_PRICE"
+                      if accepted else "STALE_INTRADAY_PRICE",
+                  )
+
+              closing = context["latest_close"]
+
+              if closing is None:
+                  return False, "CLOSE_NOT_FOUND"
+
+              difference = (
+                  stamp - closing
+              ).total_seconds()
+
+              accepted = (
+                  stamp.astimezone(NY).date()
+                  == closing.astimezone(NY).date()
+                  and -900 <= difference <= 120
+              )
+
+              return (
+                  accepted,
+                  "LATEST_CLOSE_CANDIDATE"
+                  if accepted else "STALE_CLOSE_PRICE",
+              )
+
+          def market_validation(data, reference):
+              reasons = []
+
+              cap = positive(data.get("market_cap"))
+              price = positive(data.get("price"))
+              shares = positive(data.get("shares_outstanding"))
+
+              calculated = None
+              difference = None
+
+              if data.get("error"):
+                  reasons.append("MARKET_SOURCE_ERROR")
+
+              if data.get("provider_symbol") != data.get("query_symbol"):
+                  reasons.append("SYMBOL_IDENTITY_REVIEW")
+
+              ex = exchange(data.get("exchange"))
+
+              if ex != data.get("expected_exchange") or ex is None:
+                  reasons.append("EXCHANGE_REVIEW")
+
+              if data.get("quote_type") != "EQUITY":
+                  reasons.append("NOT_EQUITY")
+
+              if data.get("currency") != "USD":
+                  reasons.append("CURRENCY_REVIEW")
+
+              if not cap_match(cap):
+                  reasons.append("PROVIDER_CAP_REVIEW")
+
+              if (
+                  price is not None
+                  and shares is not None
+                  and shares.is_integer()
+              ):
+                  calculated = number(price * shares)
+
+              if not cap_match(calculated):
+                  reasons.append("CALCULATED_CAP_REVIEW")
+
+              if cap is not None and calculated is not None:
+                  difference = abs(
+                      calculated - cap
+                  ) / cap * 100
+
+              if (
+                  difference is None
+                  or difference > MAX_CAP_DIFFERENCE
+              ):
+                  reasons.append("CAP_AGREEMENT_REVIEW")
+
+              if not recent(
+                  data.get("retrieved_at"),
+                  reference,
+                  MAX_PRICE_AGE,
+              ):
+                  reasons.append("MARKET_RETRIEVAL_STALE")
+
+              basis = "UNRESOLVED"
+
+              if ex is not None:
+                  valid, basis = price_review(
+                      data.get("market_timestamp"),
+                      reference,
+                      ex,
+                  )
+
+                  if not valid:
+                      reasons.append(basis)
+
+              return {
+                  "market_cap": cap,
+                  "price": price,
+                  "shares_outstanding": shares,
+                  "calculated_market_cap": calculated,
+                  "cap_difference_pct": difference,
+                  "price_basis": basis,
+                  "market_cap_candidate": not reasons,
+                  "rejection_reasons": reasons,
+                  "market_cap_independently_verified": False,
+              }
+
+          def fetch_market(candidate):
+              symbol = candidate["symbol"]
+              query_symbol = symbol.replace(".", "-")
+
+              data = {
+                  "symbol": symbol,
+                  "query_symbol": query_symbol,
+                  "expected_exchange": candidate["exchange"],
+                  "source": "Yahoo Finance via yfinance",
+                  "retrieved_at": now().isoformat(),
+              }
+
+              try:
+                  info = yf.Ticker(query_symbol).get_info()
+
+                  data.update({
+                      "provider_symbol": info.get("symbol"),
+                      "market_cap": number(info.get("marketCap")),
+                      "price": number(info.get("regularMarketPrice")),
+                      "shares_outstanding": number(
+                          info.get("sharesOutstanding")
+                      ),
+                      "exchange": info.get("exchange"),
+                      "quote_type": info.get("quoteType"),
+                      "currency": info.get("currency"),
+                      "market_timestamp": info.get("regularMarketTime"),
+                      "market_state": info.get("marketState"),
+                      "retrieved_at": now().isoformat(),
+                      "error": None,
+                  })
+
+              except Exception as error:
+                  data["error"] = str(error)[:500]
+
+              path = RAW / f"{symbol}-market.json"
+              save(path, data)
+
+              data["source_record_path"] = str(path)
+              data["source_record_sha256"] = sha(
+                  path.read_bytes()
+              )
+
+              return data
+
+          def load_short_engine():
+              path = find(
+                  SHORT,
+                  "short-engine-v221.py",
+              )
+
+              spec = importlib.util.spec_from_file_location(
+                  "tested_short_engine",
+                  path,
+              )
+
+              engine = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(engine)
+
+              for name in (
+                  "source_url",
+                  "extract",
+                  "select",
+              ):
+                  assert callable(getattr(engine, name, None))
+
+              return engine
+
+          def fetch_short(engine, symbol, ex):
+              row = {
+                  "symbol": symbol,
+                  "source": "ChartExchange",
+                  "provider": "Interactive Brokers",
+                  "short_shares_available": None,
+                  "borrow_fee_pct": None,
+                  "source_timestamp": None,
+                  "short_status": "NOT_CHECKED",
+                  "access_restricted": False,
+                  "short_data_independently_verified": False,
+              }
+
+              try:
+                  url = engine.source_url(symbol, ex)
+                  row["source_url"] = url
+
+                  with SESSION.get(
+                      url,
+                      timeout=30,
+                      allow_redirects=False,
+                      stream=True,
+                  ) as response:
+
+                      row["http_status"] = response.status_code
+
+                      chunks = []
+                      size = 0
+
+                      for chunk in response.iter_content(65536):
+                          size += len(chunk)
+
+                          if size > 8_000_000:
+                              raise ValueError(
+                                  "Source document too large"
+                              )
+
+                          chunks.append(chunk)
+
+                      body = b"".join(chunks)
+
+                      path = RAW / (
+                          sha(body) + ".html"
+                      )
+
+                      path.write_bytes(body)
+
+                      row["document_sha256"] = sha(body)
+                      row["local_path"] = str(path)
+                      row["retrieved_at"] = now().isoformat()
+
+                      html = body.decode(
+                          response.encoding or "utf-8",
+                          errors="replace",
+                      )
+
+                      lowered = html.lower()
+
+                      challenge = any(
+                          phrase in lowered
+                          for phrase in (
+                              "verify you are human",
+                              "checking your browser",
+                              "complete the captcha",
+                              "just a moment...",
+                          )
+                      )
+
+                      if (
+                          response.status_code in (401, 403, 429)
+                          or challenge
+                      ):
+                          row["access_restricted"] = True
+                          row["short_status"] = "ACCESS_RESTRICTED"
+                          return row
+
+                      if response.status_code != 200:
+                          row["short_status"] = "HTTP_REVIEW"
+                          return row
+
+                      if "html" not in response.headers.get(
+                          "Content-Type", ""
+                      ).lower():
+                          row["short_status"] = "CONTENT_TYPE_REVIEW"
+                          return row
+
+                  extracted = engine.extract(
+                      html,
+                      symbol,
+                      now(),
+                  )
+
+                  row["extracted_evidence"] = extracted
+
+                  # Preserve the original parser's return
+                  # structure rather than guessing values.
+                  if isinstance(extracted, dict):
+                      identity = extracted.get(
+                          "identity",
+                          extracted.get("page_identity"),
+                      )
+                      latest = extracted.get("latest_candidates")
+                      tables = extracted.get("table_candidates")
+
+                  elif (
+                      isinstance(extracted, (list, tuple))
+                      and len(extracted) == 3
+                  ):
+                      identity, latest, tables = extracted
+
+                  else:
+                      raise ValueError(
+                          "Inherited extract interface review"
+                      )
+
+                  if identity is None or latest is None or tables is None:
+                      raise ValueError(
+                          "Incomplete inherited parser output"
+                      )
+
+                  selected_result = engine.select(
+                      identity,
+                      latest,
+                      tables,
+                  )
+
+                  if (
+                      isinstance(selected_result, (tuple, list))
+                      and len(selected_result) == 2
+                  ):
+                      first, second = selected_result
+
+                      if isinstance(first, str):
+                          status, selected = first, second
+                      else:
+                          selected, status = first, second
+
+                  elif isinstance(selected_result, dict):
+                      status = selected_result.get("status")
+                      selected = selected_result.get("selected")
+
+                  else:
+                      raise ValueError(
+                          "Inherited select interface review"
+                      )
+
+                  row["short_status"] = status
+                  row["selection_evidence"] = selected
+
+                  if (
+                      status == "RECENT_IB_CANDIDATE"
+                      and isinstance(selected, dict)
+                  ):
+                      available = selected.get("shares")
+                      fee = number(selected.get("fee"))
+                      stamp = selected.get("timestamp")
+
+                      if isinstance(stamp, dict):
+                          stamp = stamp.get("utc")
+
+                      if (
+                          isinstance(available, int)
+                          and not isinstance(available, bool)
+                          and available >= 0
+                          and fee is not None
+                          and recent(
+                              stamp,
+                              now(),
+                              MAX_SHORT_AGE,
+                          )
+                      ):
+                          row["short_shares_available"] = available
+                          row["borrow_fee_pct"] = fee
+                          row["source_timestamp"] = stamp
+                      else:
+                          row["short_status"] = (
+                              "SELECTED_DATA_REVIEW"
+                          )
+
+              except Exception as error:
+                  row["short_status"] = "SOURCE_OR_INTERFACE_REVIEW"
+                  row["error"] = str(error)[:500]
+
+              return row
+
+          def integrate(candidate, market, short, reference):
+              validation = market_validation(
+                  market, reference
+              )
+
+              short_recent = (
+                  short.get("short_status")
+                  == "RECENT_IB_CANDIDATE"
+                  and recent(
+                      short.get("source_timestamp"),
+                      reference,
+                      MAX_SHORT_AGE,
+                  )
+              )
+
+              short_candidate = (
+                  short_recent
+                  and short_match(
+                      short.get("short_shares_available")
+                  )
+                  and number(
+                      short.get("borrow_fee_pct")
+                  ) is not None
+              )
+
+              identity_agreement = (
+                  candidate["symbol"]
+                  == market.get("symbol")
+                  == short.get("symbol")
+              )
+
+              combined = (
+                  identity_agreement
+                  and validation["market_cap_candidate"]
+                  and short_candidate
+              )
+
+              if combined:
+                  status = "PRELIMINARY_COMBINED_MATCH"
+
+              elif not validation["market_cap_candidate"]:
+                  status = "MARKET_CAP_REVIEW"
+
+              elif not short_recent:
+                  status = "SHORT_DATA_REVIEW"
+
+              elif not short_candidate:
+                  status = "SHORT_OUTSIDE_RANGE_OR_MISSING"
+
+              else:
+                  status = "IDENTITY_REVIEW"
+
+              return {
+                  "symbol": candidate["symbol"],
+                  "exchange": candidate["exchange"],
+                  "status": status,
+                  "market_cap": validation["market_cap"],
+                  "calculated_market_cap": validation[
+                      "calculated_market_cap"
+                  ],
+                  "price": validation["price"],
+                  "price_basis": validation["price_basis"],
+                  "market_timestamp": market.get(
+                      "market_timestamp"
+                  ),
+                  "short_shares_available": short.get(
+                      "short_shares_available"
+                  ),
+                  "borrow_fee_pct": short.get("borrow_fee_pct"),
+                  "short_timestamp": short.get(
+                      "source_timestamp"
+                  ),
+                  "short_status": short.get("short_status"),
+                  "market_cap_candidate": validation[
+                      "market_cap_candidate"
+                  ],
+                  "short_range_candidate": short_candidate,
+                  "preliminary_combined_candidate": combined,
+                  "market_rejection_reasons": validation[
+                      "rejection_reasons"
+                  ],
+                  "market_cap_independently_verified": False,
+                  "short_data_independently_verified": False,
+                  "capital_reconciliation_completed": False,
+                  "final_verified": False,
+                  "market_evidence": market,
+                  "short_evidence": short,
+                  "inherited_discovery_candidate": candidate,
+              }
+
+          def run_tests():
+              reference = datetime(
+                  2026, 12, 16, 7, 30,
+                  tzinfo=timezone.utc,
+              )
+
+              checks = [
+                  short_match(0),
+                  short_match(1),
+                  short_match(10000),
+                  not short_match(10001),
+                  not short_match(-1),
+                  not short_match(None),
+                  not short_match(False),
+                  not short_match("0"),
+                  not short_match(1.5),
+                  cap_match(4999999),
+                  not cap_match(5000000),
+                  not cap_match(5000001),
+                  not cap_match(0),
+                  not cap_match(-1),
+                  not cap_match(None),
+                  not cap_match(True),
+                  not cap_match(float("nan")),
+                  not cap_match(float("inf")),
+                  exchange("NCM") == "NASDAQ",
+                  exchange("NGM") == "NASDAQ",
+                  exchange("NMS") == "NASDAQ",
+                  exchange("NYQ") == "NYSE",
+                  exchange("ASE") == "NYSEAMERICAN",
+                  exchange("OTC") is None,
+                  number(None) is None,
+                  number(0) == 0,
+                  number(False) is None,
+                  number("bad") is None,
+                  parse_time(None) is None,
+                  parse_time("bad") is None,
+                  parse_time("2026-12-16T07:30:00") is None,
+                  recent(reference, reference, 3600),
+                  not recent(
+                      reference + timedelta(seconds=1),
+                      reference, 3600,
+                  ),
+                  recent(
+                      reference - timedelta(seconds=3600),
+                      reference, 3600,
+                  ),
+                  not recent(
+                      reference - timedelta(seconds=3601),
+                      reference, 3600,
+                  ),
+                  price_review(
+                      "2026-12-15T21:00:01+00:00",
+                      reference, "NASDAQ",
+                  )[0],
+                  not price_review(
+                      "2026-12-14T21:00:01+00:00",
+                      reference, "NASDAQ",
+                  )[0],
+                  not price_review(
+                      None, reference, "NASDAQ",
+                  )[0],
+              ]
+
+              for index, passed in enumerate(checks, 1):
+                  assert passed, f"V227 self-test {index} failed"
+                  print(f"PASS V227-{index:02d}")
+
+              return len(checks)
+
+          def main():
+              new_tests = run_tests()
+
+              discovery_before = snapshot(DISCOVERY)
+              short_before = snapshot(SHORT)
+
+              previous = load(
+                  DISCOVERY,
+                  "market-discovery-compact-v226.json",
+              )
+
+              old_summary = previous["summary"]
+
+              assert old_summary["test_passed"]
+              assert old_summary["missing_is_not_zero"]
+              assert old_summary["final_verified_matches"] == 0
+              assert old_summary["version"] == (
+                  "SMART-MARKET-DISCOVERY-V2.2.6.1"
+              )
+
+              candidates = previous["provider_cap_candidates"]
+
+              assert len(candidates) == old_summary[
+                  "provider_cap_candidates"
+              ]
+
+              assert len({
+                  item["symbol"] for item in candidates
+              }) == len(candidates)
+
+              for candidate in candidates:
+                  assert cap_match(candidate["market_cap"])
+                  assert candidate["final_verified"] is False
+
+              engine = load_short_engine()
+
+              market_records = {}
+              short_records = {}
+
+              restricted = False
+
+              # Check the parser against control symbols
+              # before processing discovered candidates.
+              controls = []
+
+              for symbol in ("AAPL", "MSFT"):
+                  if restricted:
+                      break
+
+                  control = fetch_short(
+                      engine, symbol, "NASDAQ"
+                  )
+
+                  controls.append(control)
+
+                  restricted = control.get(
+                      "access_restricted", False
+                  )
+
+                  print(
+                      "CONTROL",
+                      symbol,
+                      control["short_status"],
+                      control["short_shares_available"],
+                  )
+
+                  time.sleep(3)
+
+              control_passed = (
+                  len(controls) == 2
+                  and all(
+                      row["short_status"]
+                      == "RECENT_IB_CANDIDATE"
+                      and row["short_shares_available"]
+                      is not None
+                      for row in controls
+                  )
+              )
+
+              for index, candidate in enumerate(candidates, 1):
+                  symbol = candidate["symbol"]
+
+                  market_records[symbol] = fetch_market(
+                      candidate
+                  )
+
+                  time.sleep(2)
+
+                  if restricted or not control_passed:
+                      short = {
+                          "symbol": symbol,
+                          "short_shares_available": None,
+                          "borrow_fee_pct": None,
+                          "source_timestamp": None,
+                          "short_status": (
+                              "SKIPPED_ACCESS_RESTRICTED"
+                              if restricted
+                              else "SKIPPED_CONTROL_REVIEW"
+                          ),
+                      }
+
+                  else:
+                      short = fetch_short(
+                          engine,
+                          symbol,
+                          candidate["exchange"],
+                      )
+
+                      restricted = short.get(
+                          "access_restricted", False
+                      )
+
+                      time.sleep(3)
+
+                  short_records[symbol] = short
+
+                  print(
+                      f"[{index}/{len(candidates)}]",
+                      symbol,
+                      "CAP=",
+                      market_records[symbol].get("market_cap"),
+                      "SHORT=",
+                      short.get("short_shares_available"),
+                      "CTB=",
+                      short.get("borrow_fee_pct"),
+                      "STATUS=",
+                      short["short_status"],
+                  )
+
+              reference = now()
+
+              results = [
+                  integrate(
+                      candidate,
+                      market_records[candidate["symbol"]],
+                      short_records[candidate["symbol"]],
+                      reference,
+                  )
+                  for candidate in candidates
+              ]
+
+              matches = [
+                  row for row in results
+                  if row["preliminary_combined_candidate"]
+              ]
+
+              matches.sort(
+                  key=lambda row: (
+                      row["short_shares_available"],
+                      -row["borrow_fee_pct"],
+                  )
+              )
+
+              for row in results:
+                  assert row["final_verified"] is False
+
+                  if row["short_shares_available"] is None:
+                      assert not row["short_range_candidate"]
+
+                  if row["preliminary_combined_candidate"]:
+                      assert cap_match(row["market_cap"])
+                      assert short_match(
+                          row["short_shares_available"]
+                      )
+
+              assert discovery_before == snapshot(DISCOVERY)
+              assert short_before == snapshot(SHORT)
+
+              for row in list(short_records.values()) + controls:
+                  if row.get("local_path"):
+                      assert sha(
+                          Path(row["local_path"]).read_bytes()
+                      ) == row["document_sha256"]
+
+              summary = {
+                  "version": VERSION,
+                  "checked_at": reference.isoformat(),
+                  "discovery_run_id": os.environ.get(
+                      "DISCOVERY_RUN_ID"
+                  ),
+                  "inherited_self_tests_passed": old_summary[
+                      "cumulative_self_tests_passed"
+                  ],
+                  "new_self_tests_passed": new_tests,
+                  "cumulative_self_tests_passed": (
+                      old_summary["cumulative_self_tests_passed"]
+                      + new_tests
+                  ),
+                  "inherited_files_unchanged": True,
+                  "previous_versions_preserved": True,
+                  "market_cap_limit_usd": MAX_CAP,
+                  "short_minimum": MIN_SHORT,
+                  "short_maximum": MAX_SHORT,
+                  "missing_is_not_zero": True,
+                  "universe_symbols": old_summary[
+                      "universe_symbols"
+                  ],
+                  "discovery_accounted_symbols": old_summary[
+                      "total_accounted_symbols"
+                  ],
+                  "discovery_remaining_symbols": old_summary[
+                      "remaining_symbols"
+                  ],
+                  "discovered_candidates": len(candidates),
+                  "controls_passed": control_passed,
+                  "market_cap_candidates": sum(
+                      row["market_cap_candidate"]
+                      for row in results
+                  ),
+                  "short_values_received": sum(
+                      row["short_shares_available"] is not None
+                      for row in results
+                  ),
+                  "explicit_zero_short_values": sum(
+                      row["short_shares_available"] == 0
+                      for row in results
+                  ),
+                  "missing_short_values": sum(
+                      row["short_shares_available"] is None
+                      for row in results
+                  ),
+                  "short_range_candidates": sum(
+                      row["short_range_candidate"]
+                      for row in results
+                  ),
+                  "preliminary_combined_candidates": len(matches),
+                  "source_access_restricted": restricted,
+                  "market_cap_independently_verified": False,
+                  "capital_reconciliation_completed": False,
+                  "final_verified_matches": 0,
+                  "test_passed": True,
+                  "integration_data_test_passed": (
+                      control_passed
+                      and not restricted
+                      and all(
+                          row["short_shares_available"] is not None
+                          for row in results
+                      )
+                  ),
+              }
+
+              report = {
+                  "version": VERSION,
+                  "summary": summary,
+                  "results": results,
+                  "preliminary_matches": matches,
+                  "control_results": controls,
+              }
+
+              def compact(row):
+                  return {
+                      key: value
+                      for key, value in row.items()
+                      if key not in (
+                          "market_evidence",
+                          "short_evidence",
+                          "inherited_discovery_candidate",
+                      )
+                  }
+
+              save("short-integration-report-v227.json", report)
+
+              save(
+                  "short-integration-compact-v227.json",
+                  {
+                      "summary": summary,
+                      "results": [
+                          compact(row) for row in results
+                      ],
+                      "preliminary_matches": [
+                          compact(row) for row in matches
+                      ],
+                  },
+              )
+
+              save(
+                  "short-integration-diagnostic-v227.json",
+                  summary,
+              )
+
+              save(
+                  "short-integration-memory-v227.json",
+                  {
+                      "version": VERSION,
+                      "discovery_memory": load(
+                          DISCOVERY,
+                          "market-discovery-memory-v226.json",
+                      ),
+                      "integration_results": report,
+                      "missing_is_not_zero": True,
+                      "final_verified_matches": 0,
+                  },
+              )
+
+              save(
+                  "short-integration-manifest-v227.json",
+                  {
+                      "version": VERSION,
+                      "discovery_source_hashes": discovery_before,
+                      "short_source_hashes": short_before,
+                      "new_source_hashes": snapshot(RAW),
+                  },
+              )
+
+              print(json.dumps(summary, indent=2))
+              print("V2.2.7 SOFTWARE TESTS PASSED")
+
+              if not summary["integration_data_test_passed"]:
+                  print(
+                      "WARNING: LIVE INTEGRATION REQUIRES REVIEW"
+                  )
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Run Short Integration V2.2.7
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -u short-integration-v227.py
+
+      - name: Show Integrated Results
+        run: |
+          cat short-integration-compact-v227.json
+
+      - name: Upload Compact Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-integration-v227-compact
+          path: |
+            short-integration-compact-v227.json
+            short-integration-diagnostic-v227.json
+          retention-days: 90
+
+      - name: Upload Integration Memory
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-integration-v227-memory
+          path: short-integration-memory-v227.json
+          retention-days: 90
+
+      - name: Upload Full Integration Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-integration-v227-report
+          path: |
+            short-integration-v227.py
+            short-integration-*-v227.json
+            integration-sources-v227/
+            inherited-discovery/
+            inherited-short/
+          retention-days: 90
+
+      - name: Validate Live Integration
+        run: |
+          python - <<'PY'
+          import json
+
+          with open(
+              "short-integration-diagnostic-v227.json",
+              encoding="utf-8",
+          ) as file:
+              summary = json.load(file)
+
+          assert summary["test_passed"]
+          assert summary["missing_is_not_zero"]
+          assert summary["inherited_files_unchanged"]
+          assert summary["final_verified_matches"] == 0
+          assert summary["integration_data_test_passed"], (
+              "Live integration requires review. "
+              "Diagnostic artifacts have been preserved."
+          )
+
+          print("V2.2.7 LIVE INTEGRATION PASSED")
+          PY
