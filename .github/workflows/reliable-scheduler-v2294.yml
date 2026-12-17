@@ -1,0 +1,93 @@
+name: Abu Hisham V2.2.9.4 Reliable Scheduler
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '3,13,23,33,43,53 * * * *'
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: abu-hisham-scheduler-v2293
+  cancel-in-progress: false
+
+jobs:
+  schedule-scanner:
+    if: github.event_name == 'workflow_dispatch' || github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TARGET_WORKFLOW: smart-continuous-scanner-v2292.yml
+      TARGET_BRANCH: main
+      MIN_INTERVAL_SECONDS: "1800"
+
+    steps:
+      - name: Reliable scheduler check
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          api="repos/$GH_REPO/actions/workflows/$TARGET_WORKFLOW"
+          state=$(gh api "$api" --jq '.state')
+
+          if [[ "$state" != "active" ]]; then
+            echo "::error::Scanner workflow is not active."
+            exit 1
+          fi
+
+          for status in queued in_progress requested waiting pending; do
+            count=$(gh api --method GET "$api/runs" \
+              -f status="$status" -f per_page=1 \
+              --jq '.total_count')
+
+            if [[ "$count" -gt 0 ]]; then
+              echo "SKIPPED: scanner already active ($status)."
+              exit 0
+            fi
+          done
+
+          latest=$(gh api --method GET "$api/runs" \
+            -f branch="$TARGET_BRANCH" -f per_page=1 \
+            --jq '.workflow_runs[0] | [.conclusion // "unknown", .created_at // "unknown"] | @tsv')
+
+          IFS=$'\t' read -r conclusion created_at <<< "$latest"
+
+          if [[ "$conclusion" != "success" ]]; then
+            echo "::error::Last scanner cycle needs review ($conclusion)."
+            exit 1
+          fi
+
+          if [[ -z "$created_at" || "$created_at" == "unknown" ]]; then
+            echo "::error::Last scanner timestamp missing."
+            exit 1
+          fi
+
+          last_epoch=$(date -u -d "$created_at" +%s)
+          now_epoch=$(date -u +%s)
+          elapsed=$((now_epoch - last_epoch))
+
+          if (( elapsed < 0 )); then
+            echo "::error::Invalid scanner timestamp."
+            exit 1
+          fi
+
+          echo "SECONDS_SINCE_LAST_CYCLE=$elapsed"
+
+          if (( elapsed < MIN_INTERVAL_SECONDS )); then
+            echo "SKIPPED: 30-minute safety interval."
+            exit 0
+          fi
+
+          gh workflow run "$TARGET_WORKFLOW" \
+            --repo "$GH_REPO" \
+            --ref "$TARGET_BRANCH" \
+            -f batch_size=100 \
+            -f retry_limit=20
+
+          echo "V2.2.9.4 DISPATCH ACCEPTED"
+          echo "Check V2.2.9.2 for actual scanner results."
