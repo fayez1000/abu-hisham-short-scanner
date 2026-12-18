@@ -1,0 +1,125 @@
+name: Abu Hisham V2.2.9.5 Short Source Inspection
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  inspect-short-source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Restore previous scanner report
+        uses: actions/download-artifact@v4
+        with:
+          name: continuous-scanner-report-v2292
+          path: inspection-artifact
+          github-token: ${{ github.token }}
+          run-id: "50297878674"
+
+      - name: Inspect original short engine
+        run: |
+          python3 - <<'PY'
+          import ast
+          import os
+          import json
+          import hashlib
+          from pathlib import Path
+
+          root = Path("inspection-artifact")
+
+          files = list(root.rglob(
+              "short-integration-original-v2292.py"
+          ))
+
+          assert len(files) == 1, (
+              "Original short engine not found"
+          )
+
+          path = files[0]
+          source = path.read_text(encoding="utf-8")
+
+          digest = hashlib.sha256(
+              path.read_bytes()
+          ).hexdigest()
+
+          manifests = list(root.rglob(
+              "short-recovery-patch-v2292.json"
+          ))
+
+          assert len(manifests) == 1
+
+          manifest = json.loads(
+              manifests[0].read_text()
+          )
+
+          assert digest == manifest["original_sha256"]
+
+          tree = ast.parse(source)
+
+          functions = {
+              node.name: node
+              for node in tree.body
+              if isinstance(node, ast.FunctionDef)
+          }
+
+          assert "fetch_short" in functions
+
+          lines = [
+              "VERSION: SHORT-SOURCE-INSPECTION-V2.2.9.5",
+              "ORIGINAL ENGINE HASH VERIFIED: TRUE",
+              "SOURCE FILE: " + path.name,
+              "LIVE SOURCE REQUESTS: 0",
+              "",
+              "=== IMPORTS ==="
+          ]
+
+          for node in tree.body:
+              if isinstance(node, (ast.Import, ast.ImportFrom)):
+                  lines.append(ast.get_source_segment(source, node))
+
+          lines.extend([
+              "",
+              "=== AVAILABLE FUNCTIONS ===",
+              ", ".join(functions),
+              "",
+              "=== ORIGINAL FETCH_SHORT FUNCTION ===",
+              ast.get_source_segment(
+                  source,
+                  functions["fetch_short"]
+              )
+          ])
+
+          for name, node in functions.items():
+              if name == "fetch_short":
+                  continue
+
+              if name.startswith(("load_", "fetch_", "download_")):
+                  lines.extend([
+                      "",
+                      "=== " + name.upper() + " ===",
+                      ast.get_source_segment(source, node)
+                  ])
+
+          report = "\n".join(lines)
+
+          print(report)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as output:
+              output.write(
+                  "## Short Source Inspection V2.2.9.5\n\n"
+              )
+              output.write("```text\n")
+              output.write(report)
+              output.write("\n```\n")
+
+          print("SHORT SOURCE INSPECTION PASSED")
+          PY
