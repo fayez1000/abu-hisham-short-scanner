@@ -136,11 +136,52 @@ jobs:
         env:
           PARENT_RUN: ${{ steps.parent.outputs.run_id }}
         run: |
+          cat > memory_schema_v2297.py <<'PY'
+          import json
+
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise ValueError("Duplicate JSON key: " + key)
+                  result[key] = value
+              return result
+
+          def read_symbols(path):
+              data = json.loads(
+                  path.read_text(encoding="utf-8"),
+                  object_pairs_hook=unique_object
+              )
+              rows = data["results"]
+              print("MEMORY RESULTS TYPE:", type(rows).__name__)
+
+              if isinstance(rows, dict):
+                  values = []
+                  for symbol, row in rows.items():
+                      assert isinstance(row, dict), "Invalid keyed memory record"
+                      if "symbol" in row:
+                          assert row["symbol"] == symbol, "Memory identity mismatch"
+                      values.append(symbol)
+              elif isinstance(rows, list):
+                  assert all(isinstance(row, dict) for row in rows), "Invalid list records"
+                  values = [row["symbol"] for row in rows]
+              else:
+                  raise ValueError("Unsupported memory results format")
+
+              assert all(
+                  isinstance(s, str) and s and s == s.strip()
+                  for s in values
+              ), "Invalid memory symbol"
+              assert len(values) == len(set(values)), "Duplicate memory symbol"
+              return set(values)
+          PY
+
           python3 - <<'PY'
           import json
           import hashlib
           import os
           from pathlib import Path
+          from memory_schema_v2297 import read_symbols
 
           name = "market-discovery-memory-v226.json"
           memory = Path("v2297-parent-memory") / name
@@ -150,14 +191,13 @@ jobs:
               "Memory differs from its validated checkpoint"
           )
 
-          rows = json.loads(memory.read_text())["results"]
-          symbols = [row["symbol"] for row in rows]
-          assert all(isinstance(s, str) and s.strip() for s in symbols)
-          assert len(symbols) == len(set(symbols))
+          print("MEMORY AND CHECKPOINT BYTES MATCH")
+          symbols = read_symbols(memory)
           assert len(symbols) >= 3699, "Memory rollback detected"
 
           summary = {
               "version": "ISOLATED-DISCOVERY-V2.2.9.7",
+              "patch": "MEMORY-SCHEMA-FIX-1",
               "memory_run_id": os.environ["PARENT_RUN"],
               "memory_symbols": len(symbols),
               "memory_sha256": hashlib.sha256(memory.read_bytes()).hexdigest(),
@@ -359,18 +399,12 @@ jobs:
           import json
           import os
           from pathlib import Path
+          from memory_schema_v2297 import read_symbols
 
           name = "market-discovery-memory-v226.json"
 
-          def symbols(path):
-              rows = json.loads(path.read_text())["results"]
-              values = [row["symbol"] for row in rows]
-              assert all(isinstance(s, str) and s.strip() for s in values)
-              assert len(values) == len(set(values))
-              return set(values)
-
-          before = symbols(Path("v2297-parent-memory") / name)
-          after = symbols(Path(name))
+          before = read_symbols(Path("v2297-parent-memory") / name)
+          after = read_symbols(Path(name))
 
           assert before.issubset(after), "Previous symbols lost"
           assert not Path("v2297-blocked-short-request.log").exists(), (
@@ -379,6 +413,7 @@ jobs:
 
           summary = {
               "version": "ISOLATED-DISCOVERY-V2.2.9.7",
+              "patch": "MEMORY-SCHEMA-FIX-1",
               "memory_run_id": os.environ["MEMORY_RUN_ID"],
               "previous_memory_symbols": len(before),
               "current_memory_symbols": len(after),
