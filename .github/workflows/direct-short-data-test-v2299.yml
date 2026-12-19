@@ -1,0 +1,123 @@
+name: Abu Hisham V2.2.9.9 Direct Short Data Test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ibkr-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Test official IBKR file
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import math
+          import re
+          from datetime import datetime
+          from html.parser import HTMLParser
+          from urllib.parse import urljoin, urlsplit
+          from urllib.request import build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError
+
+          INDEX = "https://www.interactivebrokers.com/en/shortstock/shortstock_files.php"
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          opener = build_opener(NoRedirect())
+
+          def get(url, limit):
+              print("REQUEST:", urlsplit(url).path, flush=True)
+              try:
+                  with opener.open(url, timeout=30) as response:
+                      print("HTTP:", response.status, flush=True)
+                      data = response.read(limit + 1)
+              except HTTPError as exc:
+                  raise SystemExit(f"HTTP {exc.code}: stopped without retrying or following redirects")
+              if not data or len(data) > limit:
+                  raise ValueError("Empty or oversized response")
+              return data
+
+          class Links(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.files = set()
+
+              def handle_starttag(self, tag, attrs):
+                  href = dict(attrs).get("href")
+                  if tag == "a" and href:
+                      url = urljoin(INDEX, href)
+                      p = urlsplit(url)
+                      if p.scheme == "https" and p.netloc == "www.interactivebrokers.com" and p.path == "/shortstock/usa.txt":
+                          self.files.add(url)
+
+          def fields(line):
+              result = line.split("|")
+              return result[:-1] if result[-1] == "" else result
+
+          def inspect(raw):
+              lines = [s for s in raw.decode("utf-8-sig", errors="replace").splitlines() if s.strip()]
+              if len(lines) < 4 or not lines[0].startswith("#BOF|"):
+                  raise ValueError("Not an IBKR data file")
+              stamp = fields(lines[0])
+              datetime.strptime(" ".join(stamp[1:]), "%Y.%m.%d %H:%M:%S")
+              header = fields(lines[1].lstrip("#"))
+              required = ["SYM", "CUR", "CON", "ISIN", "FEERATE", "AVAILABLE"]
+              if len(header) != len(set(header)) or not set(required).issubset(header):
+                  raise ValueError("Unexpected columns")
+              records = lines[2:-1]
+              if fields(lines[-1]) != ["#EOF", str(len(records))]:
+                  raise ValueError("File footer or row count mismatch")
+              counts = dict(total_rows=len(records), usd_rows=0, usd_numeric_available=0,
+                            usd_zero_available=0, usd_1_to_10000=0, usd_above_10000=0,
+                            usd_unknown_available=0, usd_numeric_fee=0)
+              for line in records:
+                  values = fields(line)
+                  if line.startswith("#") or len(values) != len(header):
+                      raise ValueError("Malformed data row")
+                  row = dict(zip(header, values))
+                  if row["CUR"].strip() != "USD":
+                      continue
+                  counts["usd_rows"] += 1
+                  available = row["AVAILABLE"].strip()
+                  if re.fullmatch(r"[0-9]+", available):
+                      n = int(available)
+                      counts["usd_numeric_available"] += 1
+                      bucket = "usd_zero_available" if n == 0 else (
+                          "usd_1_to_10000" if n <= 10000 else "usd_above_10000")
+                      counts[bucket] += 1
+                  else:
+                      counts["usd_unknown_available"] += 1
+                  try:
+                      if math.isfinite(float(row["FEERATE"])):
+                          counts["usd_numeric_fee"] += 1
+                  except ValueError:
+                      pass
+              if not counts["usd_numeric_available"]:
+                  raise ValueError("No valid USD availability values")
+              return stamp, counts
+
+          links = Links()
+          links.feed(get(INDEX, 3_000_000).decode("utf-8", errors="replace"))
+          if len(links.files) != 1:
+              raise SystemExit("Expected exactly one official USA download link")
+          raw = get(links.files.pop(), 10_000_000)
+          stamp, counts = inspect(raw)
+          print(json.dumps({
+              "version": "DIRECT-SHORT-TEST-V2.2.9.9",
+              "file_header_timestamp": "|".join(stamp[1:]),
+              "sha256": hashlib.sha256(raw).hexdigest(),
+              **counts,
+              "source_file_validated": True,
+              "missing_is_not_zero": True,
+              "market_filters_applied": False,
+              "final_verified_matches": 0,
+              "scanner_memory_modified": False
+          }, indent=2))
+          PY
