@@ -1,0 +1,509 @@
+name: Abu Hisham V2.2.10.0 Market Short Join Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  join-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Read exact validated market memory
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          def gh(*args):
+              return subprocess.check_output(
+                  ["gh", *args, "--repo", repo], text=True
+              )
+
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise ValueError("Duplicate JSON key: " + key)
+                  result[key] = value
+              return result
+
+          runs = json.loads(gh(
+              "run", "list", "--workflow",
+              "smart-continuous-scanner-v2297.yml",
+              "--branch", "main", "--status", "completed",
+              "--limit", "100", "--json",
+              "databaseId,displayTitle,conclusion,createdAt"
+          ))
+
+          scans = [
+              r for r in runs
+              if r["displayTitle"] == "V2.2.9.7 scan"
+          ]
+
+          assert scans, "No completed market scan"
+
+          run = max(
+              scans,
+              key=lambda r: (r["createdAt"], r["databaseId"])
+          )
+
+          assert run["conclusion"] == "success", (
+              "Latest completed scan requires review"
+          )
+
+          rid = str(run["databaseId"])
+
+          for kind in ("memory", "checkpoint"):
+              gh(
+                  "run", "download", rid, "--name",
+                  "continuous-discovery-" + kind + "-v2297",
+                  "--dir", "join-" + kind
+              )
+
+          name = "market-discovery-memory-v226.json"
+          memory = (Path("join-memory") / name).read_bytes()
+          checkpoint = Path("join-checkpoint")
+
+          assert memory == (checkpoint / name).read_bytes()
+
+          rows = json.loads(
+              memory,
+              object_pairs_hook=unique_object
+          )["results"]
+
+          assert isinstance(rows, dict)
+
+          assert all(
+              isinstance(s, str)
+              and s
+              and s == s.strip()
+              and isinstance(r, dict)
+              and r.get("symbol", s) == s
+              for s, r in rows.items()
+          )
+
+          d = json.loads(
+              (checkpoint / "isolated-diagnostic-v2297.json").read_text()
+          )
+
+          assert d["version"] == "ISOLATED-DISCOVERY-V2.2.9.7"
+          assert d["patch"] == "MEMORY-PATH-FIX-2"
+          assert d["previous_symbols_preserved"] is True
+          assert d["checkpoint_validated"] is True
+          assert d["short_stage_executed"] is False
+          assert d["short_source_paused"] is True
+          assert d["missing_is_not_zero"] is True
+          assert d["current_memory_symbols"] == len(rows) >= 6200
+
+          m = json.loads(
+              (checkpoint / "market-discovery-diagnostic-v226.json").read_text()
+          )
+
+          m = m.get("summary", m)
+
+          assert m["total_accounted_symbols"] == len(rows)
+
+          total = m["universe_symbols"]
+          remaining = m["remaining_symbols"]
+
+          assert type(total) is int
+          assert type(remaining) is int
+          assert remaining >= 0
+          assert len(rows) + remaining == total
+
+          meta = dict(
+              memory_run_id=rid,
+              memory_symbols=len(rows),
+              universe_symbols=total,
+              remaining_symbols=remaining,
+              memory_sha256=hashlib.sha256(memory).hexdigest(),
+              checkpoint_verified=True
+          )
+
+          Path("join-meta.json").write_text(json.dumps(meta))
+
+          print(json.dumps(meta, indent=2))
+          PY
+
+      - name: Inspect actual market record fields
+        run: |
+          python3 - <<'PY'
+          import json
+          from collections import Counter
+          from pathlib import Path
+
+          rows = json.loads(
+              Path("join-memory/market-discovery-memory-v226.json").read_text()
+          )["results"]
+
+          aliases = {
+              "market_cap": {
+                  "marketcap", "marketcapusd"
+              },
+              "currency": {
+                  "currency", "cur", "marketcapcurrency"
+              },
+              "exchange": {
+                  "exchange", "exchangename",
+                  "fullexchangename", "venue"
+              },
+              "security_type": {
+                  "quotetype", "securitytype",
+                  "instrumenttype", "type"
+              },
+              "status": {
+                  "status", "reason", "classification",
+                  "eligible", "marketdataavailable"
+              },
+              "identity": {
+                  "symbol", "isin", "figi", "name",
+                  "companyname", "shortname", "longname", "cik"
+              },
+              "date": {
+                  "checkedat", "updatedat", "timestamp",
+                  "asof", "datadate", "fetchedat", "date"
+              }
+          }
+
+          top = Counter()
+          found = {group: {} for group in aliases}
+
+          def walk(row, prefix=""):
+              for key, value in row.items():
+                  path = prefix + key
+
+                  norm = "".join(
+                      c for c in key.lower()
+                      if c.isalnum()
+                  )
+
+                  if isinstance(value, dict):
+                      if prefix.count(".") < 4:
+                          walk(value, path + ".")
+
+                  elif not isinstance(value, list):
+                      for group, names in aliases.items():
+                          if norm in names:
+
+                              entry = found[group].setdefault(
+                                  path,
+                                  {
+                                      "present": 0,
+                                      "non_null": 0,
+                                      "examples": []
+                                  }
+                              )
+
+                              entry["present"] += 1
+
+                              if value is not None:
+                                  entry["non_null"] += 1
+
+                                  example = (
+                                      value if not isinstance(value, str)
+                                      else value[:100]
+                                  )
+
+                                  if (
+                                      len(entry["examples"]) < 2
+                                      and example not in entry["examples"]
+                                  ):
+                                      entry["examples"].append(example)
+
+          for row in rows.values():
+              top.update(row.keys())
+              walk(row)
+
+          report = {
+              "memory_symbols": len(rows),
+              "top_level_fields": dict(top),
+              "observed_field_paths": found
+          }
+
+          print(json.dumps(report, indent=2, ensure_ascii=True))
+
+          with open("join-schema.json", "w") as f:
+              json.dump(report, f, indent=2)
+          PY
+
+      - name: Test IBKR exact symbol overlap
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import math
+          import os
+          import re
+          from collections import defaultdict
+          from datetime import datetime
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import urljoin, urlsplit
+          from urllib.request import build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError
+
+          INDEX = "https://www.interactivebrokers.com/en/shortstock/shortstock_files.php"
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          opener = build_opener(NoRedirect())
+
+          def get(url, limit):
+              print("REQUEST:", urlsplit(url).path, flush=True)
+
+              try:
+                  with opener.open(url, timeout=30) as response:
+                      print("HTTP:", response.status, flush=True)
+                      data = response.read(limit + 1)
+
+              except HTTPError as exc:
+                  raise SystemExit(
+                      f"HTTP {exc.code}: stopped without retry or redirect"
+                  )
+
+              if not data or len(data) > limit:
+                  raise ValueError("Empty or oversized response")
+
+              return data
+
+          class Links(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.files = set()
+
+              def handle_starttag(self, tag, attrs):
+                  href = dict(attrs).get("href")
+
+                  if tag == "a" and href:
+                      url = urljoin(INDEX, href)
+                      p = urlsplit(url)
+
+                      if (
+                          p.scheme == "https"
+                          and p.netloc == "www.interactivebrokers.com"
+                          and p.path == "/shortstock/usa.txt"
+                      ):
+                          self.files.add(url)
+
+          def fields(line):
+              result = line.split("|")
+
+              return (
+                  result[:-1]
+                  if result[-1] == ""
+                  else result
+              )
+
+          def parse(raw):
+              lines = [
+                  s for s in raw.decode(
+                      "utf-8-sig", errors="replace"
+                  ).splitlines()
+                  if s.strip()
+              ]
+
+              assert len(lines) >= 4
+              assert lines[0].startswith("#BOF|")
+
+              stamp = fields(lines[0])
+
+              datetime.strptime(
+                  " ".join(stamp[1:]),
+                  "%Y.%m.%d %H:%M:%S"
+              )
+
+              header = fields(lines[1].lstrip("#"))
+
+              required = {
+                  "SYM", "CUR", "CON", "ISIN",
+                  "FEERATE", "AVAILABLE", "NAME", "FIGI"
+              }
+
+              assert len(header) == len(set(header))
+              assert required.issubset(header)
+
+              records = lines[2:-1]
+
+              assert fields(lines[-1]) == [
+                  "#EOF", str(len(records))
+              ]
+
+              grouped = defaultdict(list)
+
+              unknown = 0
+              numeric = 0
+              usd = 0
+              low_rows = 0
+              blank_low = 0
+
+              for line in records:
+                  values = fields(line)
+
+                  assert not line.startswith("#")
+                  assert len(values) == len(header)
+
+                  row = dict(zip(header, values))
+
+                  symbol = row["SYM"].strip()
+
+                  if symbol:
+                      grouped[symbol].append(row)
+
+                  if row["CUR"].strip() != "USD":
+                      continue
+
+                  usd += 1
+
+                  value = row["AVAILABLE"].strip()
+
+                  if not re.fullmatch(r"[0-9]+", value):
+                      unknown += 1
+                      continue
+
+                  numeric += 1
+
+                  if int(value) <= 10000:
+                      low_rows += 1
+
+                      if not symbol:
+                          blank_low += 1
+
+              assert numeric > 0
+              assert usd == numeric + unknown
+
+              return (
+                  stamp, records, grouped,
+                  usd, unknown, low_rows, blank_low
+              )
+
+          def low(row):
+              v = row["AVAILABLE"].strip()
+
+              return (
+                  row["CUR"].strip() == "USD"
+                  and bool(re.fullmatch(r"[0-9]+", v))
+                  and int(v) <= 10000
+              )
+
+          def join(grouped, market):
+
+              candidates = {
+                  s for s, rows in grouped.items()
+                  if any(low(r) for r in rows)
+              }
+
+              overlap = candidates & market.keys()
+
+              ambiguous = {
+                  s for s in overlap
+                  if len(grouped[s]) != 1
+              }
+
+              single = overlap - ambiguous
+
+              fees = 0
+
+              for s in single:
+                  try:
+                      fees += math.isfinite(
+                          float(grouped[s][0]["FEERATE"])
+                      )
+                  except ValueError:
+                      pass
+
+              return {
+                  "unique_low_short_symbols": len(candidates),
+                  "low_short_symbols_in_memory": len(overlap),
+                  "low_short_symbols_not_in_memory": len(candidates - overlap),
+                  "ambiguous_ibkr_symbols_in_memory": len(ambiguous),
+                  "single_row_exact_symbol_candidates": len(single),
+                  "single_row_candidates_with_numeric_fee": fees
+              }
+
+          links = Links()
+
+          links.feed(
+              get(INDEX, 3_000_000).decode(
+                  "utf-8", errors="replace"
+              )
+          )
+
+          assert len(links.files) == 1, (
+              "Expected one official USA file link"
+          )
+
+          raw = get(links.files.pop(), 10_000_000)
+
+          (
+              stamp, records, grouped,
+              usd, unknown, low_rows, blank_low
+          ) = parse(raw)
+
+          path = Path(
+              "join-memory/market-discovery-memory-v226.json"
+          )
+
+          memory = path.read_bytes()
+
+          market = json.loads(memory)["results"]
+
+          meta = json.loads(
+              Path("join-meta.json").read_text()
+          )
+
+          assert hashlib.sha256(memory).hexdigest() == meta["memory_sha256"]
+
+          assert path.read_bytes() == Path(
+              "join-checkpoint/market-discovery-memory-v226.json"
+          ).read_bytes()
+
+          report = {
+              "version": "MARKET-SHORT-JOIN-TEST-V2.2.10.0",
+              **meta,
+              "ibkr_file_timestamp": "|".join(stamp[1:]),
+              "ibkr_sha256": hashlib.sha256(raw).hexdigest(),
+              "ibkr_total_rows": len(records),
+              "ibkr_usd_rows": usd,
+              "ibkr_usd_unknown_available": unknown,
+              "ibkr_usd_0_to_10000_rows": low_rows,
+              "ibkr_low_rows_without_symbol": blank_low,
+              **join(grouped, market),
+              "source_file_validated": True,
+              "missing_is_not_zero": True,
+              "identity_verified": False,
+              "market_filters_applied": False,
+              "final_verified_matches": 0,
+              "scanner_memory_modified": False
+          }
+
+          out = json.dumps(report, indent=2)
+
+          print(out)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## Market Short Join Test V2.2.10.0\n\n")
+              f.write("```json\n" + out + "\n```\n")
+              f.write("## Market memory schema\n\n")
+              f.write(
+                  "```json\n"
+                  + Path("join-schema.json").read_text()
+                  + "\n```\n"
+              )
+
+          print("READ-ONLY JOIN TEST PASSED")
+          PY
