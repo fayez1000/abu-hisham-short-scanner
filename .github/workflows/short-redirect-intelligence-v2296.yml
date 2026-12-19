@@ -1,0 +1,419 @@
+name: Abu Hisham V2.2.9.6 Short Redirect Intelligence
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  redirect-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Restore previous scanner report
+        uses: actions/download-artifact@v4
+        with:
+          name: continuous-scanner-report-v2292
+          path: inspection-artifact
+          github-token: ${{ github.token }}
+          run-id: "50297878674"
+
+      - name: Analyze saved redirect evidence
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import json
+          import hashlib
+          from pathlib import Path
+          from collections import Counter
+          from urllib.parse import urlsplit, urljoin
+          from html.parser import HTMLParser
+
+          VERSION = "SHORT-REDIRECT-INTELLIGENCE-V2.2.9.6"
+          ROOT = Path("inspection-artifact").resolve()
+
+          def find_file(name):
+
+              files = list(ROOT.rglob(name))
+
+              assert len(files) == 1, (
+                  f"Expected one file: {name}"
+              )
+
+              return files[0]
+
+          audit = find_file(
+              "short-recovery-attempts-v2292.jsonl"
+          )
+
+          attempts = [
+              json.loads(line)
+              for line in audit.read_text(
+                  encoding="utf-8"
+              ).splitlines()
+              if line.strip()
+          ]
+
+          assert attempts
+
+          status_counts = Counter(
+              str(row.get("http_status"))
+              for row in attempts
+          )
+
+          redirects = [
+              row for row in attempts
+              if row.get("http_status") == 307
+          ]
+
+          assert redirects, "No HTTP 307 evidence"
+
+          first_index = next(
+              i for i, row in enumerate(attempts)
+              if row.get("http_status") == 307
+          )
+
+          before = attempts[:first_index]
+          after = attempts[first_index:]
+
+          last_success = next(
+              (
+                  row for row in reversed(before)
+                  if row.get("http_status") == 200
+              ),
+              None
+          )
+
+          streak = 0
+          longest_streak = 0
+
+          for row in attempts:
+
+              if row.get("http_status") == 307:
+                  streak += 1
+                  longest_streak = max(
+                      longest_streak, streak
+                  )
+              else:
+                  streak = 0
+
+          MARKERS = {
+              "RATE_LIMIT_HINT": (
+                  "too many requests",
+                  "rate limit",
+                  "rate_limit",
+                  "rate-limit",
+                  "request limit"
+              ),
+              "CHALLENGE_HINT": (
+                  "captcha",
+                  "verify you are human",
+                  "checking your browser",
+                  "just a moment...",
+                  "security challenge"
+              ),
+              "ACCESS_RESTRICTION_HINT": (
+                  "access denied",
+                  "forbidden",
+                  "access restricted",
+                  "request blocked"
+              ),
+              "AUTHENTICATION_HINT": (
+                  "sign in",
+                  "log in",
+                  "login required",
+                  "authentication required"
+              ),
+              "TEMPORARY_REDIRECT_HINT": (
+                  "temporary redirect",
+                  "temporarily moved",
+                  "redirecting"
+              ),
+              "COOLDOWN_HINT": (
+                  "try again later",
+                  "retry later",
+                  "retry-after"
+              )
+          }
+
+          class RedirectParser(HTMLParser):
+
+              def __init__(self):
+
+                  super().__init__()
+                  self.targets = []
+
+              def handle_starttag(self, tag, attrs):
+
+                  attrs = dict(attrs)
+
+                  if (
+                      tag.lower() == "meta"
+                      and str(
+                          attrs.get("http-equiv", "")
+                      ).lower() == "refresh"
+                  ):
+
+                      content = attrs.get("content") or ""
+
+                      match = re.search(
+                          r"url\s*=\s*(.+)",
+                          content,
+                          re.IGNORECASE
+                      )
+
+                      if match:
+                          self.targets.append(
+                              match.group(1).strip(
+                                  " '\""
+                              )
+                          )
+
+          def target_category(target, original):
+
+              try:
+
+                  destination = urlsplit(
+                      urljoin(original or "", target)
+                  )
+
+                  origin = urlsplit(original or "")
+
+                  if destination.scheme not in (
+                      "http", "https"
+                  ):
+                      return "UNSUPPORTED_SCHEME"
+
+                  path = destination.path.lower()
+
+                  if any(word in path for word in (
+                      "captcha",
+                      "challenge",
+                      "verify"
+                  )):
+                      return "CHALLENGE_DESTINATION"
+
+                  if any(word in path for word in (
+                      "login",
+                      "signin",
+                      "sign-in",
+                      "auth"
+                  )):
+                      return "AUTH_DESTINATION"
+
+                  if any(word in path for word in (
+                      "rate-limit",
+                      "blocked",
+                      "denied"
+                  )):
+                      return "RESTRICTION_DESTINATION"
+
+                  if destination.hostname != origin.hostname:
+                      return "DIFFERENT_HOST"
+
+                  if destination.path == origin.path:
+                      return "SAME_HOST_SAME_PATH"
+
+                  return "SAME_HOST_DIFFERENT_PATH"
+
+              except Exception:
+                  return "DESTINATION_REVIEW"
+
+          markers = Counter()
+          destinations = Counter()
+          hashes = set()
+          sizes = []
+          samples = []
+          integrity_errors = 0
+          verified_documents = 0
+
+          for row in redirects:
+
+              relative = row.get("local_path")
+              expected_hash = row.get("document_sha256")
+
+              if not relative or not expected_hash:
+
+                  integrity_errors += 1
+                  continue
+
+              path = (ROOT / relative).resolve()
+
+              if not path.is_relative_to(ROOT):
+                  integrity_errors += 1
+                  continue
+
+              if not path.is_file():
+
+                  candidates = list(
+                      ROOT.rglob(Path(relative).name)
+                  )
+
+                  if len(candidates) != 1:
+
+                      integrity_errors += 1
+                      continue
+
+                  path = candidates[0].resolve()
+
+              if not path.is_relative_to(ROOT):
+                  integrity_errors += 1
+                  continue
+
+              body = path.read_bytes()
+
+              actual_hash = hashlib.sha256(
+                  body
+              ).hexdigest()
+
+              if actual_hash != expected_hash:
+
+                  integrity_errors += 1
+                  continue
+
+              verified_documents += 1
+              hashes.add(actual_hash)
+              sizes.append(len(body))
+
+              html = body.decode(
+                  "utf-8",
+                  errors="replace"
+              )
+
+              lowered = html.lower()
+
+              found = [
+                  name
+                  for name, phrases in MARKERS.items()
+                  if any(
+                      phrase in lowered
+                      for phrase in phrases
+                  )
+              ]
+
+              if not body.strip():
+                  found.append("EMPTY_BODY")
+
+              if not found:
+                  found.append("NO_KNOWN_MARKERS")
+
+              markers.update(found)
+
+              parser = RedirectParser()
+              parser.feed(html)
+
+              target_types = [
+                  target_category(
+                      target,
+                      row.get("source_url")
+                  )
+                  for target in parser.targets
+              ]
+
+              destinations.update(target_types)
+
+              if len(samples) < 5:
+
+                  samples.append({
+                      "symbol": row.get("symbol"),
+                      "http_status": 307,
+                      "body_bytes": len(body),
+                      "sha256_verified": True,
+                      "markers": found,
+                      "destination_hints": target_types
+                  })
+
+          def brief(row):
+
+              if row is None:
+                  return None
+
+              return {
+                  "symbol": row.get("symbol"),
+                  "http_status": row.get("http_status"),
+                  "retrieved_at": row.get("retrieved_at")
+              }
+
+          summary = {
+              "version": VERSION,
+              "source_report_run_id": "50297878674",
+              "offline_inspection": True,
+              "live_source_requests": 0,
+              "previous_versions_modified": False,
+              "memory_modified": False,
+              "total_http_attempts": len(attempts),
+              "http_status_counts": dict(status_counts),
+              "total_http_307": len(redirects),
+              "unique_redirect_symbols": len({
+                  row.get("symbol") for row in redirects
+              }),
+              "first_http_307": brief(redirects[0]),
+              "last_http_307": brief(redirects[-1]),
+              "last_http_200_before_redirect": brief(
+                  last_success
+              ),
+              "attempts_before_first_307": first_index,
+              "attempts_from_first_307": len(after),
+              "http_200_after_first_307": sum(
+                  row.get("http_status") == 200
+                  for row in after[1:]
+              ),
+              "longest_consecutive_307": longest_streak,
+              "verified_redirect_documents": verified_documents,
+              "unique_redirect_document_hashes": len(hashes),
+              "document_integrity_errors": integrity_errors,
+              "minimum_body_bytes": min(sizes) if sizes else None,
+              "maximum_body_bytes": max(sizes) if sizes else None,
+              "redirect_markers": dict(markers),
+              "body_destination_hints": dict(destinations),
+              "location_header_recorded": any(
+                  bool(row.get("location"))
+                  or bool(row.get("redirect_location"))
+                  for row in redirects
+              ),
+              "retry_after_header_recorded": any(
+                  bool(row.get("retry_after"))
+                  for row in redirects
+              ),
+              "root_cause_confirmed": False,
+              "missing_is_not_zero": True,
+              "evidence_complete": (
+                  verified_documents == len(redirects)
+                  and integrity_errors == 0
+              ),
+              "sample_evidence": samples
+          }
+
+          report = json.dumps(
+              summary,
+              indent=2,
+              ensure_ascii=False
+          )
+
+          print("=== REDIRECT INTELLIGENCE SUMMARY ===")
+          print(report)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as output:
+
+              output.write(
+                  "## Redirect Intelligence V2.2.9.6\n\n"
+              )
+
+              output.write("```json\n")
+              output.write(report)
+              output.write("\n```\n")
+
+          assert summary["evidence_complete"], (
+              "Archived evidence requires review"
+          )
+
+          print("V2.2.9.6 OFFLINE INSPECTION PASSED")
+          PY
