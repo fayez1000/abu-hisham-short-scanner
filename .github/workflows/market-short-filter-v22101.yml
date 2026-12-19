@@ -1,0 +1,598 @@
+name: Abu Hisham V2.2.10.1 Market Short Filter Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  filter-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Read exact validated market memory
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          def gh(*args):
+              return subprocess.check_output(
+                  ["gh", *args, "--repo", repo], text=True
+              )
+
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise ValueError("Duplicate JSON key: " + key)
+                  result[key] = value
+              return result
+
+          runs = json.loads(gh(
+              "run", "list", "--workflow",
+              "smart-continuous-scanner-v2297.yml",
+              "--branch", "main", "--status", "completed",
+              "--limit", "100", "--json",
+              "databaseId,displayTitle,conclusion,createdAt"
+          ))
+
+          scans = [r for r in runs
+                   if r["displayTitle"] == "V2.2.9.7 scan"]
+
+          assert scans, "No completed market scan"
+
+          run = max(
+              scans,
+              key=lambda r: (r["createdAt"], r["databaseId"])
+          )
+
+          assert run["conclusion"] == "success"
+          rid = str(run["databaseId"])
+
+          for kind in ("memory", "checkpoint"):
+              gh("run", "download", rid, "--name",
+                 "continuous-discovery-" + kind + "-v2297",
+                 "--dir", "join-" + kind)
+
+          name = "market-discovery-memory-v226.json"
+          memory = (Path("join-memory") / name).read_bytes()
+          checkpoint = Path("join-checkpoint")
+
+          assert memory == (checkpoint / name).read_bytes()
+
+          rows = json.loads(
+              memory,
+              object_pairs_hook=unique_object
+          )["results"]
+
+          assert isinstance(rows, dict)
+
+          assert all(
+              isinstance(s, str) and s and s == s.strip()
+              and isinstance(r, dict)
+              and r.get("symbol", s) == s
+              for s, r in rows.items()
+          )
+
+          d = json.loads(
+              (checkpoint / "isolated-diagnostic-v2297.json").read_text()
+          )
+
+          assert d["version"] == "ISOLATED-DISCOVERY-V2.2.9.7"
+          assert d["patch"] == "MEMORY-PATH-FIX-2"
+          assert d["previous_symbols_preserved"] is True
+          assert d["checkpoint_validated"] is True
+          assert d["short_stage_executed"] is False
+          assert d["short_source_paused"] is True
+          assert d["missing_is_not_zero"] is True
+          assert d["current_memory_symbols"] == len(rows) >= 6200
+
+          m = json.loads(
+              (checkpoint / "market-discovery-diagnostic-v226.json").read_text()
+          )
+
+          m = m.get("summary", m)
+
+          assert m["total_accounted_symbols"] == len(rows)
+
+          total = m["universe_symbols"]
+          remaining = m["remaining_symbols"]
+
+          assert type(total) is int
+          assert type(remaining) is int
+          assert remaining >= 0
+          assert len(rows) + remaining == total
+
+          meta = dict(
+              memory_run_id=rid,
+              memory_symbols=len(rows),
+              universe_symbols=total,
+              remaining_symbols=remaining,
+              memory_sha256=hashlib.sha256(memory).hexdigest(),
+              checkpoint_verified=True
+          )
+
+          Path("join-meta.json").write_text(json.dumps(meta))
+          print(json.dumps(meta, indent=2))
+          PY
+
+      - name: Filter matched market and short records
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import math
+          import os
+          import re
+          from collections import defaultdict, Counter
+          from datetime import datetime
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import urljoin, urlsplit
+          from urllib.request import build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError
+
+          INDEX = "https://www.interactivebrokers.com/en/shortstock/shortstock_files.php"
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          opener = build_opener(NoRedirect())
+
+          def get(url, limit):
+              print("REQUEST:", urlsplit(url).path, flush=True)
+
+              try:
+                  with opener.open(url, timeout=30) as response:
+                      print("HTTP:", response.status, flush=True)
+                      data = response.read(limit + 1)
+              except HTTPError as exc:
+                  raise SystemExit(
+                      f"HTTP {exc.code}: stopped without retry or redirect"
+                  )
+
+              if not data or len(data) > limit:
+                  raise ValueError("Empty or oversized response")
+
+              return data
+
+          class Links(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.files = set()
+
+              def handle_starttag(self, tag, attrs):
+                  href = dict(attrs).get("href")
+
+                  if tag == "a" and href:
+                      url = urljoin(INDEX, href)
+                      p = urlsplit(url)
+
+                      if (
+                          p.scheme == "https"
+                          and p.netloc == "www.interactivebrokers.com"
+                          and p.path == "/shortstock/usa.txt"
+                      ):
+                          self.files.add(url)
+
+          def fields(line):
+              result = line.split("|")
+              return result[:-1] if result[-1] == "" else result
+
+          def parse(raw):
+              lines = [
+                  s for s in raw.decode(
+                      "utf-8-sig", errors="replace"
+                  ).splitlines() if s.strip()
+              ]
+
+              assert len(lines) >= 4
+              assert lines[0].startswith("#BOF|")
+
+              stamp = fields(lines[0])
+
+              datetime.strptime(
+                  " ".join(stamp[1:]),
+                  "%Y.%m.%d %H:%M:%S"
+              )
+
+              header = fields(lines[1].lstrip("#"))
+
+              required = {
+                  "SYM", "CUR", "CON", "ISIN",
+                  "FEERATE", "AVAILABLE", "NAME", "FIGI"
+              }
+
+              assert len(header) == len(set(header))
+              assert required.issubset(header)
+
+              records = lines[2:-1]
+
+              assert fields(lines[-1]) == [
+                  "#EOF", str(len(records))
+              ]
+
+              grouped = defaultdict(list)
+
+              unknown = numeric = usd = low_rows = blank_low = 0
+
+              for line in records:
+                  values = fields(line)
+
+                  assert not line.startswith("#")
+                  assert len(values) == len(header)
+
+                  row = dict(zip(header, values))
+                  symbol = row["SYM"].strip()
+
+                  if symbol:
+                      grouped[symbol].append(row)
+
+                  if row["CUR"].strip() != "USD":
+                      continue
+
+                  usd += 1
+                  value = row["AVAILABLE"].strip()
+
+                  if not re.fullmatch(r"[0-9]+", value):
+                      unknown += 1
+                      continue
+
+                  numeric += 1
+
+                  if int(value) <= 10000:
+                      low_rows += 1
+
+                      if not symbol:
+                          blank_low += 1
+
+              assert numeric > 0
+              assert usd == numeric + unknown
+
+              return (
+                  stamp, records, grouped,
+                  usd, unknown, low_rows, blank_low
+              )
+
+          def low(row):
+              v = row["AVAILABLE"].strip()
+
+              return (
+                  row["CUR"].strip() == "USD"
+                  and bool(re.fullmatch(r"[0-9]+", v))
+                  and int(v) <= 10000
+              )
+
+          def number(v):
+              if isinstance(v, bool):
+                  return None
+
+              try:
+                  x = float(v)
+                  return x if math.isfinite(x) else None
+              except (TypeError, ValueError, OverflowError):
+                  return None
+
+          def norm(v):
+              return re.sub(
+                  r"[^A-Z0-9]", "",
+                  str(v or "").upper()
+              )
+
+          common = {
+              "NASDAQ": "NASDAQ",
+              "NASDAQGS": "NASDAQ",
+              "NASDAQGM": "NASDAQ",
+              "NASDAQCM": "NASDAQ",
+              "NASDAQGLOBALSELECTMARKET": "NASDAQ",
+              "NASDAQGLOBALMARKET": "NASDAQ",
+              "NASDAQCAPITALMARKET": "NASDAQ",
+              "NYSE": "NYSE",
+              "NYSEAMERICAN": "NYSE AMERICAN"
+          }
+
+          directory_map = {
+              **common,
+              "Q": "NASDAQ",
+              "G": "NASDAQ",
+              "S": "NASDAQ",
+              "N": "NYSE",
+              "A": "NYSE AMERICAN"
+          }
+
+          provider_map = {
+              **common,
+              "NMS": "NASDAQ",
+              "NGM": "NASDAQ",
+              "NCM": "NASDAQ",
+              "NYQ": "NYSE",
+              "ASE": "NYSE AMERICAN"
+          }
+
+          def filter_record(symbol, m, b):
+
+              cap = number(m.get("market_cap"))
+
+              if cap is None or cap <= 0:
+                  return "MISSING_OR_INVALID_CAP", None
+
+              if cap >= 5_000_000:
+                  return "CAP_AT_OR_ABOVE_LIMIT", None
+
+              if m.get("currency") != "USD":
+                  return "CURRENCY_NOT_USD_OR_MISSING", None
+
+              if m.get("quote_type") != "EQUITY":
+                  return "NOT_EQUITY_OR_MISSING", None
+
+              if m.get("directory_excluded") is not False:
+                  return "DIRECTORY_EXCLUDED_OR_UNKNOWN", None
+
+              d = directory_map.get(
+                  norm(m.get("directory_exchange"))
+              )
+
+              p = provider_map.get(
+                  norm(m.get("provider_exchange"))
+              )
+
+              if not d or not p:
+                  return "EXCHANGE_UNMAPPED_OR_MISSING", None
+
+              if d != p:
+                  return "EXCHANGE_DISAGREEMENT", None
+
+              review = []
+
+              status = m.get("instrument_review")
+              status = status if isinstance(status, dict) else {}
+
+              if m.get("provider_symbol") != symbol:
+                  review.append("PROVIDER_SYMBOL_REVIEW")
+
+              if m.get("equity_type_verified") is not True:
+                  review.append("EQUITY_TYPE_REVIEW")
+
+              if status.get("status") != "DIRECTORY_ELIGIBLE_FOR_REVIEW":
+                  review.append("INSTRUMENT_REVIEW")
+
+              if m.get("market_cap_independently_verified") is not True:
+                  review.append(
+                      "CAP_INDEPENDENT_VERIFICATION_REQUIRED"
+                  )
+
+              if m.get("market_session_validation_required") is not False:
+                  review.append("MARKET_SESSION_REVIEW")
+
+              fee = number(b.get("FEERATE"))
+
+              if fee is None:
+                  review.append("CTB_MISSING")
+
+              if not m.get("market_timestamp"):
+                  review.append("MARKET_TIMESTAMP_MISSING")
+
+              review.append("IDENTITY_VERIFICATION_REQUIRED")
+
+              return "PRELIMINARY", {
+                  "symbol": symbol,
+                  "market_cap_usd": cap,
+                  "exchange": d,
+                  "short_shares_available": int(
+                      b["AVAILABLE"].strip()
+                  ),
+                  "borrow_fee_pct": fee,
+                  "market_name": m.get("security_name"),
+                  "ibkr_name": b.get("NAME"),
+                  "ibkr_isin": b.get("ISIN"),
+                  "ibkr_figi": b.get("FIGI"),
+                  "market_timestamp": m.get("market_timestamp"),
+                  "retrieved_at": m.get("retrieved_at"),
+                  "directory_exchange": m.get("directory_exchange"),
+                  "provider_exchange": m.get("provider_exchange"),
+                  "provider_symbol": m.get("provider_symbol"),
+                  "review": review,
+                  "identity_verified": False,
+                  "final_verified": False
+              }
+
+          fixture = dict(
+              market_cap=4999999,
+              currency="USD",
+              quote_type="EQUITY",
+              directory_excluded=False,
+              directory_exchange="Q",
+              provider_exchange="NMS",
+              provider_symbol="TEST"
+          )
+
+          sample = {
+              "AVAILABLE": "0",
+              "CUR": "USD",
+              "FEERATE": ""
+          }
+
+          assert low(sample)
+          assert low({**sample, "AVAILABLE": "10000"})
+          assert not low({**sample, "AVAILABLE": "10001"})
+          assert not low({**sample, "AVAILABLE": ""})
+          assert not low({**sample, "AVAILABLE": "-1"})
+
+          for invalid in (
+              None, True, 0, -1,
+              float("nan"), float("inf"), 5000000
+          ):
+              assert filter_record(
+                  "TEST",
+                  {**fixture, "market_cap": invalid},
+                  sample
+              )[1] is None
+
+          assert filter_record(
+              "TEST", {**fixture, "currency": "EUR"}, sample
+          )[1] is None
+
+          assert filter_record(
+              "TEST", {**fixture, "quote_type": "ETF"}, sample
+          )[1] is None
+
+          assert filter_record(
+              "TEST",
+              {**fixture, "provider_exchange": "PNK"},
+              sample
+          )[1] is None
+
+          assert filter_record(
+              "TEST",
+              {**fixture, "provider_exchange": "NYQ"},
+              sample
+          )[1] is None
+
+          test = filter_record("TEST", fixture, sample)[1]
+
+          assert test["short_shares_available"] == 0
+          assert test["borrow_fee_pct"] is None
+          assert test["final_verified"] is False
+
+          print("FILTER SELF TESTS PASSED")
+
+          links = Links()
+
+          links.feed(
+              get(INDEX, 3_000_000).decode(
+                  "utf-8", errors="replace"
+              )
+          )
+
+          assert len(links.files) == 1
+
+          raw = get(links.files.pop(), 10_000_000)
+
+          (
+              stamp, records, grouped,
+              usd, unknown, low_rows, blank_low
+          ) = parse(raw)
+
+          path = Path(
+              "join-memory/market-discovery-memory-v226.json"
+          )
+
+          memory = path.read_bytes()
+          market = json.loads(memory)["results"]
+
+          meta = json.loads(
+              Path("join-meta.json").read_text()
+          )
+
+          assert hashlib.sha256(memory).hexdigest() == meta["memory_sha256"]
+
+          assert memory == Path(
+              "join-checkpoint/market-discovery-memory-v226.json"
+          ).read_bytes()
+
+          candidates = {
+              s for s, rows in grouped.items()
+              if any(low(r) for r in rows)
+          }
+
+          overlap = candidates & market.keys()
+
+          ambiguous = {
+              s for s in overlap
+              if len(grouped[s]) != 1
+          }
+
+          single = overlap - ambiguous
+
+          counts = Counter()
+          directory_codes = Counter()
+          provider_codes = Counter()
+          results = []
+
+          for s in sorted(single):
+              m = market[s]
+              b = grouped[s][0]
+
+              directory_codes[str(m.get("directory_exchange"))] += 1
+              provider_codes[str(m.get("provider_exchange"))] += 1
+
+              reason, result = filter_record(s, m, b)
+
+              counts[reason] += 1
+
+              if result is not None:
+                  results.append(result)
+
+          results.sort(
+              key=lambda r: (
+                  r["short_shares_available"],
+                  r["market_cap_usd"],
+                  r["symbol"]
+              )
+          )
+
+          assert sum(counts.values()) == len(single)
+          assert counts["PRELIMINARY"] == len(results)
+          assert path.read_bytes() == memory
+
+          report = {
+              "version": "MARKET-SHORT-FILTER-TEST-V2.2.10.1",
+              **meta,
+              "ibkr_file_timestamp": "|".join(stamp[1:]),
+              "ibkr_sha256": hashlib.sha256(raw).hexdigest(),
+              "ibkr_total_rows": len(records),
+              "ibkr_usd_unknown_available": unknown,
+              "unique_low_short_symbols": len(candidates),
+              "low_short_symbols_in_memory": len(overlap),
+              "low_short_symbols_not_in_memory": len(candidates - overlap),
+              "ambiguous_ibkr_symbols_in_memory": len(ambiguous),
+              "single_row_exact_symbol_candidates": len(single),
+              "directory_exchange_counts": dict(directory_codes),
+              "provider_exchange_counts": dict(provider_codes),
+              "first_filter_outcome_counts": dict(counts),
+              "preliminary_matches": len(results),
+              "preliminary_with_numeric_ctb": sum(
+                  r["borrow_fee_pct"] is not None
+                  for r in results
+              ),
+              "identity_verified": False,
+              "source_file_validated": True,
+              "market_filters_applied": True,
+              "missing_is_not_zero": True,
+              "final_verified_matches": 0,
+              "scanner_memory_modified": False
+          }
+
+          out = json.dumps(
+              report, indent=2, allow_nan=False
+          )
+
+          listing = json.dumps(
+              results, indent=2,
+              ensure_ascii=True, allow_nan=False
+          )
+
+          print(out)
+          print("PRELIMINARY MATCHES:")
+          print(listing)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## Market Short Filter Test V2.2.10.1\n\n")
+              f.write("```json\n" + out + "\n```\n")
+              f.write("## Preliminary candidates (not verified)\n\n")
+              f.write("```json\n" + listing + "\n```\n")
+
+          print("READ-ONLY FILTER TEST PASSED")
+          PY
