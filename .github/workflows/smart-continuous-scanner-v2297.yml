@@ -197,7 +197,7 @@ jobs:
 
           summary = {
               "version": "ISOLATED-DISCOVERY-V2.2.9.7",
-              "patch": "MEMORY-SCHEMA-FIX-1",
+              "patch": "MEMORY-PATH-FIX-2",
               "memory_run_id": os.environ["PARENT_RUN"],
               "memory_symbols": len(symbols),
               "memory_sha256": hashlib.sha256(memory.read_bytes()).hexdigest(),
@@ -367,7 +367,7 @@ jobs:
           PARENT_MEMORY_SOURCE: ${{ steps.parent.outputs.source }}
         run: |
           python inherited_runner_v2297.py "Restore validated recovery memory"
-          cmp market-discovery-memory-v226.json v2297-parent-memory/market-discovery-memory-v226.json
+          echo "Inherited memory restored; exact input verification follows preparation."
 
       - name: Prepare and test inherited market engines
         if: inputs.mode == 'scan'
@@ -376,6 +376,53 @@ jobs:
         run: |
           test "$MEMORY_RUN_ID" = "$EXPECTED_MEMORY_RUN"
           python inherited_runner_v2297.py "Prepare previous tested engines"
+
+          python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          from memory_schema_v2297 import read_symbols
+
+          name = "market-discovery-memory-v226.json"
+          parent = Path("v2297-parent-memory") / name
+          expected = parent.read_bytes()
+          originals = sorted(
+              p for p in Path("original-memory").rglob("*.json")
+              if p.is_file()
+          )
+
+          root_copy = Path(name)
+          candidates = originals + (
+              [root_copy] if root_copy.is_file() else []
+          )
+
+          matches = [
+              p for p in candidates if p.read_bytes() == expected
+          ]
+
+          if not matches:
+              print("RESTORED MEMORY PATHS:",
+                    [str(p) for p in candidates])
+              print("ALL MEMORY FILENAMES:",
+                    [str(p) for p in Path(".").rglob(name)])
+              raise AssertionError(
+                  "Exact restored memory not found after preparation"
+              )
+
+          for candidate in matches:
+              assert read_symbols(candidate) == read_symbols(parent)
+              print("VERIFIED RESTORED MEMORY PATH:", candidate)
+
+          if root_copy.is_file():
+              assert json.loads(root_copy.read_text()) == json.loads(expected), (
+                  "Prepared root memory differs from restored parent"
+              )
+
+          print("RESTORED MEMORY SHA256:",
+                hashlib.sha256(expected).hexdigest())
+          print("EXACT RESTORED MEMORY VERIFIED AFTER PREPARATION")
+          PY
+
           python inherited_runner_v2297.py "Build recovery policy V2.2.9.1"
           python inherited_runner_v2297.py "Apply resilient discovery patch"
           python inherited_runner_v2297.py "Run recovery engine regression tests"
@@ -413,7 +460,7 @@ jobs:
 
           summary = {
               "version": "ISOLATED-DISCOVERY-V2.2.9.7",
-              "patch": "MEMORY-SCHEMA-FIX-1",
+              "patch": "MEMORY-PATH-FIX-2",
               "memory_run_id": os.environ["MEMORY_RUN_ID"],
               "previous_memory_symbols": len(before),
               "current_memory_symbols": len(after),
