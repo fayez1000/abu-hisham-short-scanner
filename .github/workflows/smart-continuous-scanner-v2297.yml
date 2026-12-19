@@ -1,0 +1,432 @@
+name: Abu Hisham V2.2.9.7 Isolated Market Discovery
+run-name: V2.2.9.7 ${{ inputs.mode }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Inspect memory first, then scan market only"
+        type: choice
+        options: [inspect, scan]
+        default: inspect
+      batch_size:
+        description: "New symbols per scan"
+        type: string
+        default: "100"
+      retry_limit:
+        description: "Missing market data retries"
+        type: string
+        default: "20"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-continuous-v229
+  cancel-in-progress: false
+
+jobs:
+  isolated-discovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      FOUNDATION_RUN_ID: "49741498285"
+      BATCH_SIZE: ${{ inputs.batch_size }}
+      RETRY_LIMIT: ${{ inputs.retry_limit }}
+      DISCOVERY_RUN_ID: ${{ github.run_id }}
+      SCAN_MODE: ${{ inputs.mode }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select validated memory source
+        id: parent
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          runs = json.loads(subprocess.check_output([
+              "gh", "run", "list",
+              "--repo", repo,
+              "--workflow", "smart-continuous-scanner-v2297.yml",
+              "--branch", "main", "--status", "completed",
+              "--limit", "100",
+              "--json", "databaseId,displayTitle,conclusion"
+          ], text=True))
+
+          run_id = "50420222263"
+          version = "2292"
+
+          for run in runs:
+              if run["displayTitle"] != "V2.2.9.7 scan":
+                  continue
+
+              rid = str(run["databaseId"])
+              artifacts = json.loads(subprocess.check_output([
+                  "gh", "api",
+                  f"repos/{repo}/actions/runs/{rid}/artifacts?per_page=100"
+              ], text=True))["artifacts"]
+
+              required = {
+                  "continuous-discovery-memory-v2297",
+                  "continuous-discovery-checkpoint-v2297"
+              }
+              found = [
+                  a for a in artifacts if a["name"] in required
+              ]
+
+              if not found:
+                  assert run["conclusion"] != "success", (
+                      "Successful scan has no saved checkpoint"
+                  )
+                  print("No published checkpoint in run", rid)
+                  continue
+
+              assert len(found) == 2
+              assert {a["name"] for a in found} == required
+              assert not any(a["expired"] for a in found)
+
+              run_id = rid
+              version = "2297"
+              break
+          else:
+              assert len(runs) < 100, "History requires review"
+
+          outputs = {
+              "run_id": run_id,
+              "source": "V" + version,
+              "memory": "continuous-discovery-memory-v" + version,
+              "checkpoint": "continuous-discovery-checkpoint-v" + version
+          }
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              for key, value in outputs.items():
+                  f.write(f"{key}={value}\n")
+
+          print(json.dumps(outputs, indent=2))
+          PY
+
+      - name: Download selected discovery memory
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.parent.outputs.memory }}
+          path: v2297-parent-memory
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.parent.outputs.run_id }}
+
+      - name: Download selected checkpoint
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.parent.outputs.checkpoint }}
+          path: v2297-parent-checkpoint
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.parent.outputs.run_id }}
+
+      - name: Verify exact memory and checkpoint
+        env:
+          PARENT_RUN: ${{ steps.parent.outputs.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import hashlib
+          import os
+          from pathlib import Path
+
+          name = "market-discovery-memory-v226.json"
+          memory = Path("v2297-parent-memory") / name
+          checkpoint = Path("v2297-parent-checkpoint") / name
+
+          assert memory.read_bytes() == checkpoint.read_bytes(), (
+              "Memory differs from its validated checkpoint"
+          )
+
+          rows = json.loads(memory.read_text())["results"]
+          symbols = [row["symbol"] for row in rows]
+          assert all(isinstance(s, str) and s.strip() for s in symbols)
+          assert len(symbols) == len(set(symbols))
+          assert len(symbols) >= 3699, "Memory rollback detected"
+
+          summary = {
+              "version": "ISOLATED-DISCOVERY-V2.2.9.7",
+              "memory_run_id": os.environ["PARENT_RUN"],
+              "memory_symbols": len(symbols),
+              "memory_sha256": hashlib.sha256(memory.read_bytes()).hexdigest(),
+              "checkpoint_verified": True,
+              "short_source_paused": True,
+              "stage": "MEMORY_INSPECTION"
+          }
+
+          diag_path = Path("v2297-parent-checkpoint/market-discovery-diagnostic-v226.json")
+          if diag_path.is_file():
+              diagnostic = json.loads(diag_path.read_text())
+              diagnostic = diagnostic.get("summary", diagnostic)
+              for key in (
+                  "universe_symbols", "total_accounted_symbols",
+                  "directory_excluded_symbols", "provider_scanned_symbols",
+                  "remaining_symbols", "discovery_progress_pct"
+              ):
+                  value = diagnostic.get(key)
+                  if isinstance(value, (int, float)) and not isinstance(value, bool):
+                      summary[key] = value
+
+          text = json.dumps(summary, indent=2)
+          print(text)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## V2.2.9.7 memory verification\n\n")
+              f.write("```json\n" + text + "\n```\n")
+
+          print("V2.2.9.7 MEMORY INSPECTION PASSED")
+          PY
+
+      - name: Setup Python
+        if: inputs.mode == 'scan'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install inherited dependencies
+        if: inputs.mode == 'scan'
+        run: |
+          pip install requests==2.32.5 beautifulsoup4==4.13.4
+          pip install PyYAML==6.0.2 yfinance pandas-market-calendars
+
+      - name: Restore discovery foundation
+        if: inputs.mode == 'scan'
+        uses: actions/download-artifact@v4
+        with:
+          name: market-discovery-v225-report
+          path: inherited-v225
+          github-token: ${{ github.token }}
+          run-id: "49741498285"
+
+      - name: Restore tested discovery engine
+        if: inputs.mode == 'scan'
+        uses: actions/download-artifact@v4
+        with:
+          name: market-discovery-v2261-report
+          path: foundation-v2261
+          github-token: ${{ github.token }}
+          run-id: "49744349501"
+
+      - name: Restore parser for inherited compatibility only
+        if: inputs.mode == 'scan'
+        uses: actions/download-artifact@v4
+        with:
+          name: short-intelligence-v221-report
+          path: inherited-short
+          github-token: ${{ github.token }}
+          run-id: "49642885350"
+
+      - name: Install short-source request guard
+        if: inputs.mode == 'scan'
+        run: |
+          mkdir -p v2297-guard
+          cat > v2297-guard/sitecustomize.py <<'PY'
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          import requests
+
+          original_send = requests.sessions.Session.send
+
+          def guarded_send(self, request, **kwargs):
+              host = (urlsplit(request.url).hostname or "").lower().rstrip(".")
+              if host == "chartexchange.com" or host.endswith(".chartexchange.com"):
+                  Path("v2297-blocked-short-request.log").touch()
+                  raise RuntimeError("Short source paused in V2297")
+              return original_send(self, request, **kwargs)
+
+          requests.sessions.Session.send = guarded_send
+          PY
+
+          PYTHONPATH="$PWD/v2297-guard" python - <<'PY'
+          import requests
+          from pathlib import Path
+          assert requests.sessions.Session.send.__name__ == "guarded_send"
+          try:
+              requests.get("https://chartexchange.com/")
+          except RuntimeError as e:
+              assert "Short source paused" in str(e)
+          else:
+              raise AssertionError("Short guard failed")
+          p = Path("v2297-blocked-short-request.log")
+          assert p.exists()
+          p.unlink()
+          print("SHORT SOURCE GUARD TEST PASSED (NO REQUEST SENT)")
+          PY
+
+          echo "PYTHONPATH=$PWD/v2297-guard" >> "$GITHUB_ENV"
+
+      - name: Build isolated inherited runner
+        if: inputs.mode == 'scan'
+        run: |
+          cat > inherited_runner_v2297.py <<'PY'
+          import sys
+          import yaml
+          import hashlib
+          import subprocess
+          from pathlib import Path
+
+          source = Path(".github/workflows/smart-continuous-scanner-v2291.yml")
+          original = source.read_bytes()
+
+          config = yaml.load(original.decode(), Loader=yaml.BaseLoader)
+          name = sys.argv[1]
+
+          commands = [
+              step["run"]
+              for job in config["jobs"].values()
+              for step in job.get("steps", [])
+              if step.get("name") == name and "run" in step
+          ]
+          assert len(commands) == 1, name
+          command = commands[0]
+
+          if name == "Restore validated recovery memory":
+              command = command.replace(
+                  "assert len(rows) >= 1302",
+                  "assert len(rows) >= 1402"
+              )
+
+              start = 'LATEST=$(gh run list'
+              end = 'if [ -z "$RUN_ID" ]; then\n\n  if restore_memory 49772249385'
+              assert command.count(start) == 1
+              assert command.count(end) == 1
+              i = command.index(start)
+              j = command.index(end, i)
+
+              command = command[:i] + '''
+          if ! restore_memory "$PARENT_MEMORY_RUN_ID" "$PARENT_MEMORY_ARTIFACT" "$PARENT_MEMORY_SOURCE"; then
+            echo "Required checkpoint unavailable; refusing older memory"
+            exit 1
+          fi
+          test "$RUN_ID" = "$PARENT_MEMORY_RUN_ID"
+
+          ''' + command[j:]
+
+          subprocess.run(["bash", "-e", "-c", command], check=True)
+          assert hashlib.sha256(source.read_bytes()).digest() == hashlib.sha256(original).digest()
+          print("INHERITED STEP PASSED:", name)
+          PY
+
+      - name: Restore only the selected memory
+        if: inputs.mode == 'scan'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PARENT_MEMORY_RUN_ID: ${{ steps.parent.outputs.run_id }}
+          PARENT_MEMORY_ARTIFACT: ${{ steps.parent.outputs.memory }}
+          PARENT_MEMORY_SOURCE: ${{ steps.parent.outputs.source }}
+        run: |
+          python inherited_runner_v2297.py "Restore validated recovery memory"
+          cmp market-discovery-memory-v226.json v2297-parent-memory/market-discovery-memory-v226.json
+
+      - name: Prepare and test inherited market engines
+        if: inputs.mode == 'scan'
+        env:
+          EXPECTED_MEMORY_RUN: ${{ steps.parent.outputs.run_id }}
+        run: |
+          test "$MEMORY_RUN_ID" = "$EXPECTED_MEMORY_RUN"
+          python inherited_runner_v2297.py "Prepare previous tested engines"
+          python inherited_runner_v2297.py "Build recovery policy V2.2.9.1"
+          python inherited_runner_v2297.py "Apply resilient discovery patch"
+          python inherited_runner_v2297.py "Run recovery engine regression tests"
+
+      - name: Run isolated market discovery
+        if: inputs.mode == 'scan'
+        run: |
+          python -u continuous-scanner-v229.py prepare
+          python -u automatic-scanner-v228.py preflight
+          python -u market-discovery-v2261.py
+
+      - name: Validate inherited discovery checkpoint
+        if: inputs.mode == 'scan'
+        run: |
+          python inherited_runner_v2297.py "Validate Discovery Checkpoint"
+
+      - name: Validate isolated results and preserve progress
+        if: inputs.mode == 'scan'
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          name = "market-discovery-memory-v226.json"
+
+          def symbols(path):
+              rows = json.loads(path.read_text())["results"]
+              values = [row["symbol"] for row in rows]
+              assert all(isinstance(s, str) and s.strip() for s in values)
+              assert len(values) == len(set(values))
+              return set(values)
+
+          before = symbols(Path("v2297-parent-memory") / name)
+          after = symbols(Path(name))
+
+          assert before.issubset(after), "Previous symbols lost"
+          assert not Path("v2297-blocked-short-request.log").exists(), (
+              "Unexpected attempt to contact paused source"
+          )
+
+          summary = {
+              "version": "ISOLATED-DISCOVERY-V2.2.9.7",
+              "memory_run_id": os.environ["MEMORY_RUN_ID"],
+              "previous_memory_symbols": len(before),
+              "current_memory_symbols": len(after),
+              "new_accounted_symbols": len(after - before),
+              "previous_symbols_preserved": True,
+              "checkpoint_validated": True,
+              "short_stage_executed": False,
+              "short_source_paused": True,
+              "short_data_complete": False,
+              "short_shares_available": None,
+              "missing_is_not_zero": True,
+              "automatic_schedule_enabled": False,
+              "final_verified_matches": 0
+          }
+
+          text = json.dumps(summary, indent=2)
+          Path("isolated-diagnostic-v2297.json").write_text(text)
+          print(text)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## Isolated market discovery V2.2.9.7\n\n")
+              f.write("```json\n" + text + "\n```\n")
+          PY
+
+      - name: Preserve validated discovery memory
+        if: inputs.mode == 'scan'
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuous-discovery-memory-v2297
+          path: market-discovery-memory-v226.json
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Preserve validated checkpoint
+        if: inputs.mode == 'scan'
+        uses: actions/upload-artifact@v4
+        with:
+          name: continuous-discovery-checkpoint-v2297
+          path: |
+            market-discovery-memory-v226.json
+            market-discovery-diagnostic-v226.json
+            market-discovery-compact-v226.json
+            recovery-discovery-v2291.json
+            isolated-diagnostic-v2297.json
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Check market source health
+        if: inputs.mode == 'scan'
+        run: |
+          python inherited_runner_v2297.py "Check market source health"
