@@ -1,0 +1,290 @@
+
+name: Abu Hisham V2.2.9.8 Isolated Market Scheduler
+run-name: V2.2.9.8 ${{ inputs.mode }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Inspect first; dispatch only after validation"
+        type: choice
+        options: [inspect, dispatch]
+        default: inspect
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: abu-hisham-isolated-scheduler-v2298
+  cancel-in-progress: false
+
+jobs:
+  scheduler:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MODE: ${{ inputs.mode }}
+
+    steps:
+      - name: Validate checkpoint and scheduler decision
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          target = "smart-continuous-scanner-v2297.yml"
+          mode = os.environ["MODE"]
+
+          assert mode in ("inspect", "dispatch")
+
+          def gh(*args):
+              return subprocess.check_output(
+                  ["gh", *args, "--repo", repo],
+                  text=True
+              )
+
+          def latest():
+              runs = json.loads(gh(
+                  "run", "list",
+                  "--workflow", target,
+                  "--branch", "main",
+                  "--limit", "100",
+                  "--json",
+                  "databaseId,status,conclusion,displayTitle,createdAt"
+              ))
+
+              if any(
+                  r["status"] != "completed"
+                  for r in runs
+              ):
+                  return None
+
+              scans = [
+                  r for r in runs
+                  if r["displayTitle"] == "V2.2.9.7 scan"
+              ]
+
+              assert scans, "No V2297 scan found"
+
+              run = max(
+                  scans,
+                  key=lambda r: r["createdAt"]
+              )
+
+              assert run["conclusion"] == "success", (
+                  "Latest scan requires review"
+              )
+
+              return str(run["databaseId"])
+
+          def report(data):
+              text = json.dumps(data, indent=2)
+
+              print(text)
+
+              with open(
+                  os.environ["GITHUB_STEP_SUMMARY"],
+                  "a"
+              ) as f:
+                  f.write(
+                      "## Isolated Market Scheduler V2.2.9.8\n\n"
+                  )
+                  f.write(
+                      "```json\n" + text + "\n```\n"
+                  )
+
+          rid = latest()
+
+          if rid is None:
+              report({
+                  "decision": "SKIP_ACTIVE_SCAN",
+                  "dispatch_sent": False
+              })
+
+              raise SystemExit(0)
+
+          with tempfile.TemporaryDirectory() as tmp:
+
+              root = Path(tmp)
+
+              for kind in ("memory", "checkpoint"):
+
+                  gh(
+                      "run",
+                      "download",
+                      rid,
+                      "--name",
+                      "continuous-discovery-" + kind + "-v2297",
+                      "--dir",
+                      str(root / kind)
+                  )
+
+              name = "market-discovery-memory-v226.json"
+
+              memory = (
+                  root / "memory" / name
+              ).read_bytes()
+
+              checkpoint = root / "checkpoint"
+
+              assert memory == (
+                  checkpoint / name
+              ).read_bytes(), (
+                  "Memory and checkpoint differ"
+              )
+
+              rows = json.loads(memory)["results"]
+
+              assert isinstance(rows, dict), (
+                  "Unexpected memory schema"
+              )
+
+              assert all(
+                  isinstance(s, str)
+                  and s
+                  and isinstance(r, dict)
+                  and r.get("symbol", s) == s
+                  for s, r in rows.items()
+              ), "Invalid memory records"
+
+              isolated = json.loads(
+                  (
+                      checkpoint /
+                      "isolated-diagnostic-v2297.json"
+                  ).read_text()
+              )
+
+              discovery = json.loads(
+                  (
+                      checkpoint /
+                      "market-discovery-diagnostic-v226.json"
+                  ).read_text()
+              )
+
+              discovery = discovery.get(
+                  "summary",
+                  discovery
+              )
+
+              assert isolated["version"] == (
+                  "ISOLATED-DISCOVERY-V2.2.9.7"
+              )
+
+              assert isolated["patch"] == (
+                  "MEMORY-PATH-FIX-2"
+              )
+
+              assert isolated[
+                  "previous_symbols_preserved"
+              ] is True
+
+              assert isolated[
+                  "checkpoint_validated"
+              ] is True
+
+              assert isolated[
+                  "short_stage_executed"
+              ] is False
+
+              assert isolated[
+                  "short_source_paused"
+              ] is True
+
+              assert isolated[
+                  "missing_is_not_zero"
+              ] is True
+
+              assert isolated[
+                  "final_verified_matches"
+              ] == 0
+
+              count = len(rows)
+
+              assert count >= 5900, (
+                  "Unexpected memory rollback"
+              )
+
+              assert isolated[
+                  "current_memory_symbols"
+              ] == count
+
+              total = discovery["universe_symbols"]
+              remaining = discovery["remaining_symbols"]
+
+              assert type(total) is int
+              assert type(remaining) is int
+
+              assert 0 <= remaining <= total
+
+              assert discovery[
+                  "total_accounted_symbols"
+              ] == count
+
+              assert count + remaining == total
+
+              decision = (
+                  "COVERAGE_COMPLETE"
+                  if remaining == 0
+                  else "READY"
+              )
+
+              if (
+                  remaining
+                  and isolated["new_accounted_symbols"] <= 0
+              ):
+                  decision = "STOP_NO_PROGRESS"
+
+              if (
+                  mode == "dispatch"
+                  and decision == "READY"
+              ):
+
+                  if latest() != rid:
+
+                      decision = "SKIP_STATE_CHANGED"
+
+                  else:
+
+                      gh(
+                          "workflow",
+                          "run",
+                          target,
+                          "--ref",
+                          "main",
+                          "-f",
+                          "mode=scan",
+                          "-f",
+                          "batch_size=" + str(
+                              min(100, remaining)
+                          ),
+                          "-f",
+                          "retry_limit=20"
+                      )
+
+                      decision = "DISPATCH_ACCEPTED"
+
+              report({
+                  "version": (
+                      "ISOLATED-MARKET-SCHEDULER-V2.2.9.8"
+                  ),
+                  "mode": mode,
+                  "memory_run_id": rid,
+                  "memory_symbols": count,
+                  "universe_symbols": total,
+                  "remaining_symbols": remaining,
+                  "checkpoint_verified": True,
+                  "short_source_paused": True,
+                  "decision": decision,
+                  "dispatch_sent": (
+                      decision == "DISPATCH_ACCEPTED"
+                  )
+              })
+
+          PY
