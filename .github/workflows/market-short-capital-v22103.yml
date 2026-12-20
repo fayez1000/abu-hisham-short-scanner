@@ -1,0 +1,584 @@
+name: Abu Hisham V2.2.10.3 Capital Reconciliation Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  capital-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+
+    steps:
+      - name: Reconcile SEC shares and market capital
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, math, os, re, subprocess, time
+          from collections import Counter
+          from datetime import datetime, timezone, date
+          from pathlib import Path
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError, URLError
+
+          VERSION = "MARKET-SHORT-CAPITAL-TEST-V2.2.10.3"
+          LIMIT = 5000000
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          def gh(*args):
+              return subprocess.check_output(
+                  ["gh", *args, "--repo", repo], text=True
+              )
+
+          runs = json.loads(gh(
+              "run", "list", "--workflow", "market-short-identity-v22102.yml",
+              "--branch", "main", "--status", "completed", "--limit", "1",
+              "--json", "databaseId,conclusion"
+          ))
+
+          assert runs and runs[0]["conclusion"] == "success"
+
+          identity_run = str(runs[0]["databaseId"])
+
+          gh("run", "download", identity_run, "--name",
+             "identity-evidence-v22102", "--dir", "identity")
+
+          p = Path("identity/identity-evidence-v22102.json")
+          evidence = p.read_bytes()
+          obj = json.loads(evidence)
+          prior, candidates = obj["summary"], obj["candidates"]
+
+          assert prior["version"] == "MARKET-SHORT-IDENTITY-TEST-V2.2.10.2"
+          assert prior["scanner_memory_modified"] is False
+          assert prior["final_verified_matches"] == 0
+          assert len(candidates) == prior["preliminary_candidates"]
+          assert len({c["symbol"] for c in candidates}) == len(candidates)
+
+          memory_id = str(prior["memory_run_id"])
+          fname = "market-discovery-memory-v226.json"
+
+          for kind in ("memory", "checkpoint"):
+              gh("run", "download", memory_id, "--name",
+                 "continuous-discovery-" + kind + "-v2297", "--dir", kind)
+
+          path = Path("memory") / fname
+          raw = path.read_bytes()
+
+          assert raw == (Path("checkpoint") / fname).read_bytes()
+
+          digest = hashlib.sha256(raw).hexdigest()
+
+          source_log = gh(
+              "run", "view", str(prior["filter_run_id"]), "--log"
+          )
+
+          hashes = set(re.findall(
+              r'"memory_sha256":\s*"([a-f0-9]{64})"',
+              source_log
+          ))
+
+          assert hashes == {digest}, "Filter memory hash not verified"
+
+          market = json.loads(raw)["results"]
+
+          assert len(market) == prior["memory_symbols"]
+
+          def number(v):
+              if isinstance(v, bool):
+                  return None
+              try:
+                  x = float(v)
+                  return x if math.isfinite(x) and x > 0 else None
+              except (TypeError, ValueError, OverflowError):
+                  return None
+
+          def day(v):
+              try:
+                  return date.fromisoformat(v)
+              except (TypeError, ValueError):
+                  return None
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          opener = build_opener(NoRedirect())
+
+          contact = os.getenv("SEC_CONTACT_EMAIL", "").strip()
+
+          assert re.fullmatch(
+              r"[^\s@]+@[^\s@]+\.[^\s@]+", contact
+          ), "SEC contact missing"
+
+          headers = {
+              "User-Agent": "AbuHishamShortScanner " + contact,
+              "Accept": "application/json"
+          }
+
+          blocked = False
+          cache = {}
+
+          def sec(url):
+              global blocked
+
+              if url in cache:
+                  return cache[url]
+
+              if blocked:
+                  return None, "STOPPED_AFTER_SEC_ERROR"
+
+              time.sleep(1)
+
+              try:
+                  with opener.open(
+                      Request(url, headers=headers),
+                      timeout=20
+                  ) as r:
+                      data = r.read(30000001)
+
+                  if not data or len(data) > 30000000:
+                      answer = (None, "INVALID_RESPONSE_SIZE")
+                  else:
+                      answer = (json.loads(data), "OK")
+
+              except HTTPError as e:
+                  answer = (None, "HTTP_" + str(e.code))
+
+                  if e.code in (401, 403, 429, 503):
+                      blocked = True
+
+              except (URLError, TimeoutError, ValueError, OSError):
+                  answer = (None, "REQUEST_OR_PARSE_FAILED")
+                  blocked = True
+
+              cache[url] = answer
+              return answer
+
+          def select_shares(facts, ns, tag, quote):
+
+              rows = (
+                  facts.get("facts", {})
+                  .get(ns, {})
+                  .get(tag, {})
+                  .get("units", {})
+                  .get("shares", [])
+              )
+
+              eligible = []
+
+              for e in rows:
+                  end, filed = day(e.get("end")), day(e.get("filed"))
+
+                  if (
+                      end and filed
+                      and end <= filed <= quote
+                      and type(e.get("val")) is int
+                      and e["val"] > 0
+                      and e.get("accn")
+                  ):
+                      eligible.append(e)
+
+              if not eligible:
+                  return None
+
+              latest = max(e["end"] for e in eligible)
+
+              same = [
+                  e for e in eligible
+                  if e["end"] == latest
+              ]
+
+              if len({e["val"] for e in same}) != 1:
+                  return None
+
+              e = max(same, key=lambda x:x["filed"])
+
+              return {
+                  "shares": e["val"],
+                  "as_of": e["end"],
+                  "filed": e["filed"],
+                  "form": e.get("form"),
+                  "accession": e["accn"],
+                  "tag": ns + ":" + tag
+              }
+
+          def exchange(v):
+              return re.sub(
+                  r"[^A-Z0-9]", "", str(v or "").upper()
+              )
+
+          def relevant(form):
+              f = str(form).upper().split("/")[0]
+
+              return (
+                  f in {
+                      "8-K", "6-K", "10-K", "10-Q",
+                      "20-F", "40-F",
+                      "S-1", "S-3", "S-4",
+                      "F-1", "F-3", "F-4",
+                      "EFFECT", "DEF 14A", "PRE 14A",
+                      "POS AM"
+                  }
+                  or f.startswith("424")
+              )
+
+          now = datetime.now(timezone.utc)
+          out = []
+
+          for c in candidates:
+
+              s = c["symbol"]
+              m = market[s]
+
+              assert c["final_verified"] is False
+              assert m.get("currency") == "USD"
+              assert m.get("quote_type") == "EQUITY"
+
+              cap = number(m.get("market_cap"))
+
+              assert cap and cap < LIMIT
+              assert cap == c["market_cap_usd"]
+
+              assert type(c["short_shares_available"]) is int
+              assert 0 <= c["short_shares_available"] <= 10000
+
+              assert m.get("market_timestamp") == c.get("market_timestamp")
+
+              quote = datetime.fromtimestamp(
+                  float(m["market_timestamp"]),
+                  timezone.utc
+              ).date()
+
+              price = number(m.get("price"))
+              shares_provider = number(m.get("shares_outstanding"))
+
+              listing = c.get("sec_listing")
+              figi = c.get("openfigi_metadata") or {}
+
+              figi_exact = (
+                  figi.get("figi") == c.get("ibkr_figi")
+                  and figi.get("ticker") == s
+                  and figi.get("marketSector") == "Equity"
+                  and c.get("openfigi_status") == "EXACT_FIGI_TICKER_EQUITY"
+              )
+
+              ev = c.get("sec_shares_evidence")
+              flags = []
+              status = "NOT_REQUESTED"
+
+              fact_status = (
+                  "PRIOR_EVIDENCE" if ev
+                  else "NOT_REQUESTED"
+              )
+
+              issuer_pair = False
+              filings = []
+              history_covers = False
+              cik = None
+
+              typ = str(figi.get("securityType2") or "").upper()
+              name = str(m.get("security_name") or "").upper()
+
+              if (
+                  "ADR" in typ
+                  or "DEPOSITARY" in typ
+                  or "DEPOSITARY" in name
+                  or " CLASS " in name
+              ):
+                  flags.append(
+                      "SHARE_CLASS_OR_ADR_RECONCILIATION_REQUIRED"
+                  )
+
+              if typ != "COMMON STOCK":
+                  flags.append("SECURITY_TYPE_REVIEW_REQUIRED")
+
+              if not figi_exact:
+                  flags.append("FIGI_IDENTITY_EVIDENCE_MISSING")
+
+              if (
+                  listing
+                  and listing.get("ticker") == s
+                  and exchange(listing.get("exchange")) == exchange(c["exchange"])
+              ):
+
+                  cik = str(int(listing["cik"])).zfill(10)
+
+                  if not ev:
+
+                      facts, fact_status = sec(
+                          "https://data.sec.gov/api/xbrl/companyfacts/CIK"
+                          + cik + ".json"
+                      )
+
+                      if isinstance(facts, dict):
+
+                          for ns, tag in (
+                              ("dei", "EntityCommonStockSharesOutstanding"),
+                              ("us-gaap", "CommonStockSharesOutstanding")
+                          ):
+
+                              ev = select_shares(
+                                  facts, ns, tag, quote
+                              )
+
+                              if ev:
+                                  break
+
+                  sub, status = sec(
+                      "https://data.sec.gov/submissions/CIK"
+                      + cik + ".json"
+                  )
+
+                  if isinstance(sub, dict):
+
+                      tickers = sub.get("tickers", [])
+                      exchanges = sub.get("exchanges", [])
+
+                      if len(tickers) == len(exchanges):
+
+                          issuer_pair = any(
+                              t == s
+                              and exchange(x) == exchange(c["exchange"])
+                              for t,x in zip(tickers, exchanges)
+                          )
+
+                      recent = (
+                          sub.get("filings", {})
+                          .get("recent", {})
+                      )
+
+                      keys = [
+                          "filingDate",
+                          "form",
+                          "accessionNumber",
+                          "items"
+                      ]
+
+                      arrays = [
+                          recent.get(k, []) for k in keys
+                      ]
+
+                      asof = day(ev.get("as_of")) if ev else None
+
+                      if (
+                          asof
+                          and len({len(a) for a in arrays}) == 1
+                          and arrays[0]
+                      ):
+
+                          days = [day(d) for d in arrays[0]]
+
+                          history_covers = (
+                              all(days) and min(days) <= asof
+                          )
+
+                          for dt, form, acc, items in zip(*arrays):
+
+                              d = day(dt)
+
+                              if (
+                                  d
+                                  and asof <= d <= now.date()
+                                  and relevant(form)
+                              ):
+                                  filings.append({
+                                      "date": dt,
+                                      "form": form,
+                                      "accession": acc,
+                                      "items": items,
+                                      "after_market_quote": d > quote
+                                  })
+
+              if not issuer_pair:
+                  flags.append("SEC_ISSUER_LISTING_REVIEW_REQUIRED")
+
+              if not history_covers:
+                  flags.append("FILING_HISTORY_COVERAGE_NOT_PROVEN")
+
+              if filings:
+                  flags.append("CAPITAL_EVENT_FILINGS_REQUIRE_REVIEW")
+
+              sec_shares = None
+              age_days = None
+
+              if ev:
+
+                  a = day(ev.get("as_of"))
+                  f = day(ev.get("filed"))
+
+                  if (
+                      a and f
+                      and a <= f <= quote
+                      and type(ev.get("shares")) is int
+                      and ev["shares"] > 0
+                  ):
+                      sec_shares = ev["shares"]
+                      age_days = (quote-a).days
+
+                      if age_days:
+                          flags.append("SEC_SHARE_COUNT_OLDER_THAN_QUOTE")
+
+              if not sec_shares:
+                  flags.append("SEC_SHARES_MISSING_OR_INVALID")
+
+              if not price:
+                  flags.append("MARKET_PRICE_MISSING_OR_INVALID")
+
+              estimate = (
+                  price * sec_shares
+                  if price and sec_shares
+                  else None
+              )
+
+              if (
+                  estimate is not None
+                  and not math.isfinite(estimate)
+              ):
+                  estimate = None
+
+              category = (
+                  "NO_COMPARISON" if estimate is None
+                  else "ILLUSTRATIVE_BELOW_LIMIT" if estimate < LIMIT
+                  else "ILLUSTRATIVE_AT_OR_ABOVE_LIMIT"
+              )
+
+              flags.append(
+                  "SHARE_BASIS_AND_PRICE_NOT_INDEPENDENTLY_VERIFIED"
+              )
+
+              out.append({
+                  "symbol": s,
+                  "exchange": c["exchange"],
+                  "short_shares_available": c["short_shares_available"],
+                  "borrow_fee_pct": c.get("borrow_fee_pct"),
+                  "provider_market_cap": cap,
+                  "provider_price": price,
+                  "provider_shares_outstanding": shares_provider,
+                  "market_quote_date_utc": quote.isoformat(),
+                  "sec_cik": cik,
+                  "sec_listing_pair_confirmed": issuer_pair,
+                  "figi_ticker_equity_match": figi_exact,
+                  "openfigi_security_type": figi.get("securityType2"),
+                  "sec_shares_evidence": ev,
+                  "sec_shares_age_days": age_days,
+                  "sec_facts_status": fact_status,
+                  "sec_submissions_status": status,
+                  "filing_history_covers_asof": bool(history_covers),
+                  "filings_for_review": filings,
+                  "illustrative_cap_usd": estimate,
+                  "illustrative_cap_status": category,
+                  "review": flags,
+                  "identity_verified": False,
+                  "market_cap_independently_verified": False,
+                  "final_verified": False
+              })
+
+          assert len(out) == len(candidates)
+          assert path.read_bytes() == raw
+          assert p.read_bytes() == evidence
+
+          snapshot = datetime.strptime(
+              prior["ibkr_snapshot_timestamp"],
+              "%Y.%m.%d|%H:%M:%S"
+          ).date()
+
+          summary = {
+              "version": VERSION,
+              "identity_run_id": identity_run,
+              "memory_run_id": memory_id,
+              "memory_sha256": digest,
+              "memory_symbols": len(market),
+              "remaining_symbols": prior["remaining_symbols"],
+              "missing_or_invalid_cap_pending": prior["missing_or_invalid_cap_pending"],
+              "preliminary_candidates": len(out),
+
+              "sec_shares_evidence_count": sum(
+                  r["sec_shares_age_days"] is not None
+                  for r in out
+              ),
+
+              "sec_issuer_listing_matches": sum(
+                  r["sec_listing_pair_confirmed"]
+                  for r in out
+              ),
+
+              "capital_comparison_outcomes": dict(
+                  Counter(
+                      r["illustrative_cap_status"]
+                      for r in out
+                  )
+              ),
+
+              "filings_require_review_symbols": sum(
+                  bool(r["filings_for_review"])
+                  for r in out
+              ),
+
+              "filing_history_coverage_symbols": sum(
+                  r["filing_history_covers_asof"]
+                  for r in out
+              ),
+
+              "ibkr_snapshot_timestamp": prior["ibkr_snapshot_timestamp"],
+
+              "ibkr_snapshot_calendar_days_from_today_utc": (
+                  now.date()-snapshot
+              ).days,
+
+              "ibkr_snapshot_timezone_verified": False,
+              "ibkr_snapshot_refreshed": False,
+              "market_cap_independently_verified": False,
+              "final_verified_matches": 0,
+              "scanner_memory_modified": False
+          }
+
+          print(json.dumps(summary, indent=2))
+
+          Path("capital-evidence-v22103.json").write_text(
+              json.dumps(
+                  {"summary": summary, "candidates": out},
+                  indent=2,
+                  allow_nan=False
+              )
+          )
+
+          print("CAPITAL COMPARISON BY SYMBOL:")
+
+          for r in out:
+              print(
+                  r["symbol"],
+                  r["illustrative_cap_status"],
+                  r["illustrative_cap_usd"],
+                  "shares_age_days:",
+                  r["sec_shares_age_days"]
+              )
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"], "a"
+          ) as f:
+
+              f.write(
+                  "## Capital reconciliation V2.2.10.3\n\n"
+              )
+
+              f.write(
+                  "```json\n"
+                  + json.dumps(summary, indent=2)
+                  + "\n```\n"
+              )
+
+          print("READ-ONLY CAPITAL RECONCILIATION AUDIT COMPLETE")
+          PY
+
+      - name: Save separate capital evidence report
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-evidence-v22103
+          path: capital-evidence-v22103.json
+          if-no-files-found: error
