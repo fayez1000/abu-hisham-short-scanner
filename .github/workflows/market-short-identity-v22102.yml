@@ -1,0 +1,570 @@
+name: Abu Hisham V2.2.10.2 Identity Evidence Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  identity-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+
+    steps:
+      - name: Verify identity and collect capital evidence
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, math, os, re, subprocess, time
+          from collections import Counter
+          from datetime import datetime, timezone, date
+          from pathlib import Path
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError, URLError
+
+          VERSION = "MARKET-SHORT-IDENTITY-TEST-V2.2.10.2"
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          def gh(*args):
+              return subprocess.check_output(
+                  ["gh", *args, "--repo", repo],
+                  text=True
+              )
+
+          runs = json.loads(gh(
+              "run", "list", "--workflow",
+              "market-short-filter-v22101.yml",
+              "--branch", "main",
+              "--status", "completed",
+              "--limit", "1",
+              "--json", "databaseId,conclusion"
+          ))
+
+          assert runs and runs[0]["conclusion"] == "success", "Latest filter run not successful"
+
+          rid = str(runs[0]["databaseId"])
+          log = gh("run", "view", rid, "--log")
+          log = re.sub(
+              r"\x1b\[[0-?]*[ -/]*[@-~]",
+              "",
+              log
+          )
+
+          lines = []
+
+          for line in log.splitlines():
+              m = re.search(
+                  r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z(?: |\t)(.*)$",
+                  line
+              )
+              if m:
+                  lines.append(m.group(1))
+
+          ends = [
+              i for i,x in enumerate(lines)
+              if x == "READ-ONLY FILTER TEST PASSED"
+          ]
+
+          assert ends, "Validated filter output missing"
+
+          end = ends[-1]
+
+          start = max(
+              i for i in range(end)
+              if lines[i] == "PRELIMINARY MATCHES:"
+          )
+
+          candidates = json.loads(
+              "\n".join(lines[start+1:end])
+          )
+
+          begin = max(
+              i for i in range(start)
+              if lines[i] == "{"
+          )
+
+          prior = json.loads(
+              "\n".join(lines[begin:start])
+          )
+
+          assert prior["version"] == "MARKET-SHORT-FILTER-TEST-V2.2.10.1"
+          assert prior["checkpoint_verified"] is True
+          assert prior["source_file_validated"] is True
+          assert prior["market_filters_applied"] is True
+          assert prior["scanner_memory_modified"] is False
+          assert prior["final_verified_matches"] == 0
+          assert len(candidates) == prior["preliminary_matches"]
+          assert len({r["symbol"] for r in candidates}) == len(candidates)
+
+          memory_id = str(prior["memory_run_id"])
+          fname = "market-discovery-memory-v226.json"
+
+          for kind in ("memory", "checkpoint"):
+              gh(
+                  "run", "download", memory_id,
+                  "--name",
+                  "continuous-discovery-" + kind + "-v2297",
+                  "--dir", kind
+              )
+
+          path = Path("memory") / fname
+          raw = path.read_bytes()
+
+          assert raw == (
+              Path("checkpoint") / fname
+          ).read_bytes()
+
+          assert hashlib.sha256(
+              raw
+          ).hexdigest() == prior["memory_sha256"]
+
+          market = json.loads(raw)["results"]
+
+          assert len(market) == prior["memory_symbols"]
+
+          for c in candidates:
+              m = market[c["symbol"]]
+
+              assert c["final_verified"] is False
+              assert c["identity_verified"] is False
+              assert 0 < c["market_cap_usd"] < 5000000
+              assert c["market_cap_usd"] == float(m["market_cap"])
+              assert type(c["short_shares_available"]) is int
+              assert 0 <= c["short_shares_available"] <= 10000
+
+              assert c["exchange"] in (
+                  "NASDAQ",
+                  "NYSE",
+                  "NYSE AMERICAN"
+              )
+
+              assert c["market_timestamp"] == m.get("market_timestamp")
+              assert m.get("currency") == "USD"
+              assert m.get("quote_type") == "EQUITY"
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          opener = build_opener(NoRedirect())
+
+          def request_json(url, headers=None, body=None):
+              try:
+                  req = Request(
+                      url,
+                      headers=headers or {},
+                      data=body
+                  )
+
+                  with opener.open(
+                      req,
+                      timeout=25
+                  ) as r:
+                      data = r.read(30000001)
+
+                  if not data or len(data) > 30000000:
+                      return None, "INVALID_RESPONSE_SIZE"
+
+                  return json.loads(data), "OK"
+
+              except HTTPError as e:
+                  return None, "HTTP_" + str(e.code)
+
+              except (
+                  URLError,
+                  TimeoutError,
+                  ValueError,
+                  OSError
+              ):
+                  return None, "REQUEST_OR_PARSE_FAILED"
+
+          figi = {}
+
+          valid = [
+              c for c in candidates
+              if re.fullmatch(
+                  r"BBG[A-Z0-9]{9}",
+                  str(c.get("ibkr_figi", ""))
+              )
+          ]
+
+          figi_service = "OK"
+
+          for pos in range(0, len(valid), 10):
+
+              batch = valid[pos:pos+10]
+
+              body = json.dumps([
+                  {
+                      "idType": "ID_BB_GLOBAL",
+                      "idValue": c["ibkr_figi"]
+                  }
+                  for c in batch
+              ]).encode()
+
+              data, status = request_json(
+                  "https://api.openfigi.com/v3/mapping",
+                  {
+                      "Content-Type": "application/json"
+                  },
+                  body
+              )
+
+              if (
+                  status != "OK"
+                  or not isinstance(data, list)
+                  or len(data) != len(batch)
+              ):
+                  figi_service = (
+                      status if status != "OK"
+                      else "INVALID_SCHEMA"
+                  )
+                  break
+
+              for c, item in zip(batch, data):
+                  figi[c["symbol"]] = item
+
+              time.sleep(3)
+
+          def exchange(v):
+              return re.sub(
+                  r"[^A-Z0-9]",
+                  "",
+                  str(v or "").upper()
+              )
+
+          contact = os.getenv(
+              "SEC_CONTACT_EMAIL", ""
+          ).strip()
+
+          sec_headers = {
+              "User-Agent": "AbuHishamShortScanner " + contact,
+              "Accept": "application/json"
+          }
+
+          sec_status = "SEC_CONTACT_NOT_CONFIGURED"
+          directory = []
+
+          if re.fullmatch(
+              r"[^\s@]+@[^\s@]+\.[^\s@]+",
+              contact
+          ):
+
+              data, sec_status = request_json(
+                  "https://www.sec.gov/files/company_tickers_exchange.json",
+                  sec_headers
+              )
+
+              if sec_status == "OK":
+                  try:
+                      fields = data["fields"]
+
+                      assert {
+                          "cik",
+                          "name",
+                          "ticker",
+                          "exchange"
+                      }.issubset(fields)
+
+                      directory = [
+                          dict(zip(fields, row))
+                          for row in data["data"]
+                      ]
+
+                  except (
+                      KeyError,
+                      TypeError,
+                      AssertionError
+                  ):
+                      sec_status = "INVALID_SCHEMA"
+
+          now = datetime.now(timezone.utc)
+
+          cache = {}
+          sec_blocked = sec_status != "OK"
+          out = []
+
+          for c in candidates:
+
+              s = c["symbol"]
+              m = market[s]
+
+              item = figi.get(s, {})
+
+              rows = (
+                  item.get("data", [])
+                  if isinstance(item, dict)
+                  else []
+              )
+
+              exact = [
+                  r for r in rows
+                  if r.get("figi") == c.get("ibkr_figi")
+                  and r.get("ticker") == s
+                  and r.get("marketSector") == "Equity"
+              ]
+
+              listings = [
+                  r for r in directory
+                  if r.get("ticker") == s
+                  and exchange(
+                      r.get("exchange")
+                  ) == exchange(c["exchange"])
+              ]
+
+              listing = (
+                  listings[0]
+                  if len(listings) == 1
+                  else None
+              )
+
+              result = dict(c)
+
+              result["openfigi_status"] = (
+                  "EXACT_FIGI_TICKER_EQUITY"
+                  if len(exact) == 1
+                  else "NO_UNIQUE_EXACT_MATCH"
+                  if s in figi
+                  else "NOT_RECEIVED"
+              )
+
+              result["openfigi_metadata"] = (
+                  exact[0]
+                  if len(exact) == 1
+                  else None
+              )
+
+              result["sec_listing"] = listing
+
+              result["sec_listing_status"] = (
+                  "EXACT_TICKER_EXCHANGE"
+                  if listing
+                  else "NOT_AVAILABLE_OR_NOT_UNIQUE"
+              )
+
+              quote_date = None
+
+              try:
+
+                  ts = datetime.fromtimestamp(
+                      float(m["market_timestamp"]),
+                      timezone.utc
+                  )
+
+                  quote_date = ts.date()
+
+                  result["market_data_age_hours"] = round(
+                      (now-ts).total_seconds()/3600,
+                      2
+                  )
+
+                  result["market_timestamp_utc"] = ts.isoformat()
+
+              except (
+                  KeyError,
+                  ValueError,
+                  TypeError,
+                  OSError,
+                  OverflowError
+              ):
+                  result["market_data_age_hours"] = None
+
+              result["sec_shares_evidence"] = None
+              result["sec_facts_status"] = "NOT_REQUESTED"
+
+              if listing and not sec_blocked:
+
+                  cik = str(
+                      int(listing["cik"])
+                  ).zfill(10)
+
+                  if cik not in cache:
+
+                      time.sleep(1)
+
+                      cache[cik] = request_json(
+                          "https://data.sec.gov/api/xbrl/companyfacts/CIK"
+                          + cik + ".json",
+                          sec_headers
+                      )
+
+                  facts, status = cache[cik]
+
+                  result["sec_facts_status"] = status
+
+                  if status in (
+                      "HTTP_403",
+                      "HTTP_429",
+                      "HTTP_503"
+                  ):
+                      sec_blocked = True
+
+                  if (
+                      status == "OK"
+                      and isinstance(facts, dict)
+                      and quote_date
+                  ):
+
+                      entries = (
+                          facts.get("facts", {})
+                          .get("dei", {})
+                          .get("EntityCommonStockSharesOutstanding", {})
+                          .get("units", {})
+                          .get("shares", [])
+                      )
+
+                      eligible = []
+
+                      for e in entries:
+
+                          try:
+                              if (
+                                  date.fromisoformat(e["end"]) <= quote_date
+                                  and date.fromisoformat(e["filed"]) <= quote_date
+                                  and type(e["val"]) is int
+                                  and e["val"] > 0
+                              ):
+                                  eligible.append(e)
+
+                          except (
+                              KeyError,
+                              ValueError,
+                              TypeError
+                          ):
+                              continue
+
+                      if eligible:
+
+                          latest = max(
+                              e["end"]
+                              for e in eligible
+                          )
+
+                          same = [
+                              e for e in eligible
+                              if e["end"] == latest
+                          ]
+
+                          if len({
+                              e["val"]
+                              for e in same
+                          }) == 1:
+
+                              e = max(
+                                  same,
+                                  key=lambda e:e["filed"]
+                              )
+
+                              result["sec_shares_evidence"] = {
+                                  "shares": e["val"],
+                                  "as_of": e["end"],
+                                  "filed": e["filed"],
+                                  "form": e.get("form"),
+                                  "accession": e.get("accn"),
+                                  "days_before_market_quote": (
+                                      quote_date
+                                      - date.fromisoformat(e["end"])
+                                  ).days
+                              }
+
+              result["market_cap_independently_verified"] = False
+              result["identity_verified"] = False
+              result["final_verified"] = False
+
+              out.append(result)
+
+          assert path.read_bytes() == raw
+
+          summary = {
+              "version": VERSION,
+              "filter_run_id": rid,
+              "memory_run_id": memory_id,
+              "memory_symbols": len(market),
+              "remaining_symbols": prior["remaining_symbols"],
+              "ibkr_snapshot_timestamp": prior["ibkr_file_timestamp"],
+              "ibkr_snapshot_timezone_verified": False,
+              "preliminary_candidates": len(out),
+              "missing_or_invalid_cap_pending": prior[
+                  "first_filter_outcome_counts"
+              ].get("MISSING_OR_INVALID_CAP", 0),
+
+              "openfigi_service": figi_service,
+
+              "openfigi_outcomes": dict(
+                  Counter(
+                      r["openfigi_status"]
+                      for r in out
+                  )
+              ),
+
+              "sec_directory_status": sec_status,
+
+              "sec_listing_matches": sum(
+                  r["sec_listing"] is not None
+                  for r in out
+              ),
+
+              "sec_shares_evidence_count": sum(
+                  r["sec_shares_evidence"] is not None
+                  for r in out
+              ),
+
+              "sec_facts_outcomes": dict(
+                  Counter(
+                      r["sec_facts_status"]
+                      for r in out
+                  )
+              ),
+
+              "identity_verified": False,
+              "market_cap_independently_verified": False,
+              "final_verified_matches": 0,
+              "scanner_memory_modified": False
+          }
+
+          print(json.dumps(summary, indent=2))
+
+          report = {
+              "summary": summary,
+              "candidates": out
+          }
+
+          Path(
+              "identity-evidence-v22102.json"
+          ).write_text(
+              json.dumps(
+                  report,
+                  indent=2,
+                  allow_nan=False
+              )
+          )
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a"
+          ) as f:
+
+              f.write(
+                  "## Identity evidence V2.2.10.2\n\n"
+              )
+
+              f.write(
+                  "```json\n"
+                  + json.dumps(summary, indent=2)
+                  + "\n```\n"
+              )
+
+          print("READ-ONLY IDENTITY EVIDENCE AUDIT COMPLETE")
+          PY
+
+      - name: Save separate evidence report
+        uses: actions/upload-artifact@v4
+        with:
+          name: identity-evidence-v22102
+          path: identity-evidence-v22102.json
+          if-no-files-found: error
