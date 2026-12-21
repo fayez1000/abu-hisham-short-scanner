@@ -1,0 +1,287 @@
+name: Abu Hisham V2.2.10.6 Capital Event Intelligence
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  event-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Analyze recovered capital event evidence
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, subprocess
+          from collections import Counter, defaultdict
+          from datetime import date, datetime
+          from pathlib import Path
+
+          VERSION = 'MARKET-SHORT-EVENT-INTELLIGENCE-V2.2.10.6'
+          SPLIT = r'(?:reverse\s+(?:stock\s+|share\s+)?split|share consolidation|consolidation of (?:the )?shares)'
+          NUM = r'(?:[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*|0)'
+          MONTH = r'(?:January|February|March|April|May|June|July|August|September|October|November|December)'
+          DATE = MONTH+r'\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}'
+          RATIO = r'\b\d[\d,]*\s*(?:-for-|\s+for\s+|:)\s*\d[\d,]*\b'
+          SHARES = r'(?<![\d.,+-])\b('+NUM+r')\s+(?:(?:common|ordinary|Class [A-Z])\s+)?shares(?:\s+of\s+(?:its\s+)?(?:common stock|ordinary shares))?'
+          PATTERNS = {
+              'REVERSE_SPLIT_MENTION': SPLIT,
+              'ISSUANCE_MENTION': r'\b(?:issue|issues|issued|issuance|issuing|issuable|offering|private placement|equity line)\b',
+              'DILUTION_MENTION': r'\b(?:dilution|dilutive|warrant exercise|exercise of warrants|conversion)\b',
+              'SHARES_OUTSTANDING_MENTION': r'\b(?:outstanding|issued and outstanding)\b',
+              'ADS_RATIO_MENTION': r'\b(?:ADS|ADR|depositary shares?)\b'
+          }
+          UNCERTAIN = r'\b(?:not|never|no|if|unless|may|might|could|would|will|shall|proposed|proposal|intends?|plans?|expects?|expected|authorized|approved|subject to|up to|would have|approximately|potentially)\b'
+          SPLIT_EXEC = (r'\b(?:effected|implemented|completed|carried out)\b.{0,90}'+SPLIT+
+                        r'|'+SPLIT+r'.{0,65}\b(?:became effective|took effect|was effected|was implemented|was completed)\b')
+          ISSUED = r'\bissued\s+(?:an aggregate of\s+)?'+SHARES
+          PASSIVE = SHARES+r'\s+(?:were|have been|had been)\s+issued\b'
+          OUTSTANDING = SHARES+r'\s+(?:(?:were|was|are|is)\s+)?(?:issued and\s+)?outstanding\b'
+          OUTSTANDING_BEFORE = r'\b(?:outstanding|issued and outstanding)\s+'+SHARES
+          REPORTED_DATE = r'\bas of\s+('+DATE+r')'
+          EFFECTIVE_DATE = r'\b(?:effective(?:\s+as of)?|on|took effect on|became effective on)\s+('+DATE+r')'
+
+          def iso(s):
+              try:
+                  return date.fromisoformat(str(s)).isoformat()
+              except ValueError:
+                  try:
+                      return datetime.strptime(re.sub(',', '', str(s)),
+                                               '%B %d %Y').date().isoformat()
+                  except ValueError:
+                      return None
+
+          def unique(xs):
+              return list(dict.fromkeys(xs))
+
+          def dates(pattern, txt):
+              return unique(x for m in re.finditer(pattern,txt,re.I)
+                            if (x := iso(m.group(1) if m.lastindex else m.group(0))))
+
+          def quantities(pattern, txt):
+              return unique(int(m.group(1).replace(',','')) for m in
+                            re.finditer(pattern,txt,re.I) if int(m.group(1).replace(',',''))>0)
+
+          def classify(category, excerpt, filing_date):
+              # Only associate values within a single matching sentence.
+              chunks = re.split(r'(?<=[.!?])\s+(?=[A-Z])|;\s*',excerpt)
+              out = []
+              for s in chunks:
+                  s = s.strip()
+                  if not re.search(PATTERNS[category],s,re.I):
+                      continue
+                  uncertain = bool(re.search(UNCERTAIN,s,re.I))
+                  ds = dates(DATE,s)
+                  ed = dates(EFFECTIVE_DATE,s)
+                  ad = dates(REPORTED_DATE,s)
+                  ratios = unique(re.findall(RATIO,s,re.I))
+                  counts = []
+                  kind = 'MENTION_ONLY'
+                  if category == 'REVERSE_SPLIT_MENTION':
+                      if uncertain:
+                          kind = 'SPLIT_CONDITIONAL_OR_AMBIGUOUS'
+                      elif re.search(SPLIT_EXEC,s,re.I):
+                          kind = 'SPLIT_EXECUTION_LANGUAGE_REVIEW'
+                  elif category == 'ISSUANCE_MENTION':
+                      counts = unique(quantities(ISSUED,s)+quantities(PASSIVE,s))
+                      if uncertain:
+                          kind = 'ISSUANCE_CONDITIONAL_OR_AMBIGUOUS'
+                      elif counts:
+                          kind = 'ISSUED_SHARES_LANGUAGE_REVIEW'
+                  elif category == 'SHARES_OUTSTANDING_MENTION':
+                      counts = unique(quantities(OUTSTANDING,s)+quantities(OUTSTANDING_BEFORE,s))
+                      if not uncertain and len(counts)==1 and len(ad)==1 and len(ds)==1:
+                          kind = 'DATED_SHARE_COUNT_REVIEW'
+                      elif counts:
+                          kind = 'SHARE_COUNT_BASIS_OR_DATE_REVIEW'
+                  elif category == 'ADS_RATIO_MENTION':
+                      kind = 'ADS_BASIS_REVIEW'
+                  elif category == 'DILUTION_MENTION':
+                      kind = 'DILUTION_LANGUAGE_REVIEW'
+
+                  date_hint = None
+                  if kind == 'DATED_SHARE_COUNT_REVIEW':
+                      date_hint = ad[0]
+                  elif kind in ('SPLIT_EXECUTION_LANGUAGE_REVIEW','ISSUED_SHARES_LANGUAGE_REVIEW'):
+                      if len(ed)==1 and len(ds)==1:
+                          date_hint = ed[0]
+                  if date_hint and (not filing_date or date_hint > filing_date):
+                      kind = 'DATE_CONFLICT_REVIEW'
+                      date_hint = None
+                  out.append(dict(category=category,classification=kind,
+                      excerpt=s,date_mentions=ds,associated_date_hint=date_hint,
+                      ratio_mentions=ratios,share_count_mentions=counts,
+                      verified=False))
+              return out
+
+          def run_tests():
+              a = classify('REVERSE_SPLIT_MENTION',
+                  'The Company effected a 1-for-10 reverse stock split on December 1, 2026.',
+                  '2026-12-02')[0]
+              assert a['classification']=='SPLIT_EXECUTION_LANGUAGE_REVIEW'
+              assert a['associated_date_hint']=='2026-12-01'
+              assert a['ratio_mentions']==['1-for-10']
+              b = classify('REVERSE_SPLIT_MENTION',
+                  'The Company has not effected a reverse stock split.','2026-12-02')[0]
+              assert b['classification']=='SPLIT_CONDITIONAL_OR_AMBIGUOUS'
+              c = classify('ISSUANCE_MENTION',
+                  'The Company may issue 1,000,000 shares.','2026-12-02')
+              assert c and c[0]['classification']=='ISSUANCE_CONDITIONAL_OR_AMBIGUOUS'
+              d = classify('SHARES_OUTSTANDING_MENTION',
+                  'As of December 1, 2026, 1,234,567 shares of common stock were outstanding.',
+                  '2026-12-02')[0]
+              assert d['classification']=='DATED_SHARE_COUNT_REVIEW'
+              assert d['share_count_mentions']==[1234567]
+              e = classify('SHARES_OUTSTANDING_MENTION',
+                  'As of December 9, 2026, 123 shares were outstanding.',
+                  '2026-12-02')[0]
+              assert e['classification']=='DATE_CONFLICT_REVIEW'
+              f = classify('ISSUANCE_MENTION',
+                  'The Company issued 20,000 shares on December 1, 2026.','2026-12-02')[0]
+              assert f['classification']=='ISSUED_SHARES_LANGUAGE_REVIEW'
+              assert f['share_count_mentions']==[20000]
+              assert all(not x['verified'] for x in (a,b,d,e,f))
+              assert not classify('SHARES_OUTSTANDING_MENTION',
+                  'As of December 1, 2026, 1.5 shares were outstanding.',
+                  '2026-12-02')[0]['share_count_mentions']
+              print('CAPITAL EVENT INTELLIGENCE SELF TESTS PASSED')
+
+          def excerpts(row):
+              for f in row['filing_reviews']:
+                  filing = dict(accession=f['accession'],form=f['form'],
+                                filing_date=iso(f['date']))
+                  for e in f.get('evidence',[]):
+                      yield {**filing,'source_url':f.get('source_url'),
+                          'document':e.get('document'),'evidence':e}
+                  for d in f.get('smart_recovery',{}).get('documents',[]):
+                      doc = d.get('document',{})
+                      for e in d.get('evidence',[]):
+                          yield {**filing,'source_url':doc.get('url'),
+                              'document':doc.get('url','').split('/')[-1],'evidence':e}
+                      if d.get('status')=='EFFECT_NOTICE_READ':
+                          yield {**filing,'source_url':doc.get('url'),
+                              'document':doc.get('url','').split('/')[-1],
+                              'effect_fields':d.get('effect_fields',{})}
+
+          def analyze(row):
+              records, seen, effects = [],set(),[]
+              for item in excerpts(row):
+                  e = item.pop('evidence',None)
+                  if e is None:
+                      effects.append({**item,'classification':'REGISTRATION_EFFECT_NOTICE',
+                                      'issuance_verified':False})
+                      continue
+                  cat,txt = e.get('category'),e.get('excerpt')
+                  if cat not in PATTERNS or not isinstance(txt,str):
+                      continue
+                  for x in classify(cat,txt,item['filing_date']):
+                      key=(item['accession'],item['document'],cat,x['excerpt'])
+                      if key in seen:
+                          continue
+                      seen.add(key)
+                      records.append({**item,**x})
+              by_date = defaultdict(set)
+              for x in records:
+                  if x['classification']=='DATED_SHARE_COUNT_REVIEW':
+                      by_date[x['associated_date_hint']].update(x['share_count_mentions'])
+              dated = [dict(as_of=k,share_counts=sorted(v),conflict=len(v)>1)
+                       for k,v in sorted(by_date.items(),reverse=True)]
+              flags = []
+              if not row['combined_primary_documents_read']:
+                  flags.append('NO_READABLE_PRIMARY')
+              if row.get('unselected_known_filings',0):
+                  flags.append('UNSELECTED_FILINGS_REMAIN')
+              if not dated:
+                  flags.append('NO_DATED_SHARE_COUNT_IN_EXCERPTS')
+              if any(x['conflict'] for x in dated):
+                  flags.append('CONFLICTING_SHARE_COUNTS_SAME_DATE')
+              flags += ['EXCERPT_ONLY_NOT_COMPLETE_HISTORY','SHARE_CLASS_AND_ADS_BASIS_REVIEW',
+                        'PRICE_AND_IBKR_REFRESH_REQUIRED']
+              return dict(evidence_records=records,registration_effect_notices=effects,
+                  evidence_classifications=dict(Counter(x['classification'] for x in records)),
+                  dated_share_count_candidates=dated,review_flags=flags,
+                  capital_events_verified=False,market_cap_independently_verified=False,
+                  final_verified=False)
+
+          # RUN
+          run_tests()
+          repo=os.environ['GITHUB_REPOSITORY']
+          def gh(*args):
+              return subprocess.check_output(['gh',*args,'--repo',repo],text=True)
+
+          runs=json.loads(gh('run','list','--workflow','market-short-smart-filing-v22105.yml',
+              '--branch','main','--status','completed','--limit','1','--json','databaseId,conclusion'))
+          assert runs and runs[0]['conclusion']=='success'
+          run_id=str(runs[0]['databaseId'])
+          gh('run','download',run_id,'--name','smart-filing-evidence-v22105','--dir','prior')
+          p=Path('prior/smart-filing-evidence-v22105.json')
+          raw=p.read_bytes()
+          obj=json.loads(raw)
+          prior,rows=obj['summary'],obj['candidates']
+          assert prior['version']=='MARKET-SHORT-SMART-FILING-V2.2.10.5'
+          assert prior['scanner_memory_modified'] is False
+          assert prior['final_verified_matches']==0
+          assert len(rows)==len({r['symbol'] for r in rows})==prior['preliminary_candidates']
+          assert sum(r['combined_primary_documents_read'] for r in rows)==prior['combined_primary_documents_read']
+          assert all(r['final_verified'] is False for r in rows)
+
+          totals=Counter()
+          for r in rows:
+              r['capital_event_intelligence']=analyze(r)
+              a=r['capital_event_intelligence']
+              totals.update(a['evidence_classifications'])
+              print(r['symbol'],json.dumps(dict(
+                  primary_read=r['combined_primary_documents_read'],
+                  evidence_counts=a['evidence_classifications'],
+                  dated_shares=a['dated_share_count_candidates'],
+                  registration_effect_notices=len(a['registration_effect_notices']),
+                  prior_cap_status=r.get('illustrative_cap_status'),
+                  final_verified=False),allow_nan=False),flush=True)
+
+          def count_symbols(label):
+              return sum(bool(r['capital_event_intelligence']['evidence_classifications'].get(label))
+                         for r in rows)
+
+          assert p.read_bytes()==raw
+          report=dict(version=VERSION,smart_filing_run_id=run_id,
+              input_sha256=hashlib.sha256(raw).hexdigest(),
+              memory_run_id=prior['memory_run_id'],
+              ibkr_snapshot_timestamp=prior['ibkr_snapshot_timestamp'],
+              preliminary_candidates=len(rows),
+              selected_primary_documents_read=prior['combined_primary_documents_read'],
+              selected_still_unread=prior['selected_still_unread'],
+              known_filings_not_selected=prior['known_filings_not_selected'],
+              symbols_with_evidence=sum(bool(r['capital_event_intelligence']['evidence_records']) for r in rows),
+              distinct_evidence_records=sum(totals.values()),
+              evidence_classifications=dict(totals),
+              symbols_with_split_execution_language=count_symbols('SPLIT_EXECUTION_LANGUAGE_REVIEW'),
+              symbols_with_issued_shares_language=count_symbols('ISSUED_SHARES_LANGUAGE_REVIEW'),
+              symbols_with_dated_share_count_candidates=count_symbols('DATED_SHARE_COUNT_REVIEW'),
+              registration_effect_notices=sum(len(r['capital_event_intelligence']['registration_effect_notices']) for r in rows),
+              capital_events_verified=False,complete_event_history_verified=False,
+              ibkr_snapshot_refreshed=False,market_cap_independently_verified=False,
+              final_verified_matches=0,scanner_memory_modified=False)
+          text=json.dumps(report,indent=2,allow_nan=False)
+          print(text)
+          Path('capital-event-intelligence-v22106.json').write_text(json.dumps(
+              {'summary':report,'candidates':rows},indent=2,allow_nan=False))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('## Capital event intelligence V2.2.10.6\n\n```json\n'+text+'\n```\n')
+              f.write('\n| Symbol | Primary read | Split language | Issuance language | Dated share counts |\n|---|---:|---:|---:|---:|\n')
+              for r in rows:
+                  a=r['capital_event_intelligence']
+                  counts=a['evidence_classifications']
+                  f.write(f"| {r['symbol']} | {r['combined_primary_documents_read']} | {counts.get('SPLIT_EXECUTION_LANGUAGE_REVIEW',0)} | {counts.get('ISSUED_SHARES_LANGUAGE_REVIEW',0)} | {len(a['dated_share_count_candidates'])} |\n")
+          print('READ-ONLY CAPITAL EVENT INTELLIGENCE COMPLETE')
+          PY
+      - name: Save capital event intelligence
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-event-intelligence-v22106
+          path: capital-event-intelligence-v22106.json
+          if-no-files-found: error
