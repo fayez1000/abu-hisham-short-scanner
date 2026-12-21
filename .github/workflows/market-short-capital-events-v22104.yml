@@ -1,0 +1,695 @@
+name: Abu Hisham V2.2.10.4 Capital Events Intelligence Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  events-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+
+    steps:
+      - name: Read SEC capital event filings
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, subprocess, time
+          from collections import Counter
+          from datetime import date, datetime, timedelta, timezone
+          from pathlib import Path
+          from html.parser import HTMLParser
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError, URLError
+
+          VERSION = 'MARKET-SHORT-CAPITAL-EVENTS-V2.2.10.4'
+          MAX_FILINGS = 4
+          MAX_FILE_BYTES = 8_000_000
+          MAX_TOTAL_BYTES = 120_000_000
+          TODAY = datetime.now(timezone.utc).date()
+
+          def day(s):
+              try:
+                  return date.fromisoformat(s)
+              except (TypeError, ValueError):
+                  return None
+
+          class VisibleText(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=True)
+                  self.parts, self.hidden = [], 0
+              def handle_starttag(self, tag, attrs):
+                  if tag in ('script', 'style', 'ix:hidden'):
+                      self.hidden += 1
+                  if tag in ('p', 'div', 'br', 'td', 'tr', 'li', 'table'):
+                      self.parts.append(' ')
+              def handle_endtag(self, tag):
+                  if tag in ('script', 'style', 'ix:hidden'):
+                      self.hidden = max(0, self.hidden-1)
+                  if tag in ('p', 'div', 'td', 'tr', 'li', 'table'):
+                      self.parts.append(' ')
+              def handle_data(self, data):
+                  if not self.hidden:
+                      self.parts.append(data)
+
+          PATTERNS = {
+              'REVERSE_SPLIT_MENTION': r'\breverse\s+(?:stock\s+|share\s+)?split\b|\bshare consolidation\b|\bconsolidation of (?:the )?shares\b',
+              'ISSUANCE_MENTION': r'\b(?:issued|issuance|issuing|issuable)\b.{0,70}\b(?:shares|ordinary shares|common stock)\b|\b(?:public offering|registered direct offering|private placement|at.the.market offering|equity line)\b',
+              'DILUTION_MENTION': r'\b(?:dilution|dilutive|warrant exercise|exercise of warrants|conversion of (?:notes|preferred stock))\b',
+              'SHARES_OUTSTANDING_MENTION': r'\b(?:shares (?:of [a-z\- ]{1,45} )?outstanding|outstanding (?:common|ordinary) shares|issued and outstanding)\b',
+              'ADS_RATIO_MENTION': r'\b(?:ADS|ADR|depositary shares?)\b.{0,80}\b(?:ratio|represents?|representing|ordinary shares)\b',
+          }
+
+          PATTERNS = {
+              k: re.compile(v, re.I)
+              for k,v in PATTERNS.items()
+          }
+
+          ACC = re.compile(r'\d{10}-\d{2}-\d{6}')
+
+          def relevant(form):
+              f = str(form or '').upper().split('/')[0]
+              return f in {
+                  '8-K','6-K','10-K','10-Q',
+                  '20-F','40-F',
+                  'S-1','S-3','S-4',
+                  'F-1','F-3','F-4',
+                  'EFFECT','DEF 14A','PRE 14A',
+                  'POS AM'
+              } or f.startswith('424')
+
+          def parse_document(raw, form):
+              t = raw.decode('utf-8', errors='replace')
+              blocks = re.findall(
+                  r'<DOCUMENT>\s*(.*?)</DOCUMENT>',
+                  t, re.I|re.S
+              )
+
+              docs, hits = [], []
+              counts = Counter()
+              main_read = False
+
+              for block in blocks:
+                  ty = re.search(
+                      r'(?im)^<TYPE>\s*([^\r\n<]+)',
+                      block
+                  )
+                  nm = re.search(
+                      r'(?im)^<FILENAME>\s*([^\r\n<]+)',
+                      block
+                  )
+                  body = re.search(
+                      r'<TEXT>\s*(.*?)</TEXT>',
+                      block, re.I|re.S
+                  )
+
+                  if not (ty and nm and body):
+                      continue
+
+                  typ = ty[1].strip().upper()
+                  name = nm[1].strip()
+                  is_main = typ == str(form).upper()
+
+                  if not (
+                      is_main or re.match(
+                          r'^EX-(?:3|4|5|10|99)(?:\.|$)',
+                          typ
+                      )
+                  ):
+                      continue
+
+                  if not name.lower().endswith(
+                      ('.htm','.html','.txt')
+                  ):
+                      continue
+
+                  parser = VisibleText()
+                  parser.feed(body[1])
+
+                  txt = ' '.join(
+                      ''.join(parser.parts).split()
+                  )
+
+                  if len(txt) < 40:
+                      continue
+
+                  main_read = main_read or is_main
+
+                  docs.append({
+                      'type':typ,
+                      'filename':name,
+                      'characters':len(txt)
+                  })
+
+                  for category, pattern in PATTERNS.items():
+                      for match in pattern.finditer(txt):
+                          counts[category] += 1
+
+                          if counts[category] <= 3:
+                              snippet = txt[
+                                  max(0,match.start()-100):
+                                  min(len(txt),match.end()+130)
+                              ]
+
+                              hits.append({
+                                  'category':category,
+                                  'document':name,
+                                  'excerpt':snippet
+                              })
+
+              return {
+                  'documents':docs,
+                  'primary_document_read':main_read,
+                  'mention_counts':dict(counts),
+                  'evidence':hits
+              }
+
+          fixture = b'''<DOCUMENT>
+          <TYPE>8-K
+          <FILENAME>test.htm
+          <TEXT><html><body><p>The board proposed a 1-for-10 reverse stock split. No effective date was set.</p><p>The company issued 100,000 shares of common stock.</p></body></html></TEXT>
+          </DOCUMENT>
+          <DOCUMENT>
+          <TYPE>EX-99.1
+          <FILENAME>press.htm
+          <TEXT><p>The depositary shares represent a ratio of 10 ordinary shares. This is not confirmation of execution.</p></TEXT></DOCUMENT>'''
+
+          test = parse_document(fixture, '8-K')
+
+          assert test['primary_document_read']
+          assert len(test['documents']) == 2
+          assert test['mention_counts']['REVERSE_SPLIT_MENTION'] == 1
+          assert test['mention_counts']['ISSUANCE_MENTION'] == 1
+          assert test['mention_counts']['ADS_RATIO_MENTION'] == 1
+
+          assert not parse_document(
+              b'<html>Access denied</html>',
+              '8-K'
+          )['documents']
+
+          print(
+              'CAPITAL EVENT PARSER SELF TESTS PASSED',
+              flush=True
+          )
+
+          repo = os.environ['GITHUB_REPOSITORY']
+
+          def gh(*args):
+              return subprocess.check_output(
+                  ['gh', *args, '--repo', repo],
+                  text=True
+              )
+
+          runs = json.loads(gh(
+              'run','list',
+              '--workflow','market-short-capital-v22103.yml',
+              '--branch','main',
+              '--status','completed',
+              '--limit','1',
+              '--json','databaseId,conclusion'
+          ))
+
+          assert runs and runs[0]['conclusion'] == 'success'
+
+          run_id = str(runs[0]['databaseId'])
+
+          gh(
+              'run','download',run_id,
+              '--name','capital-evidence-v22103',
+              '--dir','capital'
+          )
+
+          p = Path('capital/capital-evidence-v22103.json')
+          raw = p.read_bytes()
+          prior = json.loads(raw)
+
+          summary = prior['summary']
+          rows = prior['candidates']
+
+          assert summary['version'] == 'MARKET-SHORT-CAPITAL-TEST-V2.2.10.3'
+          assert summary['scanner_memory_modified'] is False
+          assert summary['final_verified_matches'] == 0
+          assert len(rows) == summary['preliminary_candidates']
+          assert len(rows) == len({r['symbol'] for r in rows})
+          assert all(r['final_verified'] is False for r in rows)
+
+          contact = os.getenv(
+              'SEC_CONTACT_EMAIL',''
+          ).strip()
+
+          assert re.fullmatch(
+              r'[^\s@]+@[^\s@]+\.[^\s@]+',
+              contact
+          ), 'SEC contact missing'
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+
+          opener = build_opener(NoRedirect())
+
+          blocked, total = False, 0
+          cache = {}
+
+          def fetch(url, limit):
+              global blocked, total
+
+              if blocked:
+                  return None, 'STOPPED_AFTER_SEC_ERROR'
+
+              remaining = MAX_TOTAL_BYTES-total
+
+              if remaining < 1:
+                  return None, 'TOTAL_BYTE_BUDGET_REACHED'
+
+              limit = min(limit, remaining)
+
+              time.sleep(1)
+
+              try:
+                  req = Request(
+                      url,
+                      headers={
+                          'User-Agent':
+                              'AbuHishamShortScanner '+contact,
+                          'Accept':'*/*',
+                          'Accept-Encoding':'identity'
+                      }
+                  )
+
+                  with opener.open(
+                      req,timeout=25
+                  ) as response:
+                      data = response.read(limit+1)
+
+                  total += len(data)
+
+                  if not data or len(data) > limit:
+                      return None, 'EMPTY_OR_SIZE_LIMIT'
+
+                  return data,'OK'
+
+              except HTTPError as exc:
+                  if exc.code in (401,403,429,503):
+                      blocked = True
+
+                  return None,'HTTP_'+str(exc.code)
+
+              except (URLError,OSError,TimeoutError):
+                  blocked = True
+                  return None,'REQUEST_FAILED'
+
+          def submissions(cik):
+
+              if cik not in cache:
+
+                  data,status = fetch(
+                      'https://data.sec.gov/submissions/CIK'
+                      +cik+'.json',
+                      3_000_000
+                  )
+
+                  rows = None
+
+                  if data:
+                      try:
+                          obj = json.loads(data)
+
+                          assert int(obj['cik']) == int(cik)
+
+                          recent = obj['filings']['recent']
+
+                          arrays = [
+                              recent[k] for k in (
+                                  'filingDate',
+                                  'form',
+                                  'accessionNumber',
+                                  'items'
+                              )
+                          ]
+
+                          assert len(set(map(len,arrays))) == 1
+
+                          rows = [
+                              dict(
+                                  date=d,
+                                  form=f,
+                                  accession=a,
+                                  items=i
+                              )
+                              for d,f,a,i in zip(*arrays)
+                          ]
+
+                      except (
+                          ValueError,
+                          KeyError,
+                          TypeError,
+                          AssertionError
+                      ):
+                          status = 'INVALID_SUBMISSIONS'
+
+                  cache[cik] = rows,status
+
+              return cache[cik]
+
+          def valid(f):
+              d = day(f.get('date'))
+
+              return (
+                  d and d <= TODAY
+                  and ACC.fullmatch(
+                      str(f.get('accession') or '')
+                  )
+                  and relevant(f.get('form'))
+              )
+
+          def select(r, fresh):
+
+              ev = r.get('sec_shares_evidence') or {}
+              asof = day(ev.get('as_of'))
+
+              start = asof or TODAY-timedelta(days=90)
+              source = ev.get('accession')
+
+              pool = {}
+
+              for f in (
+                  r.get('filings_for_review',[])
+                  + (fresh or [])
+              ):
+                  if valid(f) and day(f['date']) >= start:
+                      pool[f['accession']] = f
+
+              if source and ACC.fullmatch(source):
+                  f = dict(
+                      date=ev.get('filed'),
+                      form=ev.get('form'),
+                      accession=source,
+                      items=''
+                  )
+
+                  if valid(f):
+                      pool.setdefault(source,f)
+
+              ordered = sorted(
+                  pool.values(),
+                  key=lambda f:(
+                      f['date'],f['accession']
+                  ),
+                  reverse=True
+              )
+
+              chosen = ordered[:1]
+
+              if source in pool and pool[source] not in chosen:
+                  chosen.append(pool[source])
+
+              priority = [
+                  f for f in ordered
+                  if str(f['form']).startswith(
+                      ('8-K','6-K','424','S-','F-')
+                  )
+              ]
+
+              for f in priority+ordered:
+
+                  if len(chosen) >= MAX_FILINGS:
+                      break
+
+                  if f not in chosen:
+                      chosen.append(f)
+
+              return chosen,len(pool),start.isoformat()
+
+          out, plans = [], []
+
+          for r in rows:
+
+              cik = str(r.get('sec_cik') or '')
+
+              fresh, status = None, 'NO_SEC_CIK'
+
+              if (
+                  re.fullmatch(r'\d{1,10}',cik)
+                  and int(cik)>0
+              ):
+                  cik = cik.zfill(10)
+                  fresh,status = submissions(cik)
+              else:
+                  cik = None
+
+              chosen,n,start = select(r,fresh)
+
+              item = {
+                  **r,
+                  'review_window_start':start,
+                  'submissions_refresh_status':status,
+                  'eligible_known_filings':n,
+                  'selected_filings':len(chosen),
+                  'unselected_known_filings':n-len(chosen),
+                  'filing_reviews':[],
+                  'capital_events_verified':False,
+                  'market_cap_independently_verified':False,
+                  'identity_verified':False,
+                  'final_verified':False
+              }
+
+              out.append(item)
+              plans.append((cik,chosen,item))
+
+          for i in range(MAX_FILINGS):
+
+              for cik,chosen,item in plans:
+
+                  if not cik or i >= len(chosen):
+                      continue
+
+                  f = chosen[i]
+                  acc = f['accession']
+
+                  url = (
+                      'https://www.sec.gov/Archives/edgar/data/'
+                      +str(int(cik))+'/'
+                      +acc.replace('-','')+'/'
+                      +acc+'.txt'
+                  )
+
+                  data,status = fetch(
+                      url,
+                      MAX_FILE_BYTES
+                  )
+
+                  result = {
+                      **f,
+                      'source_url':url,
+                      'status':status
+                  }
+
+                  if data:
+
+                      result['sha256'] = (
+                          hashlib.sha256(data).hexdigest()
+                      )
+
+                      try:
+                          parsed = parse_document(
+                              data,f['form']
+                          )
+
+                          result.update(parsed)
+
+                          result['status'] = (
+                              'TEXT_REVIEWED'
+                              if parsed['primary_document_read']
+                              else 'PRIMARY_TEXT_NOT_READ'
+                          )
+
+                      except (ValueError,RecursionError):
+                          result['status'] = 'PARSE_FAILED'
+
+                  item['filing_reviews'].append(result)
+
+                  print(
+                      item['symbol'],
+                      f['form'],
+                      f['date'],
+                      result['status'],
+                      flush=True
+                  )
+
+          for r in out:
+
+              counts = Counter()
+
+              for f in r['filing_reviews']:
+                  counts.update(
+                      f.get('mention_counts',{})
+                  )
+
+              r['capital_event_mentions'] = dict(counts)
+
+              r['filings_text_reviewed'] = sum(
+                  f['status']=='TEXT_REVIEWED'
+                  for f in r['filing_reviews']
+              )
+
+              r['event_review_status'] = (
+                  'MENTIONS_REQUIRE_MANUAL_VERIFICATION'
+                  if counts else
+                  'NO_MENTIONS_IN_REVIEWED_TEXT_ONLY'
+                  if r['filings_text_reviewed'] else
+                  'NO_READABLE_FILING_EVIDENCE'
+              )
+
+              r['complete_event_history_verified'] = False
+
+          assert p.read_bytes() == raw
+          assert len(out)==len(rows)
+
+          assert all(
+              not r['final_verified']
+              for r in out
+          )
+
+          report = {
+              'version':VERSION,
+
+              'capital_run_id':run_id,
+
+              'memory_run_id':
+                  summary['memory_run_id'],
+
+              'memory_symbols_in_prior_snapshot':
+                  summary['memory_symbols'],
+
+              'ibkr_snapshot_timestamp':
+                  summary['ibkr_snapshot_timestamp'],
+
+              'preliminary_candidates':len(out),
+
+              'prior_capital_comparison_outcomes':
+                  summary['capital_comparison_outcomes'],
+
+              'filings_selected':sum(
+                  r['selected_filings']
+                  for r in out
+              ),
+
+              'known_filings_not_selected':sum(
+                  r['unselected_known_filings']
+                  for r in out
+              ),
+
+              'filings_text_reviewed':sum(
+                  r['filings_text_reviewed']
+                  for r in out
+              ),
+
+              'filing_status_counts':dict(Counter(
+                  f['status']
+                  for r in out
+                  for f in r['filing_reviews']
+              )),
+
+              'symbols_with_readable_primary_text':sum(
+                  r['filings_text_reviewed']>0
+                  for r in out
+              ),
+
+              'symbols_with_reverse_split_mentions':sum(
+                  'REVERSE_SPLIT_MENTION'
+                  in r['capital_event_mentions']
+                  for r in out
+              ),
+
+              'symbols_with_issuance_mentions':sum(
+                  'ISSUANCE_MENTION'
+                  in r['capital_event_mentions']
+                  for r in out
+              ),
+
+              'symbols_with_shares_outstanding_mentions':sum(
+                  'SHARES_OUTSTANDING_MENTION'
+                  in r['capital_event_mentions']
+                  for r in out
+              ),
+
+              'event_review_outcomes':dict(Counter(
+                  r['event_review_status']
+                  for r in out
+              )),
+
+              'sec_access_stopped':blocked,
+
+              'downloaded_bytes':total,
+
+              'capital_events_verified':False,
+
+              'complete_event_history_verified':False,
+
+              'ibkr_snapshot_refreshed':False,
+
+              'market_cap_independently_verified':False,
+
+              'final_verified_matches':0,
+
+              'scanner_memory_modified':False
+          }
+
+          text = json.dumps(
+              report,
+              indent=2,
+              allow_nan=False
+          )
+
+          print(text)
+
+          Path(
+              'capital-events-evidence-v22104.json'
+          ).write_text(json.dumps(
+              {
+                  'summary':report,
+                  'candidates':out
+              },
+              indent=2,
+              allow_nan=False
+          ))
+
+          with open(
+              os.environ['GITHUB_STEP_SUMMARY'],
+              'a'
+          ) as f:
+
+              f.write(
+                  '## Capital events V2.2.10.4\n\n```json\n'
+                  +text+'\n```\n'
+              )
+
+              f.write(
+                  '\n| Symbol | Filings read | Mentions |\n'
+                  '|---|---:|---|\n'
+              )
+
+              for r in out:
+                  f.write(
+                      f"| {r['symbol']} | "
+                      f"{r['filings_text_reviewed']} | "
+                      f"{', '.join(r['capital_event_mentions']) or 'None detected / unavailable'} |\n"
+                  )
+
+          print(
+              'READ-ONLY CAPITAL EVENT TEXT AUDIT COMPLETE'
+          )
+          PY
+
+      - name: Save capital event evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-events-evidence-v22104
+          path: capital-events-evidence-v22104.json
+          if-no-files-found: error
