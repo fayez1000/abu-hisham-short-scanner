@@ -1,0 +1,685 @@
+name: Abu Hisham V2.2.10.5 Smart Filing Recovery
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  smart-filing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+    steps:
+      - name: Recover unread SEC documents
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, subprocess, time
+          from collections import Counter
+          from pathlib import Path
+          from html.parser import HTMLParser
+          from urllib.parse import urljoin, urlsplit, parse_qs
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError, URLError
+          import xml.etree.ElementTree as ET
+
+          VERSION = 'MARKET-SHORT-SMART-FILING-V2.2.10.5'
+          HOST = 'https://www.sec.gov'
+          MAX_TOTAL = 120_000_000
+          MAX_DOC = 8_000_000
+          MAX_REQUESTS = 240
+          MAX_EXHIBITS = 2
+          ACC = re.compile(r'[0-9]{10}-[0-9]{2}-[0-9]{6}')
+          EX = re.compile(r'^EX-(?:3|4|5|10|99)(?:\.|$)')
+          PATTERNS = {
+              'REVERSE_SPLIT_MENTION': r'\breverse\s+(?:stock\s+|share\s+)?split\b|\bshare consolidation\b',
+              'ISSUANCE_MENTION': r'\b(?:issued|issuance|issuing|issuable)\b.{0,70}\b(?:shares|common stock)\b|\b(?:public offering|registered direct offering|private placement|at.the.market offering)\b',
+              'DILUTION_MENTION': r'\b(?:dilution|dilutive|warrant exercise|exercise of warrants|conversion of (?:notes|preferred stock))\b',
+              'SHARES_OUTSTANDING_MENTION': r'\b(?:shares (?:of [a-z\- ]{1,45} )?outstanding|outstanding (?:common|ordinary) shares|issued and outstanding)\b',
+              'ADS_RATIO_MENTION': r'\b(?:ADS|ADR|depositary shares?)\b.{0,80}\b(?:ratio|represents?|representing|ordinary shares)\b'
+          }
+
+          class FilingIndex(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=True)
+                  self.rows, self.cells, self.cell = [], None, None
+                  self.links = []
+
+              def handle_starttag(self, tag, attrs):
+                  if tag == 'tr':
+                      self.cells = []
+                      self.links = []
+                  elif tag == 'td' and self.cells is not None:
+                      self.cell = []
+                  elif tag == 'a' and self.cell is not None:
+                      href = dict(attrs).get('href')
+                      if href and len(self.cells) == 2:
+                          self.links.append(href)
+
+              def handle_data(self, data):
+                  if self.cell is not None:
+                      self.cell.append(data)
+
+              def handle_endtag(self, tag):
+                  if tag == 'td' and self.cell is not None:
+                      self.cells.append(
+                          ' '.join(''.join(self.cell).split())
+                      )
+                      self.cell = None
+                  elif tag == 'tr' and self.cells is not None:
+                      if len(self.cells) == 5 and self.links:
+                          self.rows.append(
+                              (self.cells, self.links[:])
+                          )
+                      self.cells, self.cell = None, None
+
+          def document_url(href, base):
+              p = urlsplit(urljoin(base, href))
+
+              if p.scheme != 'https' or p.netloc != 'www.sec.gov':
+                  return None
+
+              if p.path in ('/ix', '/ixviewer/doc/action'):
+                  docs = parse_qs(p.query).get('doc', [])
+                  if len(docs) != 1:
+                      return None
+                  p = urlsplit(urljoin(HOST, docs[0]))
+
+              prefix = urlsplit(base).path
+
+              if (
+                  p.scheme != 'https'
+                  or p.netloc != 'www.sec.gov'
+                  or p.query
+                  or p.fragment
+                  or not p.path.startswith(prefix)
+              ):
+                  return None
+
+              name = p.path[len(prefix):]
+
+              if not re.fullmatch(
+                  r'[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:html?|txt|xml)',
+                  name,
+                  re.I
+              ):
+                  return None
+
+              return HOST + p.path
+
+          def documents(raw, base, form):
+              parser = FilingIndex()
+              parser.feed(
+                  raw.decode('utf-8', errors='replace')
+              )
+              found = {}
+
+              for cells, links in parser.rows:
+                  seq, description, filename, typ, size = cells
+                  typ = typ.upper()
+
+                  if not seq.isdigit():
+                      continue
+
+                  if not (typ == form or EX.match(typ)):
+                      continue
+
+                  for href in links:
+                      url = document_url(href, base)
+
+                      if not url:
+                          continue
+
+                      if url.endswith('.xml') and form != 'EFFECT':
+                          continue
+
+                      found[url] = dict(
+                          url=url,
+                          type=typ,
+                          seq=int(seq),
+                          size=int(size.replace(',', ''))
+                              if size.replace(',', '').isdigit()
+                              else None,
+                          primary=typ == form
+                      )
+
+              return list(found.values())
+
+          class VisibleText(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=True)
+                  self.parts, self.hidden = [], 0
+
+              def handle_starttag(self, tag, attrs):
+                  if tag in ('script','style','ix:hidden'):
+                      self.hidden += 1
+                  if tag in ('p','div','br','td','tr','li','table'):
+                      self.parts.append(' ')
+
+              def handle_endtag(self, tag):
+                  if tag in ('script','style','ix:hidden'):
+                      self.hidden = max(0,self.hidden-1)
+                  if tag in ('p','div','td','tr','li','table'):
+                      self.parts.append(' ')
+
+              def handle_data(self, data):
+                  if not self.hidden:
+                      self.parts.append(data)
+
+          def evidence(txt):
+              counts, hits = Counter(), []
+
+              for cat, pattern in PATTERNS.items():
+                  for m in re.finditer(pattern, txt, re.I):
+                      counts[cat] += 1
+
+                      if counts[cat] > 3:
+                          continue
+
+                      excerpt = txt[
+                          max(0,m.start()-160):m.end()+180
+                      ]
+
+                      proposed = bool(re.search(
+                          r'\b(?:proposed|may|subject to|intends?|authorized|approved|will)\b',
+                          excerpt,re.I
+                      ))
+
+                      executed = bool(re.search(
+                          r'\b(?:became effective|was effected|took effect|completed|issued|consummated)\b',
+                          excerpt,re.I
+                      ))
+
+                      label = (
+                          'MIXED_LANGUAGE_REVIEW'
+                          if proposed and executed else
+                          'EXECUTION_LANGUAGE_REVIEW'
+                          if executed else
+                          'PROPOSAL_LANGUAGE_REVIEW'
+                          if proposed else
+                          'MENTION_ONLY'
+                      )
+
+                      hits.append(dict(
+                          category=cat,
+                          excerpt=excerpt,
+                          language_hint=label,
+                          ratio_hints=re.findall(
+                              r'\b\d[\d,]*\s*(?:-for-|:\s*|\s+for\s+)\s*\d[\d,]*\b',
+                              excerpt,re.I
+                          ),
+                          date_hints=re.findall(
+                              r'\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},?\s+\d{4}\b|\b\d{4}-\d{2}-\d{2}\b',
+                              excerpt,re.I
+                          ),
+                          share_number_hints=re.findall(
+                              r'\b\d[\d,]*\s+(?:shares|ordinary shares|common shares)\b',
+                              excerpt,re.I
+                          )
+                      ))
+
+              return dict(
+                  mention_counts=dict(counts),
+                  evidence=hits
+              )
+
+          def inspect(raw, doc):
+              if (
+                  doc['type'] == 'EFFECT'
+                  and doc['url'].endswith('.xml')
+              ):
+                  root = ET.fromstring(raw)
+
+                  fields = {
+                      el.tag.split('}')[-1].lower():
+                          (el.text or '').strip()
+                      for el in root.iter()
+                      if len(el) == 0 and el.text
+                  }
+
+                  if fields.get(
+                      'submissiontype',''
+                  ).upper() != 'EFFECT':
+                      return dict(
+                          status='EFFECT_XML_UNRECOGNIZED'
+                      )
+
+                  return dict(
+                      status='EFFECT_NOTICE_READ',
+                      effect_fields=fields,
+                      issuance_verified=False
+                  )
+
+              parser = VisibleText()
+              parser.feed(
+                  raw.decode('utf-8',errors='replace')
+              )
+
+              txt = ' '.join(
+                  ''.join(parser.parts).split()
+              )
+
+              if len(txt) < 40 or re.search(
+                  r'undeclared automated tool|request rate threshold exceeded|^access denied',
+                  txt[:300],re.I
+              ):
+                  return dict(status='TEXT_NOT_READ')
+
+              return dict(
+                  status='TEXT_REVIEWED',
+                  characters=len(txt),
+                  **evidence(txt)
+              )
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+
+          opener = build_opener(NoRedirect())
+          blocked, total, requests = False, 0, 0
+
+          def fetch(url, limit, known_size=None):
+              global blocked,total,requests
+
+              if blocked:
+                  return None,'STOPPED_AFTER_SEC_ERROR'
+
+              if requests >= MAX_REQUESTS or total >= MAX_TOTAL:
+                  return None,'RUN_BUDGET_REACHED'
+
+              limit = min(limit, MAX_TOTAL-total)
+
+              if known_size is not None and known_size >= limit:
+                  return None,'SIZE_LIMIT_BEFORE_DOWNLOAD'
+
+              time.sleep(1)
+              requests += 1
+
+              try:
+                  req = Request(
+                      url,
+                      headers={
+                          'User-Agent':
+                              'AbuHishamShortScanner '+contact,
+                          'Accept-Encoding':'identity'
+                      }
+                  )
+
+                  with opener.open(req,timeout=25) as response:
+                      size = response.headers.get(
+                          'Content-Length',''
+                      )
+
+                      if size.isdigit() and int(size) >= limit:
+                          return None,'SIZE_LIMIT_BEFORE_DOWNLOAD'
+
+                      raw = response.read(limit)
+
+                  total += len(raw)
+
+                  if not raw or len(raw) >= limit:
+                      return None,'EMPTY_OR_SIZE_LIMIT'
+
+                  return raw,'OK'
+
+              except HTTPError as e:
+                  blocked = e.code in (401,403,429,503)
+                  return None,'HTTP_'+str(e.code)
+
+              except (URLError,TimeoutError,OSError):
+                  blocked = True
+                  return None,'REQUEST_FAILED'
+
+          def read_doc(doc):
+              raw,status = fetch(
+                  doc['url'],MAX_DOC,doc['size']
+              )
+
+              result = dict(
+                  document=doc,
+                  status=status
+              )
+
+              if raw:
+                  result['sha256'] = (
+                      hashlib.sha256(raw).hexdigest()
+                  )
+
+                  try:
+                      result.update(inspect(raw,doc))
+                  except (
+                      ValueError,
+                      ET.ParseError,
+                      RecursionError
+                  ):
+                      result['status'] = 'PARSE_FAILED'
+
+              return result
+
+          # SELF TESTS
+
+          base = HOST+'/Archives/edgar/data/123/000000012326000001/'
+
+          fixture = b'<tr><td>1</td><td>Report</td><td><a href="/ix?doc=/Archives/edgar/data/123/000000012326000001/main.htm">main.htm</a></td><td>8-K</td><td>1000</td></tr>'
+
+          assert documents(
+              fixture,base,'8-K'
+          )[0]['url'] == base+'main.htm'
+
+          assert document_url(
+              'https://other.example/main.htm',base
+          ) is None
+
+          assert document_url(
+              '../other.htm',base
+          ) is None
+
+          assert evidence(
+              'The board proposed a 1-for-10 reverse stock split.'
+          )['evidence'][0]['language_hint'] == 'PROPOSAL_LANGUAGE_REVIEW'
+
+          assert inspect(
+              b'<edgarSubmission><submissionType>EFFECT</submissionType></edgarSubmission>',
+              {
+                  'type':'EFFECT',
+                  'url':base+'primary_doc.xml'
+              }
+          )['issuance_verified'] is False
+
+          print('SMART FILING SELF TESTS PASSED')
+
+          # RUN
+
+          repo = os.environ['GITHUB_REPOSITORY']
+
+          def gh(*args):
+              return subprocess.check_output(
+                  ['gh',*args,'--repo',repo],
+                  text=True
+              )
+
+          runs = json.loads(gh(
+              'run','list',
+              '--workflow','market-short-capital-events-v22104.yml',
+              '--branch','main',
+              '--status','completed',
+              '--limit','1',
+              '--json','databaseId,conclusion'
+          ))
+
+          assert runs and runs[0]['conclusion'] == 'success'
+          run_id = str(runs[0]['databaseId'])
+
+          gh(
+              'run','download',run_id,
+              '--name','capital-events-evidence-v22104',
+              '--dir','prior'
+          )
+
+          p = Path(
+              'prior/capital-events-evidence-v22104.json'
+          )
+
+          original = p.read_bytes()
+          obj = json.loads(original)
+          prior,rows = obj['summary'],obj['candidates']
+
+          assert prior['version'] == (
+              'MARKET-SHORT-CAPITAL-EVENTS-V2.2.10.4'
+          )
+
+          assert prior['scanner_memory_modified'] is False
+          assert prior['final_verified_matches'] == 0
+
+          assert len(rows) == prior['preliminary_candidates'] == len({
+              r['symbol'] for r in rows
+          })
+
+          assert all(
+              r['final_verified'] is False for r in rows
+          )
+
+          assert sum(
+              len(r['filing_reviews']) for r in rows
+          ) == prior['filings_selected']
+
+          contact = os.getenv(
+              'SEC_CONTACT_EMAIL',''
+          ).strip()
+
+          assert re.fullmatch(
+              r'[^\s@]+@[^\s@]+\.[^\s@]+',
+              contact
+          )
+
+          plans = []
+
+          for r in rows:
+              for f in r['filing_reviews']:
+                  if f['status'] == 'TEXT_REVIEWED':
+                      continue
+
+                  review = f['smart_recovery'] = dict(
+                      status='PENDING',
+                      documents=[]
+                  )
+
+                  plans.append((r,f,review))
+
+          # First serve symbols without any prior readable document.
+
+          plans.sort(key=lambda x:(
+              x[0]['filings_text_reviewed']>0,
+              x[1]['status']=='TOTAL_BYTE_BUDGET_REACHED'
+          ))
+
+          extras = []
+
+          for r,f,review in plans:
+              cik = str(r.get('sec_cik') or '')
+              acc = str(f.get('accession') or '')
+
+              if (
+                  not re.fullmatch(r'[0-9]{1,10}',cik)
+                  or int(cik)==0
+                  or not ACC.fullmatch(acc)
+              ):
+                  review['status'] = 'INVALID_IDENTITY_METADATA'
+                  continue
+
+              base = (
+                  HOST+'/Archives/edgar/data/'
+                  +str(int(cik))+'/'
+                  +acc.replace('-','')+'/'
+              )
+
+              index = base+acc+'-index.htm'
+              raw,status = fetch(index,1_000_000)
+
+              if status == 'HTTP_404':
+                  index = base+acc+'-index.html'
+                  raw,status = fetch(index,1_000_000)
+
+              review['index_url'] = index
+
+              if raw is None:
+                  review['status'] = status
+                  continue
+
+              review['index_sha256'] = (
+                  hashlib.sha256(raw).hexdigest()
+              )
+
+              docs = documents(
+                  raw,base,str(f['form']).upper()
+              )
+
+              primary = sorted(
+                  [d for d in docs if d['primary']],
+                  key=lambda d:(
+                      d['seq'],
+                      not d['url'].endswith('.xml'),
+                      d['url']
+                  )
+              )
+
+              exhibits = sorted(
+                  [d for d in docs if not d['primary']],
+                  key=lambda d:(
+                      not d['type'].startswith('EX-99'),
+                      d['seq']
+                  )
+              )
+
+              review['primary_options'] = len(primary)
+              review['eligible_exhibits'] = len(exhibits)
+
+              if primary:
+                  result = read_doc(primary[0])
+                  review['documents'].append(result)
+                  review['status'] = result['status']
+              else:
+                  review['status'] = 'PRIMARY_NOT_IN_INDEX'
+
+              extras.append((
+                  review,exhibits[:MAX_EXHIBITS]
+              ))
+
+              print(
+                  r['symbol'],
+                  f['form'],
+                  f['date'],
+                  review['status'],
+                  flush=True
+              )
+
+          # Primary documents take precedence over exhibits.
+
+          for i in range(MAX_EXHIBITS):
+              for review,docs in extras:
+                  if i < len(docs):
+                      review['documents'].append(
+                          read_doc(docs[i])
+                      )
+
+          statuses = Counter()
+          recovered = 0
+
+          for r in rows:
+              old = r['filings_text_reviewed']
+              n = 0
+              mentions = Counter(
+                  r['capital_event_mentions']
+              )
+
+              for f in r['filing_reviews']:
+                  rec = f.get('smart_recovery')
+
+                  if rec is None:
+                      continue
+
+                  statuses[rec['status']] += 1
+
+                  if rec['status'] in (
+                      'TEXT_REVIEWED',
+                      'EFFECT_NOTICE_READ'
+                  ):
+                      n += 1
+
+                  for d in rec['documents']:
+                      mentions.update(
+                          d.get('mention_counts',{})
+                      )
+
+              recovered += n
+
+              r['new_primary_documents_read'] = n
+              r['combined_primary_documents_read'] = old+n
+              r['combined_capital_event_mentions'] = dict(
+                  mentions
+              )
+              r['final_verified'] = False
+
+          assert p.read_bytes() == original
+          assert len(plans) == sum(statuses.values())
+          assert recovered <= len(plans)
+
+          report = dict(
+              version=VERSION,
+              event_run_id=run_id,
+              prior_evidence_sha256=hashlib.sha256(
+                  original
+              ).hexdigest(),
+              memory_run_id=prior['memory_run_id'],
+              ibkr_snapshot_timestamp=prior[
+                  'ibkr_snapshot_timestamp'
+              ],
+              preliminary_candidates=len(rows),
+              prior_primary_documents_read=prior[
+                  'filings_text_reviewed'
+              ],
+              recovery_targets=len(plans),
+              new_primary_documents_read=recovered,
+              combined_primary_documents_read=(
+                  prior['filings_text_reviewed']+recovered
+              ),
+              selected_still_unread=len(plans)-recovered,
+              known_filings_not_selected=prior[
+                  'known_filings_not_selected'
+              ],
+              symbols_with_readable_primary=sum(
+                  r['combined_primary_documents_read']>0
+                  for r in rows
+              ),
+              recovery_outcomes=dict(statuses),
+              sec_requests=requests,
+              downloaded_bytes=total,
+              sec_access_stopped=blocked,
+              complete_event_history_verified=False,
+              capital_events_verified=False,
+              ibkr_snapshot_refreshed=False,
+              market_cap_independently_verified=False,
+              final_verified_matches=0,
+              scanner_memory_modified=False
+          )
+
+          assert total <= MAX_TOTAL
+
+          text = json.dumps(
+              report,indent=2,allow_nan=False
+          )
+
+          print(text)
+
+          Path(
+              'smart-filing-evidence-v22105.json'
+          ).write_text(json.dumps(
+              {
+                  'summary':report,
+                  'candidates':rows
+              },
+              indent=2,
+              allow_nan=False
+          ))
+
+          with open(
+              os.environ['GITHUB_STEP_SUMMARY'],'a'
+          ) as f:
+              f.write(
+                  '## Smart filing recovery V2.2.10.5\n\n```json\n'
+                  +text+'\n```\n'
+              )
+
+          print('READ-ONLY SMART FILING RECOVERY COMPLETE')
+          PY
+
+      - name: Save smart filing evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: smart-filing-evidence-v22105
+          path: smart-filing-evidence-v22105.json
+          if-no-files-found: error
