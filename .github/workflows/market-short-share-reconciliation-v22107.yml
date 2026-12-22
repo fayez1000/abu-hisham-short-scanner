@@ -1,0 +1,406 @@
+name: Abu Hisham V2.2.10.7 Share Count Reconciliation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  share-reconciliation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+    steps:
+      - name: Reconcile reported share counts
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, math, os, re, subprocess, time
+          from collections import Counter
+          from datetime import date, datetime, timezone
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError, URLError
+
+          VERSION = 'MARKET-SHORT-SHARE-RECONCILIATION-V2.2.10.7'
+          TODAY = datetime.now(timezone.utc).date()
+          ACC = r'[0-9]{10}-[0-9]{2}-[0-9]{6}'
+          DOC = r'[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:htm|html|txt)'
+          PERIODIC = {'10-Q','10-K','20-F','40-F'}
+          EVENT = {'8-K','6-K','S-1','S-3','S-4','F-1','F-3','F-4','EFFECT','DEF 14A','PRE 14A','POS AM'}
+          TAGS = [('dei','EntityCommonStockSharesOutstanding'),
+                  ('us-gaap','CommonStockSharesOutstanding')]
+          MAX_REQUESTS, MAX_BYTES = 160, 240_000_000
+          MONTH = r'(?:January|February|March|April|May|June|July|August|September|October|November|December)'
+          D = r'(?:'+MONTH+r'\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2})'
+          N = r'(?<![\d.,+\-])(?:[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*)'
+          B = r'(?:shares of (?:the |its )?(?:Class [A-Z] )?(?:common stock|ordinary shares)|(?:Class [A-Z] )?(?:common|ordinary) shares)'
+          Q = r'(?P<count>'+N+r')\s+(?P<basis>'+B+r')\s+(?:(?:were|are|was|is)\s+)?(?:issued and\s+)?outstanding\b'
+          PATTERNS = [
+              r'\bas of (?P<asof>'+D+r'),?\s+(?:(?:there were|there are|the (?:company|registrant|issuer) had|we had)\s+)?'+Q,
+              Q+r'\s+as of (?P<asof>'+D+r')',
+              r'\bas of (?P<asof>'+D+r'),?\s+(?:the (?:company|registrant|issuer) had|we had|there were)\s+(?P<count>'+N+r')\s+outstanding\s+(?P<basis>'+B+r')'
+          ]
+
+          def day(x):
+              try:
+                  return date.fromisoformat(str(x))
+              except ValueError:
+                  try:
+                      return datetime.strptime(str(x).replace(',',''),'%B %d %Y').date()
+                  except ValueError:
+                      return None
+
+          def norm(x):
+              return re.sub(r'[^A-Z0-9]','',str(x or '').upper())
+
+          def formbase(x):
+              return str(x or '').upper().split('/')[0]
+
+          def relevant(x):
+              f = formbase(x)
+              return f in PERIODIC or f in EVENT or f.startswith('424')
+
+          def positive(x):
+              try:
+                  v = float(x)
+                  return v if not isinstance(x,bool) and math.isfinite(v) and v>0 else None
+              except (ValueError,TypeError,OverflowError):
+                  return None
+
+          class Visible(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=True)
+                  self.parts, self.hidden = [], 0
+              def handle_starttag(self,tag,attrs):
+                  if tag in ('script','style','ix:hidden','head'):
+                      self.hidden += 1
+                  if tag in ('p','div','br','td','tr','li','table'):
+                      self.parts.append(' ')
+              def handle_endtag(self,tag):
+                  if tag in ('script','style','ix:hidden','head'):
+                      self.hidden = max(0,self.hidden-1)
+                  if tag in ('p','div','td','tr','li','table'):
+                      self.parts.append(' ')
+              def handle_data(self,data):
+                  if not self.hidden:
+                      self.parts.append(data)
+
+          def visible(raw):
+              p = Visible()
+              p.feed(raw.decode('utf-8',errors='replace'))
+              p.close()
+              return ' '.join(''.join(p.parts).split())
+
+          def text_counts(txt, filing, url):
+              out, seen = [], set()
+              filed = day(filing['date'])
+              for pattern in PATTERNS:
+                  for m in re.finditer(pattern,txt,re.I):
+                      a = day(m['asof'])
+                      n = int(m['count'].replace(',',''))
+                      if not a or not filed or not a<=filed<=TODAY:
+                          continue
+                      basis = m['basis'].lower()
+                      key = (a,n,basis)
+                      if key in seen:
+                          continue
+                      seen.add(key)
+                      out.append(dict(source='PRIMARY_FILING_TEXT',shares=n,as_of=a.isoformat(),
+                          filed=filed.isoformat(),form=filing['form'],accession=filing['accession'],
+                          basis=basis,source_url=url,excerpt=m.group(0),verified=False))
+              return out
+
+          def facts_counts(obj,cik):
+              if not isinstance(obj,dict) or str(obj.get('cik','')).lstrip('0')!=cik.lstrip('0'):
+                  return []
+              out = []
+              for ns,tag in TAGS:
+                  entries = obj.get('facts',{}).get(ns,{}).get(tag,{}).get('units',{}).get('shares',[])
+                  for e in entries:
+                      a,f = day(e.get('end')),day(e.get('filed'))
+                      acc,n = str(e.get('accn','')),e.get('val')
+                      if (not a or not f or not a<=f<=TODAY or e.get('start')
+                          or type(n) is not int or n<=0 or not re.fullmatch(ACC,acc)):
+                          continue
+                      out.append(dict(source='SEC_COMPANYFACTS',shares=n,as_of=a.isoformat(),
+                          filed=f.isoformat(),form=e.get('form'),accession=acc,basis=ns+':'+tag,
+                          source_url='https://data.sec.gov/api/xbrl/companyfacts/CIK'+cik+'.json',
+                          verified=False))
+              return out
+
+          def newest(records, cutoff=None):
+              # A newer filing can report an older share count.
+              valid = [r for r in records if not cutoff or
+                       (r['as_of']<=cutoff and r['filed']<=cutoff)]
+              if not valid:
+                  return dict(status='NO_DATED_COUNT',as_of=None,share_counts=[],evidence=[])
+              latest = max(r['as_of'] for r in valid)
+              same = [r for r in valid if r['as_of']==latest]
+              ns = sorted({r['shares'] for r in same})
+              return dict(status='SAME_DATE_MULTIPLE_VALUES_REVIEW' if len(ns)>1
+                  else 'SINGLE_REPORTED_VALUE_REVIEW',as_of=latest,share_counts=ns,evidence=same)
+
+          def compact(records, quote):
+              groups = {}
+              for r in records:
+                  groups.setdefault((r['source'],r['basis']),[]).append(r)
+              keep = {}
+              for block in groups.values():
+                  for selection in (newest(block),newest(block,quote) if quote else newest([])):
+                      for r in selection['evidence']:
+                          key=(r['source'],r['basis'],r['as_of'],r['shares'],r['filed'],r['accession'])
+                          keep[key]=r
+              return list(keep.values())
+
+          def self_tests():
+              f = dict(date='2026-12-02',form='10-Q',accession='0000000001-26-000001')
+              a = text_counts('As of December 1, 2026, there were 1,234,567 shares of common stock outstanding.',f,'fixture')
+              b = text_counts('20,000 ordinary shares were issued and outstanding as of 2026-11-20.',f,'fixture')
+              c = text_counts('As of December 1, 2026, the company may issue 100 shares of common stock.',f,'fixture')
+              d = text_counts('As of December 9, 2026, 999 ordinary shares were outstanding.',f,'fixture')
+              assert a[0]['shares']==1234567 and b[0]['shares']==20000 and not c and not d
+              assert not text_counts('As of December 1, 2026, 1.5 ordinary shares were outstanding.',f,'fixture')
+              assert newest(a+b)['share_counts']==[1234567]
+              assert newest(a+b,'2026-11-30')['share_counts']==[]
+              assert newest(a+[dict(a[0],shares=1234568)])['status']=='SAME_DATE_MULTIPLE_VALUES_REVIEW'
+              obj={'cik':1,'facts':{'dei':{'EntityCommonStockSharesOutstanding':{'units':{'shares':[
+                  dict(end='2026-11-20',filed='2026-11-22',val=100,accn=f['accession']),
+                  dict(end='2026-11-20',filed='2026-11-22',val=True,accn=f['accession'])
+              ]}}}}}
+              assert len(facts_counts(obj,'0000000001'))==1
+              assert not facts_counts(obj,'0000000002')
+              assert visible(b'<div>1,000 <span>ordinary shares</span></div>')=='1,000 ordinary shares'
+              print('SHARE RECONCILIATION SELF TESTS PASSED')
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+          opener = build_opener(NoRedirect())
+          blocked, requests, total = False,0,0
+
+          def fetch(url,limit):
+              global blocked,requests,total
+              if blocked:
+                  return None,'STOPPED_AFTER_SEC_ERROR'
+              remaining = MAX_BYTES-total
+              if requests>=MAX_REQUESTS or remaining<=1:
+                  return None,'RUN_BUDGET_REACHED'
+              limit=min(limit,remaining)
+              time.sleep(1)
+              requests+=1
+              try:
+                  with opener.open(Request(url,headers={
+                      'User-Agent':'AbuHishamShortScanner '+contact,
+                      'Accept-Encoding':'identity'}),timeout=25) as r:
+                      size=r.headers.get('Content-Length','')
+                      if size.isdigit() and int(size)>=limit:
+                          return None,'SIZE_LIMIT_BEFORE_DOWNLOAD'
+                      data=r.read(limit)
+                  total+=len(data)
+                  if not data or len(data)>=limit:
+                      return None,'EMPTY_OR_SIZE_LIMIT'
+                  return data,'OK'
+              except HTTPError as e:
+                  if e.code in (401,403,429,503):
+                      blocked=True
+                  return None,'HTTP_'+str(e.code)
+              except (URLError,OSError,TimeoutError):
+                  blocked=True
+                  return None,'REQUEST_FAILED'
+
+          def api(url,limit):
+              b,status=fetch(url,limit)
+              if b is None:
+                  return None,status
+              try:
+                  obj=json.loads(b)
+                  return (obj,'OK') if isinstance(obj,dict) else (None,'INVALID_JSON_SCHEMA')
+              except ValueError:
+                  return None,'INVALID_JSON'
+
+          def recent_filings(sub):
+              r=sub.get('filings',{}).get('recent',{})
+              cols=[r.get(k,[]) for k in ('filingDate','form','accessionNumber','primaryDocument')]
+              if not all(isinstance(c,list) for c in cols) or len(set(map(len,cols)))!=1:
+                  return []
+              out=[]
+              for d,f,a,p in zip(*cols):
+                  if day(d) and day(d)<=TODAY and re.fullmatch(ACC,str(a)) and relevant(f):
+                      out.append(dict(date=d,form=f,accession=a,doc=p))
+              return sorted(out,key=lambda x:(x['date'],x['accession']),reverse=True)
+
+          def choose(filings):
+              period=[f for f in filings if formbase(f['form']) in PERIODIC]
+              events=[f for f in filings if formbase(f['form']) not in PERIODIC
+                      and formbase(f['form'])!='EFFECT']
+              return [f for f in period[:1]+events[:2]]
+
+          def audit(r,directory):
+              s,ex=r['symbol'],norm(r['exchange'])
+              flags=['SHARE_BASIS_NOT_VERIFIED','MARKET_PRICE_AND_IBKR_REFRESH_REQUIRED',
+                     'COMPLETE_CAPITAL_EVENT_HISTORY_NOT_VERIFIED']
+              candidates=[]
+              docs=[]
+              filings=[]
+              fs,ss='NOT_REQUESTED','NOT_REQUESTED'
+              matches=[x for x in directory if x.get('ticker')==s and norm(x.get('exchange'))==ex]
+              ids={str(x.get('cik','')).zfill(10) for x in matches}
+              cik=next(iter(ids)) if len(ids)==1 else None
+              prior_cik=r.get('sec_cik')
+              if not cik or not re.fullmatch(r'[0-9]{10}',cik) or int(cik)==0 or (
+                  prior_cik and str(prior_cik).zfill(10)!=cik):
+                  cik=None
+                  flags.append('SEC_DIRECTORY_IDENTITY_UNRESOLVED')
+              if cik:
+                  sub,ss=api('https://data.sec.gov/submissions/CIK'+cik+'.json',4_000_000)
+                  pairs=list(zip((sub or {}).get('tickers',[]),(sub or {}).get('exchanges',[])))
+                  if sub and str(sub.get('cik','')).lstrip('0')==cik.lstrip('0') and any(
+                      t==s and norm(e)==ex for t,e in pairs):
+                      filings=recent_filings(sub)
+                      facts,fs=api('https://data.sec.gov/api/xbrl/companyfacts/CIK'+cik+'.json',25_000_000)
+                      if facts and str(facts.get('cik','')).lstrip('0')!=cik.lstrip('0'):
+                          fs='CIK_MISMATCH'
+                      elif facts:
+                          candidates+=facts_counts(facts,cik)
+                      for f in choose(filings):
+                          dct=dict(f)
+                          if not re.fullmatch(DOC,str(f['doc']),re.I):
+                              dct['status']='PRIMARY_FILENAME_UNSUPPORTED'
+                          else:
+                              url='https://www.sec.gov/Archives/edgar/data/'+str(int(cik))+'/'+f['accession'].replace('-','')+'/'+f['doc']
+                              raw,status=fetch(url,8_000_000)
+                              dct.update(source_url=url,status=status)
+                              if raw:
+                                  txt=visible(raw)
+                                  dct['sha256']=hashlib.sha256(raw).hexdigest()
+                                  if len(txt)<40 or re.search(r'undeclared automated tool|request rate threshold exceeded|^access denied',txt[:500],re.I):
+                                      dct['status']='TEXT_NOT_READ'
+                                  else:
+                                      found=text_counts(txt,f,url)
+                                      candidates+=found
+                                      dct.update(status='TEXT_READ',dated_count_records=len(found))
+                          docs.append(dct)
+                  else:
+                      flags.append('SEC_SUBMISSIONS_IDENTITY_UNRESOLVED')
+                      if ss=='OK':
+                          ss='CIK_OR_LISTING_MISMATCH'
+              quote=r.get('market_quote_date_utc')
+              quote=day(quote).isoformat() if day(quote) else None
+              kept=compact(candidates,quote)
+              current=newest(kept)
+              historical=newest(kept,quote) if quote else newest([])
+              latest=current['as_of']
+              age=(TODAY-day(latest)).days if latest else None
+              pending=[f for f in filings if latest and f['date']>=latest]
+              if pending:
+                  flags.append('FILINGS_ON_OR_AFTER_COUNT_DATE_REQUIRE_REVIEW')
+              if not latest:
+                  flags.append('NO_FRESHLY_RETRIEVED_DATED_COUNT')
+              elif age>0:
+                  flags.append('COUNT_IS_HISTORICAL_AS_OF_DATE')
+              if len(current['share_counts'])>1:
+                  flags.append('SAME_DATE_VALUES_OR_SHARE_CLASSES_DIFFER')
+              if 'SHARE_CLASS_OR_ADR_RECONCILIATION_REQUIRED' in r.get('review',[]) or (
+                  str(r.get('openfigi_security_type') or '').upper()!='COMMON STOCK'):
+                  flags.append('SHARE_CLASS_ADS_OR_INSTRUMENT_BASIS_REVIEW')
+              provider=positive(r.get('provider_shares_outstanding'))
+              latest_n=current['share_counts'][0] if len(current['share_counts'])==1 else None
+              h=historical['share_counts']
+              delta=round((h[0]/provider-1)*100,4) if len(h)==1 and provider else None
+              return dict(sec_cik=cik,sec_directory_unique_cik=bool(cik),
+                  submissions_status=ss,companyfacts_status=fs,documents=docs,
+                  retrieved_evidence_records=len(candidates),retained_evidence=kept,
+                  latest_reported_count=current,latest_count_age_days=age,
+                  quote_eligible_reported_count=historical,provider_shares=provider,
+                  historical_count_vs_provider_pct=delta,
+                  comparison_same_calendar_date=bool(quote and historical['as_of']==quote),
+                  latest_reported_single_value=latest_n,filings_on_or_after_count_date=pending,
+                  prior_sec_shares_evidence=r.get('sec_shares_evidence'),
+                  prior_excerpt_count_candidates=r.get('capital_event_intelligence',{}).get('dated_share_count_candidates',[]),
+                  review_flags=flags,share_count_verified=False,
+                  market_cap_independently_verified=False,final_verified=False)
+
+          self_tests()
+          repo=os.environ['GITHUB_REPOSITORY']
+          contact=os.getenv('SEC_CONTACT_EMAIL','').strip()
+          assert re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',contact),'SEC contact missing'
+          def gh(*args):
+              return subprocess.check_output(['gh',*args,'--repo',repo],text=True)
+          runs=json.loads(gh('run','list','--workflow','market-short-event-intelligence-v22106.yml',
+              '--branch','main','--status','completed','--limit','1','--json','databaseId,conclusion'))
+          assert runs and runs[0]['conclusion']=='success'
+          rid=str(runs[0]['databaseId'])
+          gh('run','download',rid,'--name','capital-event-intelligence-v22106','--dir','prior')
+          p=Path('prior/capital-event-intelligence-v22106.json')
+          raw=p.read_bytes()
+          obj=json.loads(raw)
+          prior,rows=obj['summary'],obj['candidates']
+          assert prior['version']=='MARKET-SHORT-EVENT-INTELLIGENCE-V2.2.10.6'
+          assert prior['scanner_memory_modified'] is False and prior['final_verified_matches']==0
+          assert len(rows)==prior['preliminary_candidates']==len({r['symbol'] for r in rows})
+          assert all(r['final_verified'] is False for r in rows)
+
+          data,dstatus=api('https://www.sec.gov/files/company_tickers_exchange.json',4_000_000)
+          directory=[]
+          if data:
+              try:
+                  fields=data['fields']
+                  assert {'cik','ticker','exchange'}.issubset(fields)
+                  directory=[dict(zip(fields,x)) for x in data['data'] if len(x)==len(fields)]
+                  assert directory
+              except (KeyError,TypeError,AssertionError):
+                  directory=[]
+                  dstatus='INVALID_DIRECTORY'
+          for r in rows:
+              a=r['share_count_reconciliation']=audit(r,directory)
+              print(r['symbol'],json.dumps(dict(
+                  sec_cik=a['sec_cik'],facts_status=a['companyfacts_status'],
+                  latest_date=a['latest_reported_count']['as_of'],
+                  latest_values=a['latest_reported_count']['share_counts'],
+                  age_days=a['latest_count_age_days'],
+                  historical_delta_pct=a['historical_count_vs_provider_pct'],
+                  text_documents=[d['status'] for d in a['documents']],
+                  final_verified=False),allow_nan=False),flush=True)
+
+          A=[r['share_count_reconciliation'] for r in rows]
+          assert p.read_bytes()==raw and total<=MAX_BYTES and requests<=MAX_REQUESTS
+          assert all(not a['final_verified'] for a in A)
+          report=dict(version=VERSION,event_intelligence_run_id=rid,
+              input_sha256=hashlib.sha256(raw).hexdigest(),memory_run_id=prior['memory_run_id'],
+              ibkr_snapshot_timestamp=prior['ibkr_snapshot_timestamp'],
+              preliminary_candidates=len(rows),sec_directory_status=dstatus,
+              unique_sec_cik_symbols=sum(a['sec_directory_unique_cik'] for a in A),
+              companyfacts_outcomes=dict(Counter(a['companyfacts_status'] for a in A)),
+              primary_document_outcomes=dict(Counter(d['status'] for a in A for d in a['documents'])),
+              symbols_with_primary_text_counts=sum(any(e['source']=='PRIMARY_FILING_TEXT' for e in a['retained_evidence']) for a in A),
+              count_outcomes=dict(Counter(a['latest_reported_count']['status'] for a in A)),
+              symbols_with_quote_eligible_count=sum(bool(a['quote_eligible_reported_count']['share_counts']) for a in A),
+              known_prior_filings_not_selected=prior['known_filings_not_selected'],
+              sec_requests=requests,downloaded_bytes=total,sec_access_stopped=blocked,
+              share_counts_verified=0,complete_event_history_verified=False,
+              market_cap_independently_verified=False,ibkr_snapshot_refreshed=False,
+              final_verified_matches=0,scanner_memory_modified=False)
+          text=json.dumps(report,indent=2,allow_nan=False)
+          print(text)
+          Path('share-reconciliation-v22107.json').write_text(json.dumps(
+              {'summary':report,'candidates':rows},indent=2,allow_nan=False))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('## Share count reconciliation V2.2.10.7\n\n```json\n'+text+'\n```\n')
+              f.write('\n| Symbol | Reported count date | Candidate values | Age days | Status |\n|---|---|---|---:|---|\n')
+              for r in rows:
+                  a=r['share_count_reconciliation']
+                  v=a['latest_reported_count']
+                  f.write(f"| {r['symbol']} | {v['as_of']} | {v['share_counts']} | {a['latest_count_age_days']} | {v['status']} |\n")
+          print('READ-ONLY SHARE COUNT RECONCILIATION COMPLETE')
+          PY
+      - name: Save share reconciliation evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: share-reconciliation-v22107
+          path: share-reconciliation-v22107.json
+          if-no-files-found: error
