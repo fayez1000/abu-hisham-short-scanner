@@ -1,0 +1,824 @@
+name: Abu Hisham V2.2.10.8 Share Basis and Freshness Audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  share-basis-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+    steps:
+      - name: Audit share basis and freshness
+        run: |
+          python3 - <<'PY'
+          import hashlib, io, json, os, re, subprocess, time
+          from collections import Counter, defaultdict
+          from datetime import date, datetime, timezone
+          from decimal import Decimal, InvalidOperation
+          from pathlib import Path
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError, URLError
+          import xml.etree.ElementTree as ET
+
+          VERSION = 'MARKET-SHORT-SHARE-BASIS-V2.2.10.8'
+          TODAY = datetime.now(timezone.utc).date()
+          X = '{http://www.xbrl.org/2003/instance}'
+          D = '{http://xbrl.org/2006/xbrldi}'
+          IX = '{http://www.xbrl.org/2013/inlineXBRL}'
+          ACC = r'[0-9]{10}-[0-9]{2}-[0-9]{6}'
+          DOC = r'[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:htm|html)'
+          TAGS = {'dei':'EntityCommonStockSharesOutstanding',
+                  'us-gaap':'CommonStockSharesOutstanding'}
+          MAX_REQUESTS, MAX_BYTES = 85, 160_000_000
+          MAX_DOC = 8_000_000
+
+          def day(x):
+              try:
+                  return date.fromisoformat(str(x))
+              except ValueError:
+                  return None
+
+          def qname(value, ns):
+              if not isinstance(value,str) or ':' not in value:
+                  return None
+              p,n = value.split(':',1)
+              return (ns[p],n) if p in ns and n else None
+
+          def standard_tag(q):
+              if not q:
+                  return False
+              uri, name = q
+              return ((name==TAGS['dei'] and re.fullmatch(
+                  r'https?://xbrl\.sec\.gov/dei/\d{4}(?:-\d{2}-\d{2})?',uri))
+                  or (name==TAGS['us-gaap'] and re.fullmatch(
+                  r'https?://fasb\.org/us-gaap/\d{4}(?:-\d{2}-\d{2})?',uri)))
+
+          def positive_shares(el, ns):
+              if el.get('sign') or el.get('target') or el.get('tupleRef'):
+                  return None
+              if el.get('{http://www.w3.org/2001/XMLSchema-instance}nil') in ('true','1'):
+                  return None
+              if len(el):
+                  return None
+              txt = (el.text or '').strip()
+              fmt = el.get('format')
+              if fmt:
+                  q = qname(fmt,ns)
+                  if not q or not re.fullmatch(
+                      r'http://www\.xbrl\.org/inlineXBRL/transformation/\d{4}-\d{2}-\d{2}',q[0]
+                  ) or q[1] not in ('num-dot-decimal','numdotdecimal'):
+                      return None
+                  if not re.fullmatch(r'(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?',txt):
+                      return None
+                  txt = txt.replace(',','')
+              elif not re.fullmatch(r'\d+(?:\.\d+)?',txt):
+                  return None
+              scale = el.get('scale','0')
+              if not re.fullmatch(r'[+-]?\d{1,2}',scale) or abs(int(scale))>12 or len(txt)>30:
+                  return None
+              try:
+                  n = Decimal(txt)*Decimal(10)**int(scale)
+                  if n<=0 or n!=n.to_integral_value() or n>10**16:
+                      return None
+                  return int(n)
+              except (InvalidOperation,ValueError):
+                  return None
+
+          def extract(raw, cik, filing, url):
+              if re.search(rb'<!ENTITY\b',raw,re.I):
+                  return [],'CUSTOM_XML_ENTITY_UNSUPPORTED',{}
+              try:
+                  ns, stack, scope, pending = {}, [], {}, {}
+                  contexts, units, facts = defaultdict(list), defaultdict(list), []
+                  for event,item in ET.iterparse(io.BytesIO(raw),events=('start','end','start-ns')):
+                      if event=='start-ns':
+                          pending[item[0]]=item[1]
+                      elif event=='start':
+                          stack.append(ns)
+                          if pending:
+                              ns={**ns,**pending}
+                              pending={}
+                          if item.tag in (X+'measure',D+'explicitMember',IX+'nonFraction'):
+                              scope[item]=ns
+                      else:
+                          if item.tag==X+'context':
+                              contexts[item.get('id')].append(item)
+                          elif item.tag==X+'unit':
+                              units[item.get('id')].append(item)
+                          elif item.tag==IX+'nonFraction' and standard_tag(qname(item.get('name'),scope[item])):
+                              facts.append(item)
+                          ns=stack.pop()
+              except (ET.ParseError,ValueError,RecursionError,UnicodeError):
+                  return [],'XML_PARSE_UNSUPPORTED',{}
+
+              errors, out = Counter(), []
+              filed = day(filing['date'])
+
+              for el in facts:
+                  ctx, unit = contexts.get(el.get('contextRef'),[]), units.get(el.get('unitRef'),[])
+
+                  if len(ctx)!=1 or len(unit)!=1:
+                      errors['MISSING_OR_DUPLICATE_CONTEXT_UNIT']+=1
+                      continue
+
+                  ctx,unit=ctx[0],unit[0]
+                  ids=ctx.findall(X+'entity/'+X+'identifier')
+                  periods=ctx.findall(X+'period')
+
+                  if (len(ids)!=1 or ids[0].get('scheme')!='http://www.sec.gov/CIK'
+                      or not re.fullmatch(r'\d{1,10}',(ids[0].text or '').strip())
+                      or int(ids[0].text)!=int(cik) or len(periods)!=1
+                      or len(periods[0])!=1 or periods[0][0].tag!=X+'instant'):
+                      errors['ENTITY_OR_INSTANT_UNPROVEN']+=1
+                      continue
+
+                  asof=day(periods[0][0].text)
+
+                  if not asof or not filed or not asof<=filed<=TODAY:
+                      errors['INVALID_OR_FUTURE_DATE']+=1
+                      continue
+
+                  measures=unit.findall(X+'measure')
+
+                  if len(unit)!=1 or len(measures)!=1 or qname(
+                      (measures[0].text or '').strip(),scope.get(measures[0],{})
+                  )!=('http://www.xbrl.org/2003/instance','shares'):
+                      errors['NOT_SIMPLE_SHARES_UNIT']+=1
+                      continue
+
+                  dims, malformed = [],False
+
+                  for container in list(ctx.iter(X+'segment'))+list(ctx.iter(X+'scenario')):
+                      for member in container:
+                          axis=qname(member.get('dimension'),scope.get(member,{}))
+                          value=qname((member.text or '').strip(),scope.get(member,{}))
+
+                          if member.tag!=D+'explicitMember' or not axis or not value or len(member):
+                              malformed=True
+                              break
+
+                          dims.append([list(axis),list(value)])
+
+                  if malformed or len({tuple(x[0]) for x in dims})!=len(dims):
+                      errors['UNSUPPORTED_DIMENSION_CONTEXT']+=1
+                      continue
+
+                  n=positive_shares(el,scope[el])
+
+                  if n is None:
+                      errors['UNSUPPORTED_NUMERIC_FACT']+=1
+                      continue
+
+                  dims.sort()
+                  decimals=el.get('decimals')
+                  exact=(decimals=='INF' or bool(re.fullmatch(r'\+?\d+',decimals or '')))
+                  tag=qname(el.get('name'),scope[el])
+
+                  out.append(dict(
+                      source='SEC_INLINE_XBRL',
+                      shares=n,
+                      as_of=asof.isoformat(),
+                      filed=filed.isoformat(),
+                      form=filing['form'],
+                      accession=filing['accession'],
+                      source_url=url,
+                      tag=tag[1],
+                      taxonomy_uri=tag[0],
+                      dimensions=dims,
+                      basis='DIMENSIONED' if dims else 'NO_EXPLICIT_DIMENSION',
+                      context_ref=el.get('contextRef'),
+                      decimals=decimals,
+                      precision_not_rounded=exact,
+                      verified=False
+                  ))
+
+              return out,('XBRL_COUNTS_FOUND' if out else 'NO_SUPPORTED_XBRL_COUNTS'),dict(errors)
+
+          def group_key(e):
+              return (
+                  e.get('source'),
+                  e.get('basis'),
+                  e.get('tag'),
+                  json.dumps(e.get('dimensions',[]),sort_keys=True)
+              )
+
+          def compact(rs, cutoff):
+              groups=defaultdict(list)
+
+              for e in rs:
+                  groups[group_key(e)].append(e)
+
+              out=[]
+
+              for group in groups.values():
+                  keep=set()
+
+                  for date_limit in (None,cutoff):
+                      if date_limit is None and keep:
+                          continue
+
+                      valid=[e for e in group if not date_limit or
+                             (e['as_of']<=date_limit and e['filed']<=date_limit)]
+
+                      if not valid:
+                          continue
+
+                      latest=max(e['as_of'] for e in valid)
+
+                      for e in valid:
+                          if e['as_of']!=latest:
+                              continue
+
+                          key=(
+                              e['as_of'],
+                              e['filed'],
+                              e['shares'],
+                              e['accession'],
+                              e.get('context_ref'),
+                              e.get('source_url')
+                          )
+
+                          if key not in keep:
+                              out.append(e)
+                              keep.add(key)
+
+              return out
+
+          def assess(rs, cutoff=None):
+              valid=[e for e in rs if day(e.get('as_of')) and day(e.get('filed'))
+                     and day(e['as_of'])<=day(e['filed'])<=TODAY
+                     and type(e.get('shares')) is int and e['shares']>0
+                     and (not cutoff or (e['as_of']<=cutoff and e['filed']<=cutoff))]
+
+              if not valid:
+                  return dict(
+                      status='NO_DATED_COUNT',
+                      as_of=None,
+                      values=[],
+                      basis_groups=[]
+                  )
+
+              latest=max(e['as_of'] for e in valid)
+              selected=[e for e in valid if e['as_of']==latest]
+              by=defaultdict(list)
+
+              for e in selected:
+                  by[group_key(e)].append(e)
+
+              groups=[
+                  dict(
+                      source=k[0],
+                      basis=k[1],
+                      tag=k[2],
+                      dimensions=json.loads(k[3]),
+                      values=sorted({e['shares'] for e in v}),
+                      evidence=v
+                  )
+                  for k,v in by.items()
+              ]
+
+              values=sorted({e['shares'] for e in selected})
+
+              structured=[
+                  g for g in groups
+                  if g['source']=='SEC_INLINE_XBRL'
+              ]
+
+              status=(
+                  'SAME_BASIS_VALUES_DIFFER_REVIEW'
+                  if any(len(g['values'])>1 for g in groups)
+                  else 'MULTIPLE_BASIS_OR_TAG_VALUES_REVIEW'
+                  if len(values)>1
+                  else 'DIMENSIONED_VALUE_REVIEW'
+                  if any(g['dimensions'] for g in structured)
+                  else 'SINGLE_REPORTED_VALUE_REVIEW'
+              )
+
+              return dict(
+                  status=status,
+                  as_of=latest,
+                  values=values,
+                  basis_groups=groups
+              )
+
+          def self_tests():
+              f=dict(date='2026-12-02',form='10-Q',accession='0000000001-26-000001')
+
+              fixture=b'''<html xmlns:x="http://www.xbrl.org/2003/instance"
+                  xmlns:d="http://xbrl.org/2006/xbrldi"
+                  xmlns:i="http://www.xbrl.org/2013/inlineXBRL"
+                  xmlns:dei="http://xbrl.sec.gov/dei/2026"
+                  xmlns:g="http://fasb.org/us-gaap/2026"
+                  xmlns:t="http://www.xbrl.org/inlineXBRL/transformation/2020-02-12">
+                  <x:context id="a"><x:entity><x:identifier scheme="http://www.sec.gov/CIK">0000000001</x:identifier>
+                  </x:entity><x:period><x:instant>2026-12-01</x:instant></x:period></x:context>
+                  <x:context id="b"><x:entity><x:identifier scheme="http://www.sec.gov/CIK">0000000001</x:identifier>
+                  <x:segment><d:explicitMember dimension="g:StockAxis">g:ClassAMember</d:explicitMember></x:segment>
+                  </x:entity><x:period><x:instant>2026-12-01</x:instant></x:period></x:context>
+                  <x:unit id="s"><x:measure>x:shares</x:measure></x:unit>
+                  <i:nonFraction name="dei:EntityCommonStockSharesOutstanding" contextRef="a" unitRef="s" decimals="INF" format="t:num-dot-decimal">1,234</i:nonFraction>
+                  <i:nonFraction name="dei:EntityCommonStockSharesOutstanding" contextRef="b" unitRef="s" decimals="-3" scale="3">1</i:nonFraction>
+                  <i:nonFraction name="dei:EntityCommonStockSharesOutstanding" contextRef="a" unitRef="s" sign="-">2</i:nonFraction>
+                  </html>'''
+
+              rows,status,errors=extract(fixture,'0000000001',f,'fixture')
+
+              assert status=='XBRL_COUNTS_FOUND' and len(rows)==2
+              assert rows[0]['shares']==1234 and not rows[0]['dimensions']
+              assert rows[1]['shares']==1000 and rows[1]['dimensions'] and not rows[1]['precision_not_rounded']
+              assert errors['UNSUPPORTED_NUMERIC_FACT']==1
+
+              assert not extract(fixture,'0000000002',f,'fixture')[0]
+
+              assert not extract(
+                  fixture.replace(b'x:shares',b'x:USD'),
+                  '0000000001',f,'fixture'
+              )[0]
+
+              assert not extract(
+                  fixture.replace(b'2026-12-01',b'2026-12-03'),
+                  '0000000001',f,'fixture'
+              )[0]
+
+              assert assess(rows)['status']=='MULTIPLE_BASIS_OR_TAG_VALUES_REVIEW'
+              assert assess(rows,'2026-12-01')['status']=='NO_DATED_COUNT'
+
+              print('SHARE BASIS SELF TESTS PASSED')
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+
+          opener=build_opener(NoRedirect())
+          requests,total,blocked=0,0,False
+
+          def fetch(url,limit):
+              global requests,total,blocked
+
+              if blocked:
+                  return None,'STOPPED_AFTER_SEC_ERROR'
+
+              limit=min(limit,MAX_BYTES-total)
+
+              if requests>=MAX_REQUESTS or limit<=1:
+                  return None,'RUN_BUDGET_REACHED'
+
+              time.sleep(1)
+              requests+=1
+
+              try:
+                  with opener.open(Request(url,headers={
+                      'User-Agent':'AbuHishamShortScanner '+contact,
+                      'Accept-Encoding':'identity'
+                  }),timeout=25) as response:
+
+                      size=response.headers.get('Content-Length','')
+
+                      if size.isdigit() and int(size)>=limit:
+                          return None,'SIZE_LIMIT_BEFORE_DOWNLOAD'
+
+                      raw=response.read(limit)
+
+                  total+=len(raw)
+
+                  if not raw or len(raw)>=limit:
+                      return None,'EMPTY_OR_SIZE_LIMIT'
+
+                  return raw,'OK'
+
+              except HTTPError as e:
+                  if e.code in (401,403,429,503):
+                      blocked=True
+
+                  return None,'HTTP_'+str(e.code)
+
+              except (URLError,OSError,TimeoutError):
+                  blocked=True
+                  return None,'REQUEST_FAILED'
+
+          def audit(r, directory, directory_status):
+              a=r['share_count_reconciliation']
+              cik=str(a.get('sec_cik') or '')
+              quote=r.get('market_quote_date_utc')
+              quote=quote if day(quote) else None
+              prior=list(a['retained_evidence'])
+
+              listing_hints=[
+                  x for x in directory
+                  if x.get('ticker')==r['symbol']
+              ] if not cik else []
+
+              found, scans=[],[]
+              docs=a.get('documents',[])
+
+              if re.fullmatch(r'\d{10}',cik) and int(cik) and a.get('submissions_status')=='OK':
+
+                  for f in docs:
+                      acc,doc=str(f.get('accession','')),str(f.get('doc',''))
+
+                      item=dict(
+                          date=f.get('date'),
+                          form=f.get('form'),
+                          accession=acc,
+                          doc=doc
+                      )
+
+                      if not re.fullmatch(ACC,acc) or not re.fullmatch(DOC,doc,re.I):
+                          item['status']='UNSUPPORTED_PRIMARY_METADATA'
+
+                      else:
+                          url=(
+                              'https://www.sec.gov/Archives/edgar/data/'
+                              +str(int(cik))+'/'
+                              +acc.replace('-','')+'/'
+                              +doc
+                          )
+
+                          raw,status=fetch(url,MAX_DOC)
+
+                          item.update(
+                              source_url=url,
+                              status=status
+                          )
+
+                          if raw:
+                              item['sha256']=hashlib.sha256(raw).hexdigest()
+
+                              ev,status,errs=extract(
+                                  raw,cik,f,url
+                              )
+
+                              found.extend(ev)
+
+                              item.update(
+                                  status=status,
+                                  counts=len(ev),
+                                  rejected_facts=errs
+                              )
+
+                      scans.append(item)
+
+              kept=compact(found,quote)
+              all_ev=prior+kept
+
+              latest=assess(all_ev)
+
+              historical=(
+                  assess(all_ev,quote)
+                  if quote else assess([])
+              )
+
+              asof=latest['as_of']
+
+              age=(
+                  TODAY-day(asof)
+              ).days if asof else None
+
+              filings=[
+                  f for f in a.get('filings_on_or_after_count_date',[])
+                  if asof and f.get('date','')>=asof
+              ]
+
+              intel=r.get('capital_event_intelligence',{})
+
+              event_hints=[
+                  e for e in intel.get('evidence_records',[])
+                  if e.get('classification') in (
+                      'SPLIT_EXECUTION_LANGUAGE_REVIEW',
+                      'ISSUED_SHARES_LANGUAGE_REVIEW'
+                  )
+                  and (
+                      not asof or
+                      (
+                          e.get('associated_date_hint')
+                          or e.get('filing_date')
+                          or ''
+                      )>=asof
+                  )
+              ]
+
+              flags=[
+                  'LISTED_SHARE_BASIS_NOT_VERIFIED',
+                  'CAPITAL_EVENT_HISTORY_INCOMPLETE',
+                  'PRICE_AND_IBKR_REFRESH_REQUIRED'
+              ]
+
+              if not cik:
+                  flags.append('SEC_IDENTITY_UNRESOLVED')
+
+              if latest['status']=='NO_DATED_COUNT':
+                  flags.append('MISSING_DATED_SHARE_COUNT')
+
+              if age is not None and age>0:
+                  flags.append('COUNT_NOT_AS_OF_TODAY')
+
+              if len(latest['values'])>1:
+                  flags.append('MULTIPLE_VALUES_NOT_AUTO_RESOLVED')
+
+              if any(e['dimensions'] for e in kept):
+                  flags.append('DIMENSIONED_FACTS_NOT_SUMMED')
+
+              if filings or event_hints:
+                  flags.append('POST_COUNT_OR_SAME_DAY_FILINGS_REQUIRE_REVIEW')
+
+              if 'SHARE_CLASS_OR_ADR_RECONCILIATION_REQUIRED' in r.get('review',[]) or (
+                  str(r.get('openfigi_security_type') or '').upper()!='COMMON STOCK'
+              ):
+                  flags.append('ADS_OR_SHARE_CLASS_REVIEW')
+
+              if any(not e['precision_not_rounded'] for e in kept):
+                  flags.append('ROUNDED_OR_UNKNOWN_XBRL_PRECISION')
+
+              return dict(
+                  prior_count_status=a['latest_reported_count']['status'],
+                  unresolved_listing_hints=listing_hints,
+                  directory_lookup_status=directory_status if not cik else 'NOT_NEEDED',
+                  latest_reported_count=latest,
+                  quote_eligible_reported_count=historical,
+                  count_age_days=age,
+                  inline_xbrl_records_found=len(found),
+                  retained_inline_xbrl_evidence=kept,
+                  document_results=scans,
+                  later_or_same_day_filings=filings,
+                  event_language_hints=event_hints,
+                  review_flags=flags,
+                  share_basis_verified=False,
+                  share_count_verified=False,
+                  final_verified=False
+              )
+
+          def main():
+              global contact
+
+              self_tests()
+
+              contact=os.getenv(
+                  'SEC_CONTACT_EMAIL',''
+              ).strip()
+
+              assert re.fullmatch(
+                  r'[^\s@]+@[^\s@]+\.[^\s@]+',
+                  contact
+              ),'SEC contact missing'
+
+              repo=os.environ['GITHUB_REPOSITORY']
+
+              def gh(*args):
+                  return subprocess.check_output(
+                      ['gh',*args,'--repo',repo],
+                      text=True
+                  )
+
+              runs=json.loads(gh(
+                  'run','list',
+                  '--workflow','market-short-share-reconciliation-v22107.yml',
+                  '--branch','main',
+                  '--status','completed',
+                  '--limit','1',
+                  '--json','databaseId,conclusion'
+              ))
+
+              assert runs and runs[0]['conclusion']=='success'
+
+              rid=str(runs[0]['databaseId'])
+
+              gh(
+                  'run','download',rid,
+                  '--name','share-reconciliation-v22107',
+                  '--dir','prior'
+              )
+
+              p=Path('prior/share-reconciliation-v22107.json')
+              raw=p.read_bytes()
+              obj=json.loads(raw)
+
+              prev,rows=obj['summary'],obj['candidates']
+
+              assert prev['version']=='MARKET-SHORT-SHARE-RECONCILIATION-V2.2.10.7'
+              assert prev['scanner_memory_modified'] is False
+              assert prev['final_verified_matches']==0
+
+              assert len(rows)==prev['preliminary_candidates']==len({
+                  r['symbol'] for r in rows
+              })
+
+              assert all(
+                  r['final_verified'] is False
+                  for r in rows
+              )
+
+              directory,directory_status=[],'NOT_NEEDED'
+
+              if any(
+                  not r['share_count_reconciliation'].get('sec_cik')
+                  for r in rows
+              ):
+
+                  b,directory_status=fetch(
+                      'https://www.sec.gov/files/company_tickers_exchange.json',
+                      4_000_000
+                  )
+
+                  if b:
+                      try:
+                          data=json.loads(b)
+                          fields=data['fields']
+
+                          assert {
+                              'cik','ticker','exchange'
+                          }.issubset(fields)
+
+                          directory=[
+                              dict(zip(fields,x))
+                              for x in data['data']
+                              if len(x)==len(fields)
+                          ]
+
+                          assert directory
+
+                      except (
+                          ValueError,
+                          KeyError,
+                          TypeError,
+                          AssertionError
+                      ):
+                          directory,directory_status=[],'INVALID_DIRECTORY'
+
+              for r in sorted(
+                  rows,
+                  key=lambda r:r['share_count_reconciliation']['latest_reported_count']['status']=='SINGLE_REPORTED_VALUE_REVIEW'
+              ):
+
+                  a=r['share_basis_audit']=audit(
+                      r,directory,directory_status
+                  )
+
+                  print(
+                      r['symbol'],
+                      json.dumps(dict(
+                          prior=a['prior_count_status'],
+                          status=a['latest_reported_count']['status'],
+                          date=a['latest_reported_count']['as_of'],
+                          values=a['latest_reported_count']['values'],
+                          age_days=a['count_age_days'],
+                          inline_records=a['inline_xbrl_records_found'],
+                          listing_hints=a['unresolved_listing_hints'],
+                          flags=a['review_flags']
+                      ),allow_nan=False),
+                      flush=True
+                  )
+
+              A=[
+                  r['share_basis_audit']
+                  for r in rows
+              ]
+
+              assert p.read_bytes()==raw
+              assert total<=MAX_BYTES
+              assert requests<=MAX_REQUESTS
+
+              assert all(
+                  not a['final_verified']
+                  for a in A
+              )
+
+              missing=[
+                  r['symbol']
+                  for r in rows
+                  if not r['share_basis_audit']['latest_reported_count']['values']
+              ]
+
+              conflicts=[
+                  r['symbol']
+                  for r in rows
+                  if len(r['share_basis_audit']['latest_reported_count']['values'])>1
+              ]
+
+              report=dict(
+                  version=VERSION,
+                  share_reconciliation_run_id=rid,
+                  input_sha256=hashlib.sha256(raw).hexdigest(),
+                  memory_run_id=prev['memory_run_id'],
+                  ibkr_snapshot_timestamp=prev['ibkr_snapshot_timestamp'],
+                  preliminary_candidates=len(rows),
+                  prior_count_outcomes=prev['count_outcomes'],
+
+                  count_outcomes=dict(Counter(
+                      a['latest_reported_count']['status']
+                      for a in A
+                  )),
+
+                  symbols_with_inline_xbrl_counts=sum(
+                      a['inline_xbrl_records_found']>0
+                      for a in A
+                  ),
+
+                  inline_xbrl_records_found=sum(
+                      a['inline_xbrl_records_found']
+                      for a in A
+                  ),
+
+                  symbols_with_dimensioned_evidence=sum(
+                      any(
+                          e['dimensions']
+                          for e in a['retained_inline_xbrl_evidence']
+                      )
+                      for a in A
+                  ),
+
+                  missing_count_symbols=missing,
+
+                  multiple_value_symbols=conflicts,
+
+                  unresolved_sec_listing_hints={
+                      r['symbol']:r['share_basis_audit']['unresolved_listing_hints']
+                      for r in rows
+                      if not r['share_count_reconciliation'].get('sec_cik')
+                  },
+
+                  directory_lookup_status=directory_status,
+
+                  previously_missing_now_with_count=[
+                      r['symbol']
+                      for r in rows
+                      if r['share_basis_audit']['prior_count_status']=='NO_DATED_COUNT'
+                      and r['symbol'] not in missing
+                  ],
+
+                  symbols_with_quote_eligible_count=sum(
+                      bool(a['quote_eligible_reported_count']['values'])
+                      for a in A
+                  ),
+
+                  document_outcomes=dict(Counter(
+                      d['status']
+                      for a in A
+                      for d in a['document_results']
+                  )),
+
+                  known_prior_filings_not_selected=prev['known_prior_filings_not_selected'],
+
+                  sec_requests=requests,
+                  downloaded_bytes=total,
+                  sec_access_stopped=blocked,
+
+                  share_counts_verified=0,
+                  share_basis_verified=False,
+                  complete_event_history_verified=False,
+                  market_cap_independently_verified=False,
+                  ibkr_snapshot_refreshed=False,
+                  final_verified_matches=0,
+                  scanner_memory_modified=False
+              )
+
+              text=json.dumps(
+                  report,
+                  indent=2,
+                  allow_nan=False
+              )
+
+              print(text)
+
+              Path('share-basis-v22108.json').write_text(
+                  json.dumps(
+                      {
+                          'summary':report,
+                          'candidates':rows
+                      },
+                      indent=2,
+                      allow_nan=False
+                  )
+              )
+
+              with open(
+                  os.environ['GITHUB_STEP_SUMMARY'],
+                  'a'
+              ) as f:
+                  f.write(
+                      '## Share basis V2.2.10.8\n\n'
+                      +'```json\n'
+                      +text
+                      +'\n```\n'
+                  )
+
+              print(
+                  'READ-ONLY SHARE BASIS AUDIT COMPLETE'
+              )
+
+          if __name__=='__main__':
+              main()
+          PY
+
+      - name: Save share basis evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: share-basis-v22108
+          path: share-basis-v22108.json
+          if-no-files-found: error
