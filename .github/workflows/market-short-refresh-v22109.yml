@@ -1,0 +1,894 @@
+name: Abu Hisham V2.2.10.9 Market Cap and Short Refresh
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  market-short-refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install market data dependencies
+        run: python -m pip install yfinance pandas-market-calendars
+
+      - name: Refresh market cap and short data
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, math, os, re, subprocess, time
+          from collections import Counter, defaultdict
+          from datetime import datetime, date, timedelta, timezone
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import urljoin, urlsplit
+          from urllib.request import build_opener, HTTPRedirectHandler
+          from zoneinfo import ZoneInfo
+
+          VERSION = 'MARKET-SHORT-REFRESH-V2.2.10.9'
+          INDEX = 'https://www.interactivebrokers.com/en/shortstock/shortstock_files.php'
+          IDENTITY_RUN = '50667851235'
+          NY = ZoneInfo('America/New_York')
+          LIMIT = 5_000_000
+          MAX_SHORT = 10_000
+
+          EXCHANGES = {
+              'NMS':'NASDAQ',
+              'NGM':'NASDAQ',
+              'NCM':'NASDAQ',
+              'NASDAQ':'NASDAQ',
+              'NYQ':'NYSE',
+              'NYSE':'NYSE',
+              'ASE':'NYSE AMERICAN',
+              'NYSEAMERICAN':'NYSE AMERICAN'
+          }
+
+          def number(v):
+              if isinstance(v,bool):
+                  return None
+              try:
+                  n=float(v)
+                  return n if math.isfinite(n) else None
+              except (TypeError,ValueError,OverflowError):
+                  return None
+
+          def positive(v):
+              n=number(v)
+              return n if n is not None and n>0 else None
+
+          def shares(v):
+              return int(v) if isinstance(v,str) and re.fullmatch(
+                  r'[0-9]{1,15}',v.strip()
+              ) else None
+
+          def stamp(s):
+              return datetime.strptime(s,'%Y.%m.%d|%H:%M:%S')
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+
+          class Links(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.files=set()
+
+              def handle_starttag(self,tag,attrs):
+                  if tag=='a':
+                      url=urljoin(INDEX,dict(attrs).get('href') or '')
+                      p=urlsplit(url)
+
+                      if (p.scheme,p.netloc,p.path,p.query,p.fragment)==(
+                          'https',
+                          'www.interactivebrokers.com',
+                          '/shortstock/usa.txt',
+                          '',
+                          ''
+                      ):
+                          self.files.add(url)
+
+          def get(url,limit):
+              with build_opener(NoRedirect()).open(
+                  url,timeout=30
+              ) as r:
+                  assert r.status==200
+                  data=r.read(limit+1)
+
+              assert data and len(data)<=limit,\
+                  'Invalid IBKR download size'
+
+              return data
+
+          def fields(line):
+              parts=line.split('|')
+              return parts[:-1] if parts[-1]=='' else parts
+
+          def parse(raw):
+              lines=[
+                  s for s in raw.decode(
+                      'utf-8-sig',errors='replace'
+                  ).splitlines() if s.strip()
+              ]
+
+              assert len(lines)>=4
+              assert lines[0].startswith('#BOF|')
+
+              t='|'.join(fields(lines[0])[1:])
+              stamp(t)
+
+              h=fields(lines[1].lstrip('#'))
+
+              assert len(h)==len(set(h))
+
+              assert {
+                  'SYM','CUR','CON','ISIN',
+                  'FIGI','NAME','AVAILABLE','FEERATE'
+              }.issubset(h)
+
+              data=lines[2:-1]
+
+              assert fields(lines[-1])==[
+                  '#EOF',str(len(data))
+              ]
+
+              grouped=defaultdict(list)
+              counts=Counter()
+
+              for line in data:
+
+                  assert not line.startswith('#')
+
+                  v=fields(line)
+                  assert len(v)==len(h)
+
+                  r=dict(zip(h,v))
+                  symbol=r['SYM'].strip()
+
+                  if symbol:
+                      grouped[symbol].append(r)
+
+                  if r['CUR'].strip()=='USD':
+
+                      n=shares(r['AVAILABLE'])
+                      counts['USD_ROWS']+=1
+
+                      counts[
+                          'UNKNOWN_AVAILABLE'
+                          if n is None
+                          else 'NUMERIC_AVAILABLE'
+                      ]+=1
+
+                      if n is not None and n<=MAX_SHORT:
+                          counts['LOW_SHORT_ROWS']+=1
+
+              assert counts['NUMERIC_AVAILABLE']>0
+
+              return t,grouped,len(data),dict(counts)
+
+          def short_result(symbol,grouped,identity):
+
+              rows=grouped.get(symbol,[])
+
+              result=dict(
+                  status='NO_TICKER_ROW',
+                  available=None,
+                  ctb_pct=None,
+                  figi=None
+              )
+
+              if not rows:
+                  return result
+
+              if len(rows)!=1:
+                  return dict(
+                      result,
+                      status='AMBIGUOUS_TICKER_ROWS'
+                  )
+
+              r=rows[0]
+              figi=r['FIGI'].strip()
+              result['figi']=figi
+
+              old=str(identity.get('ibkr_figi') or '')
+
+              if (
+                  not re.fullmatch(r'BBG[A-Z0-9]{9}',old)
+                  or figi!=old
+                  or identity.get('openfigi_status')
+                     !='EXACT_FIGI_TICKER_EQUITY'
+              ):
+                  return dict(
+                      result,
+                      status='FIGI_MATCH_NOT_PROVEN'
+                  )
+
+              a=str(identity.get('ibkr_isin') or '').strip()
+              b=r['ISIN'].strip()
+
+              if (
+                  len(a)==len(b)==12
+                  and not a.startswith('XXXXXX')
+                  and not b.startswith('XXXXXX')
+                  and a!=b
+              ):
+                  return dict(
+                      result,
+                      status='ISIN_CONFLICT'
+                  )
+
+              if r['CUR'].strip()!='USD':
+                  return dict(result,status='NOT_USD')
+
+              n=shares(r['AVAILABLE'])
+
+              result.update(
+                  available=n,
+                  ctb_pct=number(r['FEERATE']),
+                  status=(
+                      'UNKNOWN_AVAILABLE'
+                      if n is None else
+                      'WITHIN_SHORT_LIMIT'
+                      if n<=MAX_SHORT else
+                      'ABOVE_SHORT_LIMIT'
+                  )
+              )
+
+              return result
+
+          def quote_time(t):
+              n=positive(t)
+
+              try:
+                  return datetime.fromtimestamp(
+                      n,timezone.utc
+                  ) if n else None
+              except (ValueError,OverflowError,OSError):
+                  return None
+
+          def freshness(q,now,sessions):
+
+              if not q or q>now:
+                  return 'MISSING_OR_FUTURE_QUOTE_TIME'
+
+              eligible=[
+                  (o,c) for o,c in sessions if o<=now
+              ]
+
+              if not eligible:
+                  return 'NO_SESSION_REFERENCE'
+
+              o,c=eligible[-1]
+
+              if now<=c:
+                  return (
+                      'CURRENT_SESSION_RECENT'
+                      if o<=q<=c and
+                      now-q<=timedelta(minutes=30)
+                      else 'STALE_OR_OTHER_SESSION'
+                  )
+
+              return (
+                  'LATEST_CLOSE_NEARBY'
+                  if max(o,c-timedelta(minutes=30))
+                     <=q<=c+timedelta(minutes=1)
+                  else 'STALE_OR_OTHER_SESSION'
+              )
+
+          def market_result(
+              info,symbol,exchange,now,sessions
+          ):
+
+              q=quote_time(info.get('regularMarketTime'))
+
+              cap=positive(info.get('marketCap'))
+              price=positive(info.get('regularMarketPrice'))
+
+              venue=EXCHANGES.get(
+                  re.sub(
+                      r'[^A-Z0-9]','',
+                      str(info.get('exchange') or '').upper()
+                  )
+              )
+
+              ok=(
+                  info.get('symbol')==symbol
+                  and info.get('currency')=='USD'
+                  and info.get('quoteType')=='EQUITY'
+                  and venue==exchange
+              )
+
+              fresh=freshness(q,now,sessions)
+
+              status=(
+                  'MARKET_IDENTITY_OR_EXCHANGE_REVIEW'
+                  if not ok else
+                  'MISSING_CAP_OR_PRICE'
+                  if cap is None or price is None else
+                  'QUOTE_FRESHNESS_REVIEW'
+                  if fresh not in (
+                      'CURRENT_SESSION_RECENT',
+                      'LATEST_CLOSE_NEARBY'
+                  ) else
+                  'PROVIDER_CAP_BELOW_LIMIT'
+                  if cap<LIMIT else
+                  'PROVIDER_CAP_AT_OR_ABOVE_LIMIT'
+              )
+
+              return dict(
+                  status=status,
+                  market_cap=cap,
+                  price=price,
+                  provider_shares=positive(
+                      info.get('sharesOutstanding')
+                  ),
+                  exchange=venue,
+                  currency=info.get('currency'),
+                  quote_type=info.get('quoteType'),
+                  provider_symbol=info.get('symbol'),
+                  quote_time_utc=q.isoformat() if q else None,
+                  quote_date_ny=q.astimezone(
+                      NY
+                  ).date().isoformat() if q else None,
+                  quote_freshness=fresh,
+                  market_identity_match=ok,
+                  retrieved_at=now.isoformat()
+              )
+
+          def scenarios(r,m):
+
+              if (
+                  not m.get('market_identity_match')
+                  or not m.get('price')
+                  or not m.get('quote_date_ny')
+              ):
+                  return []
+
+              cutoff=m['quote_date_ny']
+
+              records=(
+                  r['share_count_reconciliation']['retained_evidence']
+                  +r['share_basis_audit']['retained_inline_xbrl_evidence']
+              )
+
+              valid=[
+                  e for e in records
+                  if type(e.get('shares')) is int
+                  and e['shares']>0
+                  and e.get('as_of')
+                  and e.get('filed')
+                  and e['as_of']<=e['filed']<=cutoff
+              ]
+
+              if not valid:
+                  return []
+
+              d=max(e['as_of'] for e in valid)
+              out=[]
+
+              for n in sorted({
+                  e['shares'] for e in valid
+                  if e['as_of']==d
+              }):
+
+                  v=n*m['price']
+
+                  if not math.isfinite(v):
+                      continue
+
+                  out.append(dict(
+                      as_of=d,
+                      reported_shares=n,
+                      illustrative_cap_usd=round(v,2),
+                      comparison=(
+                          'BELOW_LIMIT'
+                          if v<LIMIT
+                          else 'AT_OR_ABOVE_LIMIT'
+                      ),
+                      age_days=(
+                          date.fromisoformat(cutoff)
+                          -date.fromisoformat(d)
+                      ).days,
+                      same_day_filing_time_unknown=any(
+                          e['shares']==n
+                          and e['as_of']==d
+                          and e['filed']==cutoff
+                          for e in valid
+                      ),
+                      share_basis_verified=False,
+                      verified=False
+                  ))
+
+              return out
+
+          def tests():
+
+              raw=(
+                  b'#BOF|2026.12.22|15:00:00|\n'
+                  b'#SYM|CUR|CON|ISIN|FIGI|NAME|AVAILABLE|FEERATE|\n'
+                  b'TEST|USD|1|US1234567890|BBG000000001|Test|0|12.5|\n'
+                  b'#EOF|1|'
+              )
+
+              t,g,n,c=parse(raw)
+
+              ident=dict(
+                  ibkr_figi='BBG000000001',
+                  ibkr_isin='US1234567890',
+                  openfigi_status='EXACT_FIGI_TICKER_EQUITY'
+              )
+
+              assert n==1
+
+              assert short_result(
+                  'TEST',g,ident
+              )['available']==0
+
+              assert all(
+                  shares(v) is None
+                  for v in (None,False,'','-1','1.5')
+              )
+
+              assert short_result(
+                  'TEST',g,
+                  dict(ident,ibkr_figi='BBG000000002')
+              )['status']=='FIGI_MATCH_NOT_PROVEN'
+
+              g['TEST'][0]['AVAILABLE']='10000'
+
+              assert short_result(
+                  'TEST',g,ident
+              )['status']=='WITHIN_SHORT_LIMIT'
+
+              g['TEST'][0]['AVAILABLE']='10001'
+
+              assert short_result(
+                  'TEST',g,ident
+              )['status']=='ABOVE_SHORT_LIMIT'
+
+              g['TEST'][0]['AVAILABLE']=''
+
+              assert short_result(
+                  'TEST',g,ident
+              )['available'] is None
+
+              o=datetime(
+                  2026,12,22,14,30,tzinfo=timezone.utc
+              )
+
+              c=o+timedelta(hours=6,minutes=30)
+              q=o+timedelta(hours=1)
+
+              info=dict(
+                  symbol='TEST',
+                  currency='USD',
+                  quoteType='EQUITY',
+                  exchange='NMS',
+                  regularMarketTime=q.timestamp(),
+                  regularMarketPrice=1,
+                  marketCap=4999999
+              )
+
+              assert market_result(
+                  info,'TEST','NASDAQ',
+                  q+timedelta(minutes=5),[(o,c)]
+              )['status']=='PROVIDER_CAP_BELOW_LIMIT'
+
+              assert market_result(
+                  dict(info,marketCap=LIMIT),
+                  'TEST','NASDAQ',q,[(o,c)]
+              )['status']=='PROVIDER_CAP_AT_OR_ABOVE_LIMIT'
+
+              assert market_result(
+                  info,'TEST','NASDAQ',
+                  q+timedelta(hours=1),[(o,c)]
+              )['status']=='QUOTE_FRESHNESS_REVIEW'
+
+              print(
+                  'MARKET SHORT REFRESH SELF TESTS PASSED'
+              )
+
+          def main():
+
+              tests()
+
+              import yfinance as yf
+              import pandas_market_calendars as pmc
+
+              print('YFINANCE VERSION:',yf.__version__)
+
+              repo=os.environ['GITHUB_REPOSITORY']
+
+              def gh(*args):
+                  return subprocess.check_output(
+                      ['gh',*args,'--repo',repo],
+                      text=True
+                  )
+
+              runs=json.loads(gh(
+                  'run','list',
+                  '--workflow',
+                  'market-short-share-basis-v22108.yml',
+                  '--branch','main',
+                  '--status','completed',
+                  '--limit','1',
+                  '--json','databaseId,conclusion'
+              ))
+
+              assert runs
+              assert runs[0]['conclusion']=='success'
+
+              rid=str(runs[0]['databaseId'])
+
+              gh(
+                  'run','download',rid,
+                  '--name','share-basis-v22108',
+                  '--dir','prior'
+              )
+
+              gh(
+                  'run','download',IDENTITY_RUN,
+                  '--name','identity-evidence-v22102',
+                  '--dir','identity'
+              )
+
+              p=Path('prior/share-basis-v22108.json')
+
+              ip=Path(
+                  'identity/identity-evidence-v22102.json'
+              )
+
+              raw,iraw=p.read_bytes(),ip.read_bytes()
+
+              prev,old=json.loads(raw),json.loads(iraw)
+
+              summary,rows=prev['summary'],prev['candidates']
+              osum=old['summary']
+
+              assert summary['version']==(
+                  'MARKET-SHORT-SHARE-BASIS-V2.2.10.8'
+              )
+
+              assert osum['version']==(
+                  'MARKET-SHORT-IDENTITY-TEST-V2.2.10.2'
+              )
+
+              assert summary['scanner_memory_modified'] is False
+              assert summary['final_verified_matches']==0
+
+              assert (
+                  len(rows)
+                  ==summary['preliminary_candidates']
+                  ==len({r['symbol'] for r in rows})
+              )
+
+              assert (
+                  summary['memory_run_id']
+                  ==osum['memory_run_id']
+              )
+
+              assert (
+                  summary['ibkr_snapshot_timestamp']
+                  ==osum['ibkr_snapshot_timestamp']
+              )
+
+              identities={
+                  r['symbol']:r for r in old['candidates']
+              }
+
+              assert (
+                  len(identities)
+                  ==len(old['candidates'])
+                  ==len(rows)
+              )
+
+              assert set(identities)=={
+                  r['symbol'] for r in rows
+              }
+
+              for r in rows:
+
+                  i=identities[r['symbol']]
+
+                  assert r['final_verified'] is False
+                  assert i['final_verified'] is False
+
+                  assert r['exchange']==i['exchange']
+
+                  assert (
+                      r['provider_market_cap']
+                      ==i['market_cap_usd']
+                  )
+
+                  assert (
+                      r['short_shares_available']
+                      ==i['short_shares_available']
+                  )
+
+                  assert re.fullmatch(
+                      r'[A-Z0-9.\-]{1,15}',
+                      r['symbol']
+                  )
+
+              links=Links()
+
+              links.feed(
+                  get(INDEX,3_000_000).decode(
+                      'utf-8',errors='replace'
+                  )
+              )
+
+              assert len(links.files)==1,\
+                  'Official USA file link unavailable'
+
+              short_raw=get(
+                  links.files.pop(),10_000_000
+              )
+
+              t,grouped,total,counts=parse(short_raw)
+
+              now=datetime.now(timezone.utc)
+
+              before=stamp(
+                  summary['ibkr_snapshot_timestamp']
+              )
+
+              current=stamp(t)
+              newer=current>before
+
+              age=(
+                  now.astimezone(NY).date()
+                  -current.date()
+              ).days
+
+              recent=age in (-1,0,1)
+              short_ok=newer and recent
+
+              print(
+                  'IBKR FILE DATE:',t,
+                  'NEWER:',newer,
+                  'AGE CALENDAR DAYS:',age,
+                  flush=True
+              )
+
+              market_stopped=False
+              out=[]
+
+              for r in rows:
+
+                  symbol=r['symbol']
+
+                  s=short_result(
+                      symbol,grouped,identities[symbol]
+                  )
+
+                  m=dict(
+                      status='NOT_REQUESTED',
+                      market_identity_match=False
+                  )
+
+                  if (
+                      s['status']=='WITHIN_SHORT_LIMIT'
+                      and short_ok
+                      and not market_stopped
+                  ):
+
+                      time.sleep(2)
+
+                      try:
+
+                          info=yf.Ticker(symbol).get_info()
+
+                          if not isinstance(info,dict) or not info:
+
+                              market_stopped=True
+
+                              m['status']=(
+                                  'EMPTY_PROVIDER_RESPONSE_STOPPED'
+                              )
+
+                          else:
+
+                              now=datetime.now(timezone.utc)
+                              d=now.astimezone(NY).date()
+
+                              cal=pmc.get_calendar(
+                                  'NASDAQ'
+                                  if r['exchange']=='NASDAQ'
+                                  else 'NYSE'
+                              )
+
+                              schedule=cal.schedule(
+                                  start_date=d-timedelta(days=10),
+                                  end_date=d
+                              )
+
+                              sessions=[
+                                  (
+                                      v['market_open'].to_pydatetime(),
+                                      v['market_close'].to_pydatetime()
+                                  )
+                                  for _,v in schedule.iterrows()
+                              ]
+
+                              m=market_result(
+                                  info,symbol,r['exchange'],
+                                  now,sessions
+                              )
+
+                      except Exception as e:
+
+                          market_stopped=True
+
+                          m=dict(
+                              status='PROVIDER_OR_CALENDAR_ERROR_STOPPED',
+                              error_type=type(e).__name__,
+                              market_identity_match=False
+                          )
+
+                  elif (
+                      market_stopped
+                      and s['status']=='WITHIN_SHORT_LIMIT'
+                  ):
+
+                      m['status']='STOPPED_AFTER_PROVIDER_ERROR'
+
+                  status=(
+                      'SHORT_NOT_WITHIN_LIMIT_OR_UNRESOLVED'
+                      if s['status']!='WITHIN_SHORT_LIMIT'
+                      else 'SHORT_FILE_RECENCY_REVIEW'
+                      if not short_ok
+                      else 'REFRESHED_PRELIMINARY_REVIEW'
+                      if m['status']=='PROVIDER_CAP_BELOW_LIMIT'
+                      else m['status']
+                  )
+
+                  result=dict(
+                      symbol=symbol,
+                      exchange=r['exchange'],
+                      short=s,
+                      market=m,
+                      old_available=r['short_shares_available'],
+                      old_provider_cap=r['provider_market_cap'],
+                      illustrative_cap_scenarios=scenarios(r,m),
+                      status=status,
+                      market_cap_independently_verified=False,
+                      final_verified=False
+                  )
+
+                  out.append(result)
+
+                  print(
+                      symbol,
+                      json.dumps(result,allow_nan=False),
+                      flush=True
+                  )
+
+              low_symbols={
+                  s for s,rr in grouped.items()
+                  if any(
+                      r['CUR'].strip()=='USD'
+                      and shares(r['AVAILABLE']) is not None
+                      and shares(r['AVAILABLE'])<=MAX_SHORT
+                      for r in rr
+                  )
+              }
+
+              matches=[
+                  r for r in out
+                  if r['status']=='REFRESHED_PRELIMINARY_REVIEW'
+              ]
+
+              matches.sort(
+                  key=lambda r:(
+                      r['short']['available'],
+                      r['market']['market_cap'],
+                      r['symbol']
+                  )
+              )
+
+              assert p.read_bytes()==raw
+              assert ip.read_bytes()==iraw
+
+              report=dict(
+                  version=VERSION,
+                  share_basis_run_id=rid,
+                  identity_run_id=IDENTITY_RUN,
+                  input_sha256=hashlib.sha256(raw).hexdigest(),
+                  identity_sha256=hashlib.sha256(iraw).hexdigest(),
+                  memory_run_id=summary['memory_run_id'],
+                  scope='PRIOR_CANDIDATES_ONLY',
+                  preliminary_candidates=len(out),
+                  old_ibkr_snapshot=summary['ibkr_snapshot_timestamp'],
+                  new_ibkr_snapshot=t,
+                  ibkr_snapshot_refreshed=newer,
+                  ibkr_snapshot_timezone_verified=False,
+                  ibkr_file_calendar_age_days=age,
+                  ibkr_calendar_date_recent_review=recent,
+                  ibkr_sha256=hashlib.sha256(short_raw).hexdigest(),
+                  ibkr_total_rows=total,
+                  ibkr_counts=counts,
+                  low_short_symbols_outside_prior_candidates=len(
+                      low_symbols-set(identities)
+                  ),
+                  short_outcomes=dict(Counter(
+                      r['short']['status'] for r in out
+                  )),
+                  market_outcomes=dict(Counter(
+                      r['market']['status'] for r in out
+                  )),
+                  combined_outcomes=dict(Counter(
+                      r['status'] for r in out
+                  )),
+                  market_provider_access_stopped=market_stopped,
+                  refreshed_preliminary_matches=len(matches),
+                  refreshed_preliminary_symbols=[
+                      r['symbol'] for r in matches
+                  ],
+                  market_cap_independently_verified=False,
+                  final_verified_matches=0,
+                  scanner_memory_modified=False
+              )
+
+              text=json.dumps(
+                  report,indent=2,allow_nan=False
+              )
+
+              print(text)
+
+              Path(
+                  'market-short-refresh-v22109.json'
+              ).write_text(json.dumps(
+                  {
+                      'summary':report,
+                      'candidates':out,
+                      'preliminary_matches':matches
+                  },
+                  indent=2,
+                  allow_nan=False
+              ))
+
+              with open(
+                  os.environ['GITHUB_STEP_SUMMARY'],'a'
+              ) as f:
+
+                  f.write(
+                      '## Market short refresh V2.2.10.9\n\n'
+                      '```json\n'+text+'\n```\n'
+                  )
+
+                  f.write(
+                      '\n| Symbol | Provider cap USD | Available | CTB % |\n'
+                      '|---|---:|---:|---:|\n'
+                  )
+
+                  for r in matches:
+
+                      f.write(
+                          f"| {r['symbol']} | "
+                          f"{r['market']['market_cap']} | "
+                          f"{r['short']['available']} | "
+                          f"{r['short']['ctb_pct']} |\n"
+                      )
+
+              print(
+                  'READ-ONLY MARKET SHORT REFRESH COMPLETE'
+              )
+
+          if __name__=='__main__':
+              main()
+          PY
+
+      - name: Save refresh evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-short-refresh-v22109
+          path: market-short-refresh-v22109.json
+          if-no-files-found: error
