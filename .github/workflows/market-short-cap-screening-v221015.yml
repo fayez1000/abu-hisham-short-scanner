@@ -1,0 +1,297 @@
+name: Abu Hisham V2.2.10.15 Smart Market Cap Screening
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: "Maximum symbols per run (1-100)"
+        type: string
+        default: "100"
+      mode:
+        description: "Continue pending queue or retry unresolved quotes"
+        type: choice
+        options:
+          - continue
+          - retry
+        default: continue
+      coverage_run_id:
+        description: "Optional V2.2.10.14 run ID (blank = resume latest seed)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-cap-screening-v221015
+  cancel-in-progress: false
+
+jobs:
+  cap-screening:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BATCH_SIZE: ${{ inputs.batch_size }}
+      MODE: ${{ inputs.mode }}
+      COVERAGE_RUN_ID: ${{ inputs.coverage_run_id }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install market data dependencies
+        run: python -m pip install yfinance==1.9.0 pandas-market-calendars
+      - name: Screen refreshed market cap queue
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, json, math, os, re, subprocess, time
+          from collections import Counter
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+
+          VERSION = 'MARKET-SHORT-CAP-SCREENING-V2.2.10.15'
+          SEED_VERSION = 'MARKET-SHORT-COVERAGE-RECOVERY-V2.2.10.14'
+          SEED = 'coverage-recovery-v221014'
+          STATE = 'cap-screening-v221015'
+          LIMIT = 5000000
+          NY = ZoneInfo('America/New_York')
+          PENDING = 'PENDING_MARKET_SCAN'
+          MATCH = 'PROVIDER_PRELIMINARY_IDENTITY_REVIEW'
+          ABOVE = 'PROVIDER_CAP_AT_OR_ABOVE_LIMIT'
+          MISSING = 'MISSING_CAP_OR_PRICE'
+          FRESHNESS = 'QUOTE_FRESHNESS_REVIEW'
+          IDENTITY = 'MARKET_IDENTITY_OR_EXCHANGE_REVIEW'
+          ERROR = 'PROVIDER_OR_CALENDAR_ERROR'
+          RETRY = {MISSING,FRESHNESS,IDENTITY,ERROR}
+          VENUES = {'NMS':'NASDAQ','NGM':'NASDAQ','NCM':'NASDAQ',
+                    'NASDAQ':'NASDAQ','NYQ':'NYSE','NYSE':'NYSE',
+                    'ASE':'NYSE AMERICAN','NYSEAMERICAN':'NYSE AMERICAN'}
+
+          def sha(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def positive(v):
+              if isinstance(v,bool):
+                  return None
+              try:
+                  n=float(v)
+                  return n if math.isfinite(n) and n>0 else None
+              except (ValueError,TypeError,OverflowError):
+                  return None
+
+          def market(info,r,now,sessions):
+              cap=positive(info.get('marketCap'))
+              price=positive(info.get('regularMarketPrice'))
+              venue=VENUES.get(re.sub(r'[^A-Z0-9]','',str(info.get('exchange') or '').upper()))
+              try:
+                  q=datetime.fromtimestamp(positive(info.get('regularMarketTime')),timezone.utc)
+              except (TypeError,ValueError,OverflowError,OSError):
+                  q=None
+              started=[(o,c) for o,c in sessions if o<=now]
+              fresh=False
+              if q and q<=now and started:
+                  o,c=started[-1]
+                  if now<=c:
+                      fresh=o<=q<=c and now-q<=timedelta(minutes=30)
+                  else:
+                      fresh=max(o,c-timedelta(minutes=30))<=q<=c+timedelta(minutes=1)
+              ok=(info.get('symbol')==r['symbol'] and info.get('currency')=='USD'
+                  and info.get('quoteType')=='EQUITY' and venue==r['exchange'])
+              status=(IDENTITY if not ok else MISSING if cap is None or price is None
+                      else FRESHNESS if not fresh else MATCH if cap<LIMIT else ABOVE)
+              return dict(status=status,market_cap=cap,price=price,
+                  provider_shares=positive(info.get('sharesOutstanding')),
+                  provider_symbol=info.get('symbol'),exchange=venue,
+                  currency=info.get('currency'),quote_type=info.get('quoteType'),
+                  market_identity_match=ok,quote_freshness_review_passed=fresh,
+                  quote_time_utc=q.isoformat() if q else None,retrieved_at=now.isoformat())
+
+          def tests():
+              now=datetime(2026,12,23,16,tzinfo=timezone.utc)
+              sessions=[(now-timedelta(hours=1),now+timedelta(hours=5))]
+              r=dict(symbol='TEST',exchange='NASDAQ')
+              m=dict(symbol='TEST',currency='USD',quoteType='EQUITY',exchange='NMS',
+                     regularMarketPrice=1,regularMarketTime=now.timestamp(),marketCap=LIMIT)
+              assert market(m,r,now,sessions)['status']==ABOVE
+              m['marketCap']=LIMIT-1
+              assert market(m,r,now,sessions)['status']==MATCH
+              assert market(m,r,now+timedelta(days=1),sessions+[(now+timedelta(hours=23),now+timedelta(hours=29))])['status']==FRESHNESS
+              m['marketCap']=None
+              assert market(m,r,now,sessions)['status']==MISSING
+              m['marketCap']=LIMIT-1
+              m['quoteType']='ETF'
+              assert market(m,r,now,sessions)['status']==IDENTITY
+              assert all(positive(v) is None for v in [None,0,-1,True,'nan','inf'])
+              print('SMART CAP SCREENING SELF TESTS PASSED',flush=True)
+
+          def gh(*args):
+              return subprocess.check_output(['gh',*args,'--repo',os.environ['GITHUB_REPOSITORY']],text=True)
+
+          def latest(workflow):
+              runs=json.loads(gh('run','list','--workflow',workflow,'--branch','main',
+                  '--status','completed','--limit','100','--json','databaseId,conclusion'))
+              for r in runs:
+                  if r['conclusion']=='success':
+                      return str(r['databaseId'])
+              assert len(runs)<100,'Cannot safely locate previous run'
+              return None
+
+          def download(rid,name,folder):
+              gh('run','download',rid,'--name',name,'--dir',folder)
+              paths=list(Path(folder).rglob(name+'.json'))
+              assert len(paths)==1,'Missing or ambiguous artifact'
+              raw=paths[0].read_bytes()
+              return raw,json.loads(raw)
+
+          def main():
+              tests()
+              import yfinance as yf
+              import pandas_market_calendars as pmc
+              n=int(os.environ['BATCH_SIZE'])
+              mode=os.environ['MODE']
+              requested=os.environ['COVERAGE_RUN_ID'].strip()
+              assert 1<=n<=100 and mode in ('continue','retry')
+              assert not requested or requested.isdigit()
+              parent=latest('market-short-cap-screening-v221015.yml')
+              previous=None
+              if parent:
+                  _,previous=download(parent,STATE,'checkpoint')
+                  p=previous['summary']
+                  assert p['version']==VERSION and p['scanner_memory_modified'] is False
+                  assert p['final_verified_matches']==0
+              seed_id=requested or (str(p['coverage_run_id']) if previous else
+                  latest('market-short-coverage-recovery-v221014.yml'))
+              assert seed_id and seed_id.isdigit(),'Missing successful coverage run'
+              raw,seed=download(seed_id,SEED,'seed')
+              s=seed['summary']
+              original=seed['queue']
+              assert s['version']==SEED_VERSION and s['all_low_rows_classified'] is True
+              assert s['scanner_memory_modified'] is False and s['final_verified_matches']==0
+              assert s['max_short_inclusive']==10000 and s['market_cap_limit_usd']==LIMIT
+              assert len(original)==s['queue_symbols']==len({r['symbol'] for r in original})
+              assert all(r['currency']=='USD' and r['exchange'] in VENUES.values()
+                         and type(r['available']) is int and 0<=r['available']<=10000
+                         and r['status']==PENDING and r['final_verified'] is False
+                         and r['market_cap_independently_verified'] is False
+                         and r['symbol']==r['ibkr_symbol'] and r['directory_eligible'] is True
+                         and re.fullmatch(r'[A-Z0-9]{1,15}',r['symbol'])
+                         and re.fullmatch(r'BBG[A-Z0-9]{9}',r['figi'])
+                         and type(r['in_previous_queue']) is bool for r in original)
+              assert sum(not r['in_previous_queue'] for r in original)==s['new_queue_symbols']
+              if previous and str(p['coverage_run_id'])==seed_id:
+                  assert p['coverage_sha256']==sha(raw)
+                  rows=previous['rows']
+                  assert [r['source'] for r in rows]==original,'Checkpoint mismatch'
+              else:
+                  parent=None
+                  rows=[dict(source=r,status=PENDING,market={},attempts=0) for r in original]
+              allowed=RETRY|{PENDING,MATCH,ABOVE}
+              assert all(r['status'] in allowed and type(r['attempts']) is int
+                         and r['attempts']>=0 and
+                         (r['attempts']==0 and r['market']=={} if r['status']==PENDING else
+                          r['attempts']>0 and r['market']['status']==r['status']) for r in rows)
+
+              today=datetime.now(timezone.utc).astimezone(NY).date()
+              snapshot_date=datetime.strptime(s['ibkr_snapshot'],'%Y.%m.%d|%H:%M:%S').date()
+              age=(today-snapshot_date).days
+              assert age in (0,1),'Stale IBKR seed: run V2.2.10.14 and enter its new run ID'
+              selected=[r for r in rows if (r['status']==PENDING if mode=='continue'
+                        else r['status'] in RETRY)]
+              selected.sort(key=lambda r:(r['attempts'],r['source']['in_previous_queue'],
+                                         r['source']['available'],r['source']['symbol']))
+              stopped=False
+              attempts=0
+              empty_responses=0
+              started=time.monotonic()
+              calendars={}
+              for r in selected[:n]:
+                  if time.monotonic()-started>900:
+                      break
+                  a=r['source']
+                  time.sleep(2)
+                  try:
+                      info=yf.Ticker(a['symbol']).get_info()
+                      if not isinstance(info,dict) or not info:
+                          result=dict(status=MISSING,retrieved_at=datetime.now(timezone.utc).isoformat())
+                          empty_responses+=1
+                          stopped=empty_responses>=3
+                      else:
+                          empty_responses=0
+                          now=datetime.now(timezone.utc)
+                          d=now.astimezone(NY).date()
+                          cal='NASDAQ' if a['exchange']=='NASDAQ' else 'NYSE'
+                          key=(cal,d)
+                          if key not in calendars:
+                              sched=pmc.get_calendar(cal).schedule(start_date=d-timedelta(days=14),end_date=d)
+                              calendars[key]=[(x['market_open'].to_pydatetime(),x['market_close'].to_pydatetime()) for _,x in sched.iterrows()]
+                          result=market(info,a,now,calendars[key])
+                  except Exception as e:
+                      result=dict(status=ERROR,error_type=type(e).__name__,
+                                  retrieved_at=datetime.now(timezone.utc).isoformat())
+                      stopped=True
+                  if r['market']:
+                      r.setdefault('market_history',[]).append(r['market'])
+                  r.update(status=result['status'],market=result,attempts=r['attempts']+1)
+                  attempts+=1
+                  print(a['symbol'],a['available'],a['ctb_pct'],
+                        result.get('market_cap'),r['status'],flush=True)
+                  if stopped:
+                      break
+              counts=Counter(r['status'] for r in rows)
+              matches=[r for r in rows if r['status']==MATCH]
+              assert sum(counts.values())==len(rows)
+              summary=dict(version=VERSION,scope='FROZEN_RECOVERED_QUEUE_ONLY',
+                  coverage_run_id=seed_id,coverage_sha256=sha(raw),parent_checkpoint_run_id=parent,
+                  ibkr_snapshot=s['ibkr_snapshot'],ibkr_sha256=s['ibkr_sha256'],
+                  ibkr_snapshot_refreshed=False,ibkr_timezone_verified=False,
+                  ibkr_calendar_age_days=age,quote_times_may_differ_from_ibkr_snapshot=True,
+                  all_low_rows_classified=s['all_low_rows_classified'],
+                  current_identity_outcomes=s['current_identity_outcomes'],
+                  historical_unmatched_rows=s['historical_unmatched_rows'],
+                  queue_symbols=len(rows),new_queue_symbols=s['new_queue_symbols'],
+                  retained_queue_symbols=s['retained_queue_symbols'],
+                  mode=mode,batch_attempts=attempts,pending_market_scan=counts[PENDING],
+                  unresolved_market_review=sum(counts[k] for k in RETRY),
+                  provider_above_limit=counts[ABOVE],provider_preliminary_matches=len(matches),
+                  new_queue_preliminary_matches=sum(not r['source']['in_previous_queue'] for r in matches),
+                  provider_preliminary_symbols=[r['source']['symbol'] for r in matches],
+                  screening_outcomes=dict(counts),
+                  max_short_inclusive=10000,market_cap_limit_usd=LIMIT,
+                  provider_cap_decisions=len(matches)+counts[ABOVE],
+                  queue_first_pass_complete=counts[PENDING]==0,
+                  provider_access_stopped=stopped,complete_market_scan=False,
+                  complete_event_history_verified=False,market_cap_independently_verified=False,
+                  final_verified_matches=0,scanner_memory_modified=False)
+              out=Path('cap-output')
+              out.mkdir()
+              msg=json.dumps(summary,indent=2,allow_nan=False)
+              (out/(STATE+'.json')).write_text(json.dumps(dict(summary=summary,rows=rows),indent=2,allow_nan=False))
+              cols=['Symbol','Exchange','Available','CTB %','Price USD','Provider cap USD','Quote UTC','Status']
+              def line(r):
+                  a,m=r['source'],r['market']
+                  return [a['symbol'],a['exchange'],a['available'],a['ctb_pct'],
+                          m.get('price'),m.get('market_cap'),m.get('quote_time_utc'),r['status']]
+              with (out/'market-cap-queue.csv').open('w',newline='',encoding='utf-8') as f:
+                  w=csv.writer(f)
+                  w.writerow(cols)
+                  w.writerows(line(r) for r in rows)
+              print(msg,flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+                  f.write('## Smart Market Cap Screening\n\n```json\n'+msg+'\n```\n')
+                  f.write('\n### Provider matches at retrieval time - review only\n\n')
+                  f.write('| '+' | '.join(cols)+' |\n|'+'---|'*len(cols)+'\n')
+                  for r in matches:
+                      f.write('| '+' | '.join('N/A' if x is None else str(x) for x in line(r))+' |\n')
+              print('READ-ONLY SMART MARKET CAP CHECKPOINT COMPLETE',flush=True)
+
+          if __name__=='__main__':
+              main()
+          PY
+      - name: Save cap screening checkpoint
+        uses: actions/upload-artifact@v4
+        with:
+          name: cap-screening-v221015
+          path: cap-output/
+          if-no-files-found: error
