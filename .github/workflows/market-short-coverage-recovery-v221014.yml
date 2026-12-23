@@ -1,0 +1,377 @@
+name: Abu Hisham V2.2.10.14 Smart Identity and Coverage Recovery
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-coverage-v221014
+  cancel-in-progress: false
+
+jobs:
+  coverage-recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+    steps:
+      - name: Recover identity and audit market coverage
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, json, math, os, re, subprocess
+          from collections import Counter, defaultdict
+          from datetime import datetime, timezone
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import urljoin, urlsplit
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from zoneinfo import ZoneInfo
+
+          VERSION = 'MARKET-SHORT-COVERAGE-RECOVERY-V2.2.10.14'
+          INDEX = 'https://www.interactivebrokers.com/en/shortstock/shortstock_files.php'
+          DIR = 'https://www.nasdaqtrader.com/dynamic/symdir/'
+          SEC = 'https://www.sec.gov/files/company_tickers_exchange.json'
+          CONTACT = os.getenv('SEC_CONTACT_EMAIL', '').strip()
+          MAX_SHORT = 10000
+          MAX_CAP = 5000000
+          NY = ZoneInfo('America/New_York')
+          READY = 'PENDING_MARKET_SCAN'
+          VENUES = {'NASDAQ', 'NYSE', 'NYSE AMERICAN'}
+
+          def sha(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def gh(*args):
+              return subprocess.check_output(
+                  ['gh', *args, '--repo', os.environ['GITHUB_REPOSITORY']],
+                  text=True)
+
+          def load(rid, name):
+              assert str(rid).isdigit(), 'Invalid run ID'
+              folder = Path('inputs') / name
+              gh('run', 'download', str(rid), '--name', name, '--dir', str(folder))
+              paths = list(folder.rglob(name + '.json'))
+              assert len(paths) == 1, 'Missing or ambiguous artifact: ' + name
+              raw = paths[0].read_bytes()
+              return json.loads(raw), sha(raw)
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          def get(url, limit):
+              ua = 'AbuHishamShortScanner ' + CONTACT if url == SEC else 'Mozilla/5.0'
+              with build_opener(NoRedirect()).open(
+                  Request(url, headers={'User-Agent': ua, 'Accept-Encoding': 'identity'}),
+                  timeout=40) as r:
+                  assert r.status == 200
+                  raw = r.read(limit + 1)
+              assert 0 < len(raw) <= limit, 'Empty or oversized source'
+              return raw
+
+          class Links(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.files = set()
+
+              def handle_starttag(self, tag, attrs):
+                  if tag != 'a':
+                      return
+                  url = urljoin(INDEX, dict(attrs).get('href') or '')
+                  p = urlsplit(url)
+                  if (p.scheme, p.netloc, p.path, p.fragment) == (
+                      'https', 'www.interactivebrokers.com', '/shortstock/usa.txt', ''
+                  ) and (not p.query or re.fullmatch(r'v=[A-Za-z0-9_-]{1,128}', p.query)):
+                      self.files.add(url)
+
+          def shares(v):
+              return int(v) if re.fullmatch(r'[0-9]{1,15}', str(v).strip()) else None
+
+          def number(v):
+              try:
+                  n = float(v)
+                  return n if math.isfinite(n) else None
+              except (TypeError, ValueError, OverflowError):
+                  return None
+
+          def valid_figi(v):
+              return bool(re.fullmatch(r'BBG[A-Z0-9]{9}', str(v)))
+
+          def stamp(v):
+              return datetime.strptime(v, '%Y.%m.%d|%H:%M:%S')
+
+          def parts(line):
+              p = line.split('|')
+              return p[:-1] if p[-1] == '' else p
+
+          def parse_ibkr(raw):
+              lines = [x for x in raw.decode('utf-8-sig').splitlines() if x.strip()]
+              assert len(lines) >= 4 and lines[0].startswith('#BOF|')
+              t = '|'.join(parts(lines[0])[1:])
+              stamp(t)
+              h = parts(lines[1].lstrip('#'))
+              assert len(h) == len(set(h))
+              assert {'SYM','CUR','CON','FIGI','ISIN','NAME','AVAILABLE','FEERATE'} <= set(h)
+              data = lines[2:-1]
+              assert parts(lines[-1]) == ['#EOF', str(len(data))]
+              rows = []
+              for i, line in enumerate(data, 1):
+                  p = parts(line)
+                  assert len(p) == len(h) and not line.startswith('#')
+                  r = dict(zip(h, p))
+                  if r['CUR'].strip() == 'USD':
+                      rows.append(dict(row_id=i, ibkr_symbol=r['SYM'].strip(),
+                          currency='USD', conid=r['CON'].strip(), figi=r['FIGI'].strip(),
+                          isin=r['ISIN'].strip(), ibkr_name=r['NAME'].strip(),
+                          available=shares(r['AVAILABLE']), ctb_pct=number(r['FEERATE'])))
+              assert rows and any(r['available'] is not None for r in rows)
+              return t, rows, len(data)
+
+          def directory(raw, nasdaq):
+              lines = [x for x in raw.decode('utf-8-sig').splitlines() if x.strip()]
+              h = lines[0].split('|')
+              key = 'Symbol' if nasdaq else 'ACT Symbol'
+              required = {key, 'Security Name', 'ETF', 'Test Issue'}
+              required |= {'Market Category','NextShares'} if nasdaq else {'Exchange','CQS Symbol','NASDAQ Symbol'}
+              assert required <= set(h) and len(h) == len(set(h))
+              footer = lines[-1].split('|')[0]
+              assert footer.startswith('File Creation Time: ')
+              created = datetime.strptime(footer.split(': ', 1)[1], '%m%d%Y%H:%M')
+              rows = []
+              for line in lines[1:-1]:
+                  p = line.split('|')
+                  assert len(p) == len(h)
+                  r = dict(zip(h, p))
+                  symbol = r[key].strip()
+                  assert symbol
+                  venue = ('NASDAQ' if r['Market Category'] in ('Q','G','S') else None) if nasdaq else {'N':'NYSE','A':'NYSE AMERICAN'}.get(r['Exchange'])
+                  aliases = {symbol} if nasdaq else {symbol,r['CQS Symbol'].strip(),r['NASDAQ Symbol'].strip()} - {''}
+                  eligible = bool(venue and r['ETF']=='N' and r['Test Issue']=='N' and (not nasdaq or r['NextShares']=='N'))
+                  rows.append(dict(symbol=symbol, exchange=venue, aliases=sorted(aliases),
+                      security_name=r['Security Name'], directory_eligible=eligible))
+              assert rows and len({r['symbol'] for r in rows}) == len(rows)
+              return created, rows
+
+          def instrument(name):
+              name = ' '.join(name.split())
+              tail = re.split(r'\s+[-–—]\s+', name)[-1]
+              if re.search(r'\b(?:preferred stock|preference shares|preferred shares|preferred securities)\b', tail, re.I):
+                  return 'PREFERRED_REVIEW'
+              if re.search(r'\b(?:units?|warrants?|rights?)\s+(?:each\s+)?(?:consisting|comprised|comprising|composed|to purchase|exercisable)\b', tail, re.I):
+                  return 'NON_STOCK_DESCRIPTION'
+              if tail != name and re.search(r'\b(?:units?|warrants?|rights?|notes?|bonds?)\s*$', tail, re.I):
+                  return 'NON_STOCK_DESCRIPTION'
+              if re.search(r'\b(?:depositary shares|depositary receipts|ADSs?|ADRs?)\b', tail, re.I):
+                  return 'DEPOSITARY_BASIS_REVIEW'
+              return 'EQUITY_TYPE_REVIEW'
+
+          def grouped(rows, key):
+              out = defaultdict(list)
+              for r in rows:
+                  out[r[key]].append(r)
+              return out
+
+          def classify(r, aliases, tickers, figis, sec):
+              matches = aliases[r['ibkr_symbol']]
+              if not matches:
+                  r['sec_matches'] = sec.get(r['ibkr_symbol'], [])
+                  return 'SEC_ONLY_REVIEW' if r['sec_matches'] else 'NO_LISTING_MATCH_REVIEW'
+              if len(matches) != 1:
+                  return 'AMBIGUOUS_LISTING_REVIEW'
+              d = matches[0]
+              r.update(d)
+              r['sec_matches'] = [s for a in d['aliases'] for s in sec.get(a, [])]
+              if not d['directory_eligible']:
+                  return 'DIRECTORY_OUTSIDE_SCOPE'
+              r['instrument_review'] = instrument(d['security_name'])
+              if r['instrument_review'] in ('NON_STOCK_DESCRIPTION','PREFERRED_REVIEW'):
+                  return r['instrument_review']
+              if not valid_figi(r['figi']):
+                  return 'FIGI_MISSING_REVIEW'
+              if len(figis[r['figi']]) != 1 or sum(len(tickers[a]) for a in d['aliases']) != 1:
+                  return 'AMBIGUOUS_IBKR_IDENTITY_REVIEW'
+              expected = {str(s['cik']) for s in r['sec_matches']
+                  if s['exchange'].strip().upper() == d['exchange']}
+              r['sec_cik'] = next(iter(expected)) if len(expected) == 1 else None
+              r['sec_identity_status'] = (
+                  'TICKER_EXCHANGE_CIK_REVIEW' if len(expected) == 1 else
+                  'SEC_CONFLICT_REVIEW' if r['sec_matches'] else 'SEC_NO_MATCH_REVIEW')
+              if len(expected) > 1 or (expected and any(str(x['cik']) not in expected for x in r['sec_matches'])):
+                  r['sec_cik'] = None
+                  return 'SEC_CONFLICT_REVIEW'
+              if r['ibkr_symbol'] != d['symbol'] or not re.fullmatch(r'[A-Z0-9]{1,15}', d['symbol']):
+                  return 'ALIAS_SYMBOL_REVIEW'
+              return READY
+
+          def historical(old, figis, low_by_id):
+              figi = old.get('figi')
+              result = dict(old)
+              same = figis.get(figi, []) if valid_figi(figi) else []
+              if len(same) != 1:
+                  result['recovery_status'] = 'HISTORICAL_FIGI_UNRESOLVED'
+              elif same[0]['ibkr_symbol'] != old['symbol']:
+                  result['recovery_status'] = 'TICKER_CHANGE_REVIEW'
+                  result['current_symbol'] = same[0]['ibkr_symbol']
+              else:
+                  r = same[0]
+                  result.update(current_symbol=r['ibkr_symbol'], current_available=r['available'])
+                  if r['available'] is None:
+                      result['recovery_status'] = 'CURRENT_AVAILABILITY_UNKNOWN'
+                  elif r['available'] > MAX_SHORT:
+                      result['recovery_status'] = 'CURRENT_ABOVE_SHORT_LIMIT'
+                  else:
+                      status = low_by_id[r['row_id']]['status']
+                      result['recovery_status'] = status
+                      result['current_row_id'] = r['row_id']
+              return result
+
+          def tests():
+              assert shares('0') == 0 and shares('10000') == 10000
+              assert shares('') is None and shares('N/A') is None and shares('-1') is None
+              assert number('NaN') is None
+              assert instrument('Sample Inc. - Warrants') == 'NON_STOCK_DESCRIPTION'
+              assert instrument('Sample Inc. - Common Stock') == 'EQUITY_TYPE_REVIEW'
+              assert instrument('United Rights Inc. - Common Stock') == 'EQUITY_TYPE_REVIEW'
+              assert instrument('Sample - American Depositary Shares') == 'DEPOSITARY_BASIS_REVIEW'
+              links = Links()
+              links.feed('<a href="/shortstock/usa.txt?v=abc123">USA</a>')
+              assert links.files == {'https://www.interactivebrokers.com/shortstock/usa.txt?v=abc123'}
+              d=dict(symbol='TEST',exchange='NASDAQ',aliases=['TEST'],
+                  security_name='Example - Common Stock',directory_eligible=True)
+              r=dict(ibkr_symbol='TEST',figi='BBG123456789',available=0,row_id=1)
+              a=defaultdict(list,{'TEST':[d]})
+              t=grouped([r],'ibkr_symbol')
+              g=grouped([r],'figi')
+              assert classify(dict(r),a,t,g,{})==READY
+              assert classify(dict(r),a,t,grouped([r,r],'figi'),{})=='AMBIGUOUS_IBKR_IDENTITY_REVIEW'
+              assert classify(dict(r),defaultdict(list),t,g,{})=='NO_LISTING_MATCH_REVIEW'
+              assert historical(dict(symbol='TEST',figi=r['figi']),g,{1:dict(status=READY)})['recovery_status']==READY
+              print('COVERAGE RECOVERY SELF TESTS PASSED', flush=True)
+
+          def main():
+              tests()
+              assert re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', CONTACT), 'SEC_CONTACT_EMAIL missing'
+              runs = json.loads(gh('run','list','--workflow','market-short-advanced-verification-v221013.yml',
+                  '--branch','main','--status','completed','--limit','100','--json','databaseId,conclusion'))
+              rid = next((str(r['databaseId']) for r in runs if r['conclusion']=='success'), '')
+              prior, prior_sha = load(rid, 'advanced-verification-v221013')
+              p = prior['summary']
+              assert p['version']=='MARKET-SHORT-ADVANCED-VERIFICATION-V2.2.10.13'
+              assert len(prior['rows'])==p['targets']
+              checkpoint, checkpoint_sha = load(p['checkpoint_run_id'], 'batch-scanner-v221012')
+              c = checkpoint['summary']
+              assert c['version']=='MARKET-SHORT-BATCH-SCANNER-V2.2.10.12'
+              assert checkpoint_sha == p['input_sha256'] and c['queue_first_pass_complete'] is True
+              seed, seed_sha = load(c['seed_run_id'], 'screening-engine-v221011')
+              s = seed['summary']
+              assert seed_sha == c['seed_sha256']
+              assert s['version']=='MARKET-SHORT-SCREENING-ENGINE-V2.2.10.11'
+              assert all(x['scanner_memory_modified'] is False and x['final_verified_matches']==0 for x in (p,c,s))
+              assert p['ibkr_snapshot']==c['ibkr_snapshot']==s['ibkr_snapshot']
+              old = seed['unmatched_ibkr_low_rows']
+              assert len(old)==s['unmatched_ibkr_low_rows']==p['outside_queue_unmatched_ibkr_low_rows']
+              assert all(type(r['available']) is int and 0<=r['available']<=MAX_SHORT for r in old)
+
+              links = Links()
+              links.feed(get(INDEX, 3000000).decode('utf-8'))
+              assert len(links.files)==1, 'Official USA file link unavailable'
+              url = links.files.pop()
+              raw = get(url, 10000000)
+              snapshot, usd, total = parse_ibkr(raw)
+              digest = sha(raw)
+              today = datetime.now(timezone.utc).astimezone(NY).date()
+              assert (today-stamp(snapshot).date()).days in (0,1), 'IBKR calendar freshness review'
+              assert stamp(snapshot)>stamp(s['ibkr_snapshot']) or (
+                  snapshot==s['ibkr_snapshot'] and digest==s['ibkr_sha256']), 'IBKR snapshot regression or conflict'
+              listings, sources = [], []
+              for filename, nasdaq in [('nasdaqlisted.txt',True),('otherlisted.txt',False)]:
+                  data = get(DIR+filename, 8000000)
+                  created, rows = directory(data, nasdaq)
+                  assert (today-created.date()).days in (0,1), 'Directory freshness review'
+                  listings.extend(rows)
+                  sources.append(dict(url=DIR+filename, sha256=sha(data), created=created.isoformat(), rows=len(rows)))
+              sec_raw = get(SEC, 8000000)
+              obj = json.loads(sec_raw)
+              h = obj['fields']
+              assert {'cik','ticker','exchange'} <= set(h)
+              assert all(len(row)==len(h) for row in obj['data'])
+              sec_rows = [dict(zip(h,row)) for row in obj['data']]
+              sec = grouped([r for r in sec_rows if isinstance(r['ticker'],str) and isinstance(r['exchange'],str)], 'ticker')
+              assert len(sec)>1000, 'SEC directory incomplete'
+
+              aliases = defaultdict(list)
+              for d in listings:
+                  for a in d['aliases']:
+                      aliases[a].append(d)
+              tickers = grouped(usd,'ibkr_symbol')
+              figis = grouped(usd,'figi')
+              low = [dict(r) for r in usd if r['available'] is not None and r['available']<=MAX_SHORT]
+              previous = {(r['symbol'],r['figi']) for r in seed['queue']}
+              prior_status = {(r['symbol'],r['figi']):r['status'] for r in prior['rows']}
+              for r in low:
+                  r['status'] = classify(r, aliases, tickers, figis, sec)
+                  key = (r.get('symbol'),r['figi'])
+                  r['in_previous_queue'] = key in previous
+                  r['prior_advanced_status'] = prior_status.get(key)
+                  r['final_verified'] = False
+                  r['market_cap_independently_verified'] = False
+              queue = [r for r in low if r['status']==READY]
+              queue.sort(key=lambda r:(r['in_previous_queue'],r['available'],r['symbol']))
+              assert len(queue)==len({r['symbol'] for r in queue})
+              assert all(r['currency']=='USD' and r['exchange'] in VENUES and 0<=r['available']<=MAX_SHORT for r in queue)
+              by_id = {r['row_id']:r for r in low}
+              old_audit = [historical(r,figis,by_id) for r in old]
+              outcomes = Counter(r['status'] for r in low)
+              recovery = Counter(r['recovery_status'] for r in old_audit)
+              assert sum(outcomes.values())==len(low) and sum(recovery.values())==len(old)
+              summary = dict(version=VERSION, prior_run_id=rid, prior_sha256=prior_sha,
+                  seed_run_id=str(c['seed_run_id']), seed_sha256=seed_sha,
+                  scope='CURRENT_USD_LOW_SHORT_AND_HISTORICAL_UNMATCHED_REVIEW',
+                  old_ibkr_snapshot=s['ibkr_snapshot'], ibkr_snapshot=snapshot,
+                  ibkr_snapshot_refreshed=snapshot!=s['ibkr_snapshot'],
+                  ibkr_url=url, ibkr_sha256=digest, ibkr_timezone_verified=False,
+                  ibkr_total_rows=total, usd_rows=len(usd),
+                  unknown_available=sum(r['available'] is None for r in usd),
+                  low_short_rows=len(low), directory_sources=sources,
+                  sec_directory_sha256=sha(sec_raw), sec_directory_status='OK',
+                  historical_unmatched_rows=len(old), historical_recovery_outcomes=dict(recovery),
+                  historical_rows_now_queue_eligible=recovery[READY],
+                  historical_unique_current_queue_symbols=len({r['current_symbol'] for r in old_audit if r['recovery_status']==READY}),
+                  current_identity_outcomes=dict(outcomes),
+                  all_low_rows_classified=True, queue_symbols=len(queue),
+                  new_queue_symbols=sum(not r['in_previous_queue'] for r in queue),
+                  retained_queue_symbols=sum(r['in_previous_queue'] for r in queue),
+                  max_short_inclusive=MAX_SHORT, market_cap_limit_usd=MAX_CAP,
+                  market_cap_filter_applied=False, complete_market_scan=False,
+                  complete_event_history_verified=False, market_cap_independently_verified=False,
+                  final_verified_matches=0, scanner_memory_modified=False)
+              out=Path('coverage-output')
+              out.mkdir()
+              (out/'coverage-recovery-v221014.json').write_text(json.dumps(dict(summary=summary,
+                  queue=queue, low_row_ledger=low, historical_unmatched_review=old_audit),
+                  indent=2, allow_nan=False))
+              cols=['symbol','ibkr_symbol','exchange','available','ctb_pct','figi',
+                  'isin','sec_cik','sec_identity_status','instrument_review','status','in_previous_queue']
+              with (out/'market-recovery-queue.csv').open('w',newline='',encoding='utf-8') as f:
+                  w=csv.DictWriter(f,fieldnames=cols,extrasaction='ignore')
+                  w.writeheader()
+                  w.writerows(queue)
+              msg=json.dumps(summary,indent=2,allow_nan=False)
+              print(msg,flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+                  f.write('## Smart Identity and Coverage Recovery\n\n```json\n'+msg+'\n```\n')
+              print('READ-ONLY SMART IDENTITY COVERAGE RECOVERY COMPLETE')
+
+          if __name__ == '__main__':
+              main()
+          PY
+      - name: Save coverage recovery evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-recovery-v221014
+          path: coverage-output/
+          if-no-files-found: error
