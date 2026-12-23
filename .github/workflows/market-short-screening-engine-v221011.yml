@@ -1,0 +1,981 @@
+name: Abu Hisham V2.2.10.11 Smart Screening Engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      pilot_size:
+        description: "First market scan batch (1-50)"
+        type: string
+        default: "30"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-market-screening-v221011
+  cancel-in-progress: false
+
+jobs:
+  smart-screening:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PILOT_SIZE: ${{ inputs.pilot_size }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install market data dependencies
+        run: python -m pip install yfinance==1.9.0 pandas-market-calendars
+
+      - name: Build full market queue and test first batch
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, json, math, os, re, subprocess, time
+          from collections import Counter, defaultdict
+          from datetime import datetime, date, timedelta, timezone
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import urljoin, urlsplit
+          from urllib.request import build_opener, HTTPRedirectHandler
+          from zoneinfo import ZoneInfo
+
+          VERSION = 'MARKET-SHORT-SCREENING-ENGINE-V2.2.10.11'
+          INDEX = 'https://www.interactivebrokers.com/en/shortstock/shortstock_files.php'
+          NY = ZoneInfo('America/New_York')
+          LIMIT = 5_000_000
+          MAX_SHORT = 10_000
+          EXCHANGES = {'NMS':'NASDAQ','NGM':'NASDAQ','NCM':'NASDAQ',
+                       'NASDAQ':'NASDAQ','NYQ':'NYSE','NYSE':'NYSE',
+                       'ASE':'NYSE AMERICAN','NYSEAMERICAN':'NYSE AMERICAN'}
+
+          def number(v):
+              if isinstance(v,bool):
+                  return None
+              try:
+                  n=float(v)
+                  return n if math.isfinite(n) else None
+              except (TypeError,ValueError,OverflowError):
+                  return None
+
+          def positive(v):
+              n=number(v)
+              return n if n is not None and n>0 else None
+
+          def shares(v):
+              return int(v) if isinstance(v,str) and re.fullmatch(r'[0-9]{1,15}',v.strip()) else None
+
+          def stamp(s):
+              return datetime.strptime(s,'%Y.%m.%d|%H:%M:%S')
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+
+          class Links(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.files=set()
+
+              def handle_starttag(self,tag,attrs):
+                  if tag=='a':
+                      url=urljoin(
+                          INDEX,
+                          dict(attrs).get('href') or ''
+                      )
+                      p=urlsplit(url)
+                      if (
+                          (p.scheme,p.netloc,p.path,p.fragment)==(
+                              'https',
+                              'www.interactivebrokers.com',
+                              '/shortstock/usa.txt',
+                              ''
+                          )
+                          and (
+                              not p.query or
+                              re.fullmatch(
+                                  r'v=[A-Za-z0-9_-]{1,128}',
+                                  p.query
+                              )
+                          )
+                      ):
+                          self.files.add(url)
+
+          def get(url,limit):
+              with build_opener(NoRedirect()).open(
+                  url,timeout=30
+              ) as r:
+                  assert r.status==200
+                  data=r.read(limit+1)
+              assert data and len(data)<=limit, 'Invalid download size'
+              return data
+
+          def fields(line):
+              parts=line.split('|')
+              return parts[:-1] if parts[-1]=='' else parts
+
+          def parse(raw):
+              lines=[
+                  s for s in raw.decode(
+                      'utf-8-sig',errors='replace'
+                  ).splitlines() if s.strip()
+              ]
+
+              assert len(lines)>=4
+              assert lines[0].startswith('#BOF|')
+
+              t='|'.join(fields(lines[0])[1:])
+              stamp(t)
+
+              h=fields(lines[1].lstrip('#'))
+
+              assert len(h)==len(set(h))
+              assert {
+                  'SYM','CUR','CON','ISIN',
+                  'FIGI','NAME','AVAILABLE','FEERATE'
+              }.issubset(h)
+
+              data=lines[2:-1]
+
+              assert fields(lines[-1])==[
+                  '#EOF',str(len(data))
+              ]
+
+              grouped=defaultdict(list)
+              counts=Counter()
+
+              for line in data:
+                  assert not line.startswith('#')
+
+                  v=fields(line)
+                  assert len(v)==len(h)
+
+                  r=dict(zip(h,v))
+                  symbol=r['SYM'].strip()
+
+                  grouped[symbol].append(r)
+
+                  if r['CUR'].strip()=='USD':
+                      n=shares(r['AVAILABLE'])
+
+                      counts['USD_ROWS']+=1
+
+                      counts[
+                          'UNKNOWN_AVAILABLE'
+                          if n is None else
+                          'NUMERIC_AVAILABLE'
+                      ]+=1
+
+                      if n is not None and n<=MAX_SHORT:
+                          counts['LOW_SHORT_ROWS']+=1
+
+              assert counts['NUMERIC_AVAILABLE']>0
+
+              return t,grouped,len(data),dict(counts)
+
+          def quote_time(t):
+              n=positive(t)
+
+              try:
+                  return datetime.fromtimestamp(
+                      n,timezone.utc
+                  ) if n else None
+
+              except (ValueError,OverflowError,OSError):
+                  return None
+
+          def freshness(q,now,sessions):
+              if not q or q>now:
+                  return 'MISSING_OR_FUTURE_QUOTE_TIME'
+
+              eligible=[
+                  (o,c) for o,c in sessions if o<=now
+              ]
+
+              if not eligible:
+                  return 'NO_SESSION_REFERENCE'
+
+              o,c=eligible[-1]
+
+              if now<=c:
+                  return (
+                      'CURRENT_SESSION_RECENT'
+                      if o<=q<=c and
+                      now-q<=timedelta(minutes=30)
+                      else 'STALE_OR_OTHER_SESSION'
+                  )
+
+              return (
+                  'LATEST_CLOSE_NEARBY'
+                  if max(o,c-timedelta(minutes=30))
+                  <=q<=c+timedelta(minutes=1)
+                  else 'STALE_OR_OTHER_SESSION'
+              )
+
+          def market_result(info,symbol,exchange,now,sessions):
+              q=quote_time(info.get('regularMarketTime'))
+
+              cap=positive(info.get('marketCap'))
+              price=positive(info.get('regularMarketPrice'))
+
+              venue=EXCHANGES.get(
+                  re.sub(
+                      r'[^A-Z0-9]','',
+                      str(info.get('exchange') or '').upper()
+                  )
+              )
+
+              ok=(
+                  info.get('symbol')==symbol
+                  and info.get('currency')=='USD'
+                  and info.get('quoteType')=='EQUITY'
+                  and venue==exchange
+              )
+
+              fresh=freshness(q,now,sessions)
+
+              status=(
+                  'MARKET_IDENTITY_OR_EXCHANGE_REVIEW'
+                  if not ok else
+                  'MISSING_CAP_OR_PRICE'
+                  if cap is None or price is None else
+                  'QUOTE_FRESHNESS_REVIEW'
+                  if fresh not in (
+                      'CURRENT_SESSION_RECENT',
+                      'LATEST_CLOSE_NEARBY'
+                  ) else
+                  'PROVIDER_CAP_BELOW_LIMIT'
+                  if cap<LIMIT else
+                  'PROVIDER_CAP_AT_OR_ABOVE_LIMIT'
+              )
+
+              return dict(
+                  status=status,
+                  market_cap=cap,
+                  price=price,
+                  provider_shares=positive(
+                      info.get('sharesOutstanding')
+                  ),
+                  exchange=venue,
+                  currency=info.get('currency'),
+                  quote_type=info.get('quoteType'),
+                  provider_symbol=info.get('symbol'),
+                  quote_time_utc=q.isoformat() if q else None,
+                  quote_date_ny=q.astimezone(
+                      NY
+                  ).date().isoformat() if q else None,
+                  quote_freshness=fresh,
+                  market_identity_match=ok,
+                  retrieved_at=now.isoformat()
+              )
+
+          DIR = 'https://www.nasdaqtrader.com/dynamic/symdir/'
+
+          def directory(raw,nasdaq):
+              lines=[
+                  x for x in raw.decode(
+                      'utf-8-sig'
+                  ).splitlines() if x.strip()
+              ]
+
+              h=lines[0].split('|')
+
+              key='Symbol' if nasdaq else 'ACT Symbol'
+
+              needed={
+                  key,'Security Name','Test Issue','ETF'
+              }
+
+              needed |= (
+                  {'Market Category','NextShares'}
+                  if nasdaq else
+                  {'Exchange','CQS Symbol','NASDAQ Symbol'}
+              )
+
+              assert len(h)==len(set(h))
+              assert needed.issubset(h)
+
+              footer=lines[-1].split('|')[0]
+
+              assert footer.startswith('File Creation Time: ')
+
+              created=datetime.strptime(
+                  footer.split(': ',1)[1],
+                  '%m%d%Y%H:%M'
+              )
+
+              rows=[]
+
+              for line in lines[1:-1]:
+                  vals=line.split('|')
+                  assert len(vals)==len(h)
+
+                  r=dict(zip(h,vals))
+
+                  symbol=r[key].strip()
+                  assert symbol
+
+                  venue=(
+                      'NASDAQ'
+                      if r['Market Category'] in (
+                          'Q','G','S'
+                      ) else None
+                  ) if nasdaq else {
+                      'N':'NYSE',
+                      'A':'NYSE AMERICAN'
+                  }.get(r['Exchange'])
+
+                  aliases=(
+                      {symbol}
+                      if nasdaq else
+                      {
+                          symbol,
+                          r['CQS Symbol'].strip(),
+                          r['NASDAQ Symbol'].strip()
+                      }-{''}
+                  )
+
+                  eligible=bool(
+                      venue
+                      and r['Test Issue']=='N'
+                      and r['ETF']=='N'
+                      and (
+                          not nasdaq
+                          or r['NextShares']=='N'
+                      )
+                  )
+
+                  rows.append(dict(
+                      symbol=symbol,
+                      exchange=venue,
+                      security_name=r['Security Name'],
+                      aliases=sorted(aliases),
+                      directory_eligible=eligible
+                  ))
+
+              assert rows
+              assert len({
+                  r['symbol'] for r in rows
+              })==len(rows)
+
+              return created,rows
+
+          def build_queue(listings,book):
+              aliases=Counter(
+                  a for r in listings
+                  for a in r['aliases']
+              )
+
+              queue,ledger=[],[]
+
+              for r in listings:
+                  if not r['directory_eligible']:
+                      continue
+
+                  refs=[
+                      (a,b) for a in r['aliases']
+                      for b in book.get(a,[])
+                  ]
+
+                  usd=[
+                      (a,b) for a,b in refs
+                      if b['CUR'].strip()=='USD'
+                  ]
+
+                  row=dict(
+                      r,
+                      ibkr_symbol=None,
+                      available=None,
+                      ctb_pct=None,
+                      figi=None,
+                      isin=None
+                  )
+
+                  if not refs:
+                      status='NO_IBKR_ROW'
+
+                  elif not usd:
+                      status='NO_USD_ROW'
+
+                  elif len(usd)!=1 or any(
+                      aliases[a]!=1 for a,b in usd
+                  ):
+                      status='AMBIGUOUS_IDENTITY_REVIEW'
+
+                  else:
+                      a,b=usd[0]
+
+                      n=shares(b['AVAILABLE'])
+
+                      row.update(
+                          ibkr_symbol=a,
+                          available=n,
+                          ctb_pct=number(b['FEERATE']),
+                          figi=b['FIGI'].strip(),
+                          isin=b['ISIN'].strip()
+                      )
+
+                      status=(
+                          'UNKNOWN_AVAILABLE'
+                          if n is None else
+                          'ABOVE_SHORT_LIMIT'
+                          if n>MAX_SHORT else
+                          'SYMBOL_MAPPING_REVIEW'
+                          if a!=r['symbol']
+                          or not re.fullmatch(
+                              r'[A-Z0-9]{1,15}',a
+                          ) else
+                          'FIGI_MISSING_REVIEW'
+                          if not re.fullmatch(
+                              r'BBG[A-Z0-9]{9}',
+                              row['figi']
+                          ) else
+                          'PENDING_MARKET_SCAN'
+                      )
+
+                  row['queue_status']=status
+                  row['final_verified']=False
+
+                  ledger.append(row)
+
+                  if status=='PENDING_MARKET_SCAN':
+                      queue.append(row)
+
+              assert len({
+                  (r['symbol'],r['exchange'])
+                  for r in ledger
+              })==len(ledger)
+
+              return queue,ledger
+
+          def tests():
+              hdr='Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares'
+
+              raw=(
+                  hdr+
+                  '\nTEST|Test Common Stock|Q|N|N|100|N|N'
+                  '\nFile Creation Time: 1223202603:02|||||||'
+              ).encode()
+
+              _,listing=directory(raw,True)
+
+              fixture=b'#BOF|2026.12.23|05:00:00|\n#SYM|CUR|CON|ISIN|FIGI|NAME|AVAILABLE|FEERATE|\nTEST|USD|1|US1234567890|BBG000000001|Test|0|12.5|\n#EOF|1|'
+
+              _,book,_,_=parse(fixture)
+
+              q,l=build_queue(listing,book)
+
+              assert len(q)==1
+              assert q[0]['available']==0
+              assert q[0]['ctb_pct']==12.5
+
+              for value,status in [
+                  ('10000','PENDING_MARKET_SCAN'),
+                  ('10001','ABOVE_SHORT_LIMIT'),
+                  ('','UNKNOWN_AVAILABLE')
+              ]:
+                  book['TEST'][0]['AVAILABLE']=value
+
+                  assert build_queue(
+                      listing,book
+                  )[1][0]['queue_status']==status
+
+              book['TEST'].append(book['TEST'][0])
+
+              assert build_queue(
+                  listing,book
+              )[1][0]['queue_status']=='AMBIGUOUS_IDENTITY_REVIEW'
+
+              now=datetime(
+                  2026,12,23,15,
+                  tzinfo=timezone.utc
+              )
+
+              sessions=[(
+                  now-timedelta(minutes=30),
+                  now+timedelta(hours=6)
+              )]
+
+              m=dict(
+                  symbol='TEST',
+                  currency='USD',
+                  quoteType='EQUITY',
+                  exchange='NMS',
+                  regularMarketTime=now.timestamp(),
+                  regularMarketPrice=1,
+                  marketCap=LIMIT
+              )
+
+              assert market_result(
+                  m,'TEST','NASDAQ',now,sessions
+              )['status']=='PROVIDER_CAP_AT_OR_ABOVE_LIMIT'
+
+              m['marketCap']=LIMIT-1
+
+              assert market_result(
+                  m,'TEST','NASDAQ',now,sessions
+              )['status']=='PROVIDER_CAP_BELOW_LIMIT'
+
+              print(
+                  'SMART SCREENING SELF TESTS PASSED',
+                  flush=True
+              )
+
+          def main():
+              tests()
+
+              import yfinance as yf
+              import pandas_market_calendars as pmc
+
+              repo=os.environ['GITHUB_REPOSITORY']
+
+              def gh(*a):
+                  return subprocess.check_output(
+                      ['gh',*a,'--repo',repo],
+                      text=True
+                  )
+
+              runs=json.loads(gh(
+                  'run','list',
+                  '--workflow',
+                  'market-short-final-review-v221010.yml',
+                  '--branch','main',
+                  '--status','completed',
+                  '--limit','1',
+                  '--json','databaseId,conclusion'
+              ))
+
+              assert runs
+              assert runs[0]['conclusion']=='success'
+
+              rid=str(runs[0]['databaseId'])
+
+              gh(
+                  'run','download',rid,
+                  '--name','market-short-final-review-v221010',
+                  '--dir','prior'
+              )
+
+              p=Path(
+                  'prior/market-short-final-review-v221010.json'
+              )
+
+              original=p.read_bytes()
+              old=json.loads(original)
+              prior=old['summary']
+
+              assert prior['version']==(
+                  'MARKET-SHORT-FINAL-REVIEW-V2.2.10.10'
+              )
+
+              assert prior['scanner_memory_modified'] is False
+              assert prior['final_verified_matches']==0
+
+              previous={
+                  r['symbol']:r
+                  for r in old['candidates']
+              }
+
+              assert len(previous)==len(
+                  old['candidates']
+              )==prior['preliminary_candidates']
+
+              past=[
+                  previous[s]
+                  for s in prior['preliminary_symbols']
+              ]
+
+              assert len(past)==prior['preliminary_matches']
+
+              assert all(
+                  r['status']=='PRELIMINARY_MATCH_REVIEW'
+                  and r['final_verified'] is False
+                  for r in past
+              )
+
+              print(
+                  'PRIOR NUMERIC ALIGNMENT:',
+                  [
+                      r['symbol'] for r in past
+                      if r['capital_comparison_status']
+                      =='NUMERIC_ALIGNMENT_ONLY'
+                  ]
+              )
+
+              print(
+                  'PRIOR COMPARISON REVIEW:',
+                  [
+                      r['symbol'] for r in past
+                      if r['capital_comparison_status']
+                      !='NUMERIC_ALIGNMENT_ONLY'
+                  ]
+              )
+
+              links=Links()
+
+              links.feed(
+                  get(INDEX,3_000_000).decode('utf-8')
+              )
+
+              assert len(links.files)==1,(
+                  'Official USA file link unavailable'
+              )
+
+              url=links.files.pop()
+              raw=get(url,10_000_000)
+
+              t,book,total,counts=parse(raw)
+
+              digest=hashlib.sha256(raw).hexdigest()
+
+              today=datetime.now(
+                  timezone.utc
+              ).astimezone(NY).date()
+
+              age=(today-stamp(t).date()).days
+
+              previous_stamp=stamp(
+                  prior['ibkr_snapshot']
+              )
+
+              assert age in (0,1),(
+                  'IBKR calendar freshness review required'
+              )
+
+              assert (
+                  stamp(t)>previous_stamp
+                  or (
+                      stamp(t)==previous_stamp
+                      and digest==prior['ibkr_sha256']
+                  )
+              ),'IBKR snapshot regression or conflict'
+
+              listings,sources=[],[]
+
+              for fname,nasdaq in [
+                  ('nasdaqlisted.txt',True),
+                  ('otherlisted.txt',False)
+              ]:
+                  data=get(DIR+fname,8_000_000)
+
+                  created,rows=directory(data,nasdaq)
+
+                  assert (
+                      today-created.date()
+                  ).days in (0,1),(
+                      'Listing directory calendar freshness review required'
+                  )
+
+                  sources.append(dict(
+                      url=DIR+fname,
+                      created=created.isoformat(),
+                      rows=len(rows),
+                      sha256=hashlib.sha256(data).hexdigest()
+                  ))
+
+                  listings.extend(rows)
+
+              queue,ledger=build_queue(listings,book)
+
+              queue.sort(
+                  key=lambda r:(
+                      r['symbol'] in previous,
+                      r['available'],
+                      r['symbol']
+                  )
+              )
+
+              n=int(os.environ['PILOT_SIZE'])
+
+              assert 1<=n<=50
+
+              all_aliases={
+                  a for r in listings
+                  for a in r['aliases']
+              }
+
+              unmatched=[
+                  dict(
+                      symbol=s,
+                      figi=b['FIGI'],
+                      available=shares(b['AVAILABLE'])
+                  )
+                  for s,bs in book.items()
+                  if s not in all_aliases
+                  for b in bs
+                  if b['CUR'].strip()=='USD'
+                  and shares(b['AVAILABLE']) is not None
+                  and shares(b['AVAILABLE'])<=MAX_SHORT
+              ]
+
+              print(
+                  'DIRECTORY OUTCOMES:',
+                  dict(Counter(
+                      r['queue_status'] for r in ledger
+                  )),
+                  flush=True
+              )
+
+              print(
+                  'FULL MARKET QUEUE SIZE:',
+                  len(queue),
+                  flush=True
+              )
+
+              stopped=False
+              attempts=0
+
+              for r in queue[:n]:
+
+                  if stopped:
+                      break
+
+                  time.sleep(2)
+                  attempts+=1
+
+                  try:
+                      info=yf.Ticker(
+                          r['symbol']
+                      ).get_info()
+
+                      if not isinstance(info,dict) or not info:
+                          raise ValueError('Empty market response')
+
+                      now=datetime.now(timezone.utc)
+
+                      d=now.astimezone(NY).date()
+
+                      cal=pmc.get_calendar(
+                          'NASDAQ'
+                          if r['exchange']=='NASDAQ'
+                          else 'NYSE'
+                      )
+
+                      sched=cal.schedule(
+                          start_date=d-timedelta(days=14),
+                          end_date=d
+                      )
+
+                      sessions=[
+                          (
+                              x['market_open'].to_pydatetime(),
+                              x['market_close'].to_pydatetime()
+                          )
+                          for _,x in sched.iterrows()
+                      ]
+
+                      m=market_result(
+                          info,
+                          r['symbol'],
+                          r['exchange'],
+                          now,
+                          sessions
+                      )
+
+                  except Exception as e:
+                      m=dict(
+                          status='PROVIDER_OR_CALENDAR_ERROR',
+                          error_type=type(e).__name__
+                      )
+
+                      stopped=True
+
+                  r['market']=m
+
+                  r['screening_status']=(
+                      'PROVIDER_PRELIMINARY_IDENTITY_REVIEW'
+                      if m['status']=='PROVIDER_CAP_BELOW_LIMIT'
+                      else m['status']
+                  )
+
+                  r['identity_verified']=False
+                  r['market_cap_independently_verified']=False
+
+                  print(
+                      r['symbol'],
+                      r['available'],
+                      r['ctb_pct'],
+                      m.get('market_cap'),
+                      r['screening_status'],
+                      flush=True
+                  )
+
+              matches=[
+                  r for r in queue
+                  if r.get('screening_status')
+                  =='PROVIDER_PRELIMINARY_IDENTITY_REVIEW'
+              ]
+
+              outcomes=Counter(
+                  r.get(
+                      'screening_status',
+                      'PENDING_MARKET_SCAN'
+                  )
+                  for r in queue
+              )
+
+              assert sum(outcomes.values())==len(queue)
+
+              assert attempts+outcomes[
+                  'PENDING_MARKET_SCAN'
+              ]==len(queue)
+
+              assert p.read_bytes()==original
+
+              report=dict(
+                  version=VERSION,
+                  prior_run_id=rid,
+                  prior_sha256=hashlib.sha256(
+                      original
+                  ).hexdigest(),
+                  scope='FULL_LISTING_DIRECTORY_IBKR_JOIN_BOUNDED_MARKET_PILOT',
+                  ibkr_snapshot=t,
+                  ibkr_sha256=digest,
+                  ibkr_total_rows=total,
+                  ibkr_counts=counts,
+                  ibkr_calendar_age_days=age,
+                  ibkr_timezone_verified=False,
+                  directory_sources=sources,
+                  directory_total_rows=len(listings),
+                  directory_eligible_rows=len(ledger),
+                  directory_outcomes=dict(Counter(
+                      r['queue_status'] for r in ledger
+                  )),
+                  unmatched_ibkr_low_rows=len(unmatched),
+                  queue_symbols=len(queue),
+                  queue_new_vs_prior=sum(
+                      r['symbol'] not in previous
+                      for r in queue
+                  ),
+                  pilot_attempts=attempts,
+                  pending_market_scan=outcomes[
+                      'PENDING_MARKET_SCAN'
+                  ],
+                  pilot_outcomes=dict(outcomes),
+                  pilot_preliminary_matches=len(matches),
+                  pilot_preliminary_symbols=[
+                      r['symbol'] for r in matches
+                  ],
+                  prior_preliminary_matches=len(past),
+                  prior_numeric_alignment_only=sum(
+                      r['capital_comparison_status']
+                      =='NUMERIC_ALIGNMENT_ONLY'
+                      for r in past
+                  ),
+                  prior_other_comparison_review=sum(
+                      r['capital_comparison_status']
+                      !='NUMERIC_ALIGNMENT_ONLY'
+                      for r in past
+                  ),
+                  provider_access_stopped=stopped,
+                  complete_market_scan=False,
+                  market_cap_independently_verified=False,
+                  final_verified_matches=0,
+                  scanner_memory_modified=False
+              )
+
+              text=json.dumps(
+                  report,
+                  indent=2,
+                  allow_nan=False
+              )
+
+              print(text)
+
+              out=Path('screening-v221011')
+              out.mkdir()
+
+              (
+                  out/'screening-engine-v221011.json'
+              ).write_text(json.dumps(
+                  dict(
+                      summary=report,
+                      queue=queue,
+                      directory_ledger=ledger,
+                      unmatched_ibkr_low_rows=unmatched,
+                      prior_preliminary_snapshot=past
+                  ),
+                  indent=2,
+                  allow_nan=False
+              ))
+
+              cols=[
+                  'Symbol',
+                  'Exchange',
+                  'Available',
+                  'CTB %',
+                  'Price USD',
+                  'Provider cap USD',
+                  'Status'
+              ]
+
+              def line(r):
+                  m=r.get('market',{})
+
+                  return [
+                      r['symbol'],
+                      r['exchange'],
+                      r['available'],
+                      r['ctb_pct'],
+                      m.get('price'),
+                      m.get('market_cap'),
+                      r.get(
+                          'screening_status',
+                          'PENDING_MARKET_SCAN'
+                      )
+                  ]
+
+              with (
+                  out/'market-queue-v221011.csv'
+              ).open(
+                  'w',
+                  newline='',
+                  encoding='utf-8'
+              ) as f:
+                  w=csv.writer(f)
+                  w.writerow(cols)
+                  w.writerows(line(r) for r in queue)
+
+              with open(
+                  os.environ['GITHUB_STEP_SUMMARY'],'a'
+              ) as f:
+
+                  f.write(
+                      '## Market screening V2.2.10.11\n\n'
+                      '```json\n'+text+'\n```\n'
+                  )
+
+                  f.write(
+                      '\n### Pilot preliminary matches — identity and cap review required\n\n'
+                  )
+
+                  f.write(
+                      '| '+' | '.join(cols)
+                      +' |\n|'+'---|'*len(cols)+'\n'
+                  )
+
+                  for r in matches:
+                      f.write(
+                          '| '+' | '.join(
+                              'N/A' if v is None else str(v)
+                              for v in line(r)
+                          )+' |\n'
+                      )
+
+              print(
+                  'READ-ONLY FULL MARKET QUEUE AND PILOT COMPLETE'
+              )
+
+          if __name__=='__main__':
+              main()
+          PY
+
+      - name: Save screening engine evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: screening-engine-v221011
+          path: screening-v221011/
+          if-no-files-found: error
