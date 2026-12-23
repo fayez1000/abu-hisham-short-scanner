@@ -1,0 +1,805 @@
+name: Abu Hisham V2.2.10.16 Independent Market Cap Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      checkpoint_run_id:
+        description: "V2.2.10.15 run ID (blank = latest successful)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-independent-v221016
+  cancel-in-progress: false
+
+jobs:
+  independent-review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+      CHECKPOINT_RUN_ID: ${{ inputs.checkpoint_run_id }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Compare SEC share counts and review filing history
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, json, math, os, re, subprocess, time
+          from collections import Counter
+          from datetime import date, datetime, timezone
+          from pathlib import Path
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError, URLError
+          from zoneinfo import ZoneInfo
+
+          VERSION='MARKET-SHORT-INDEPENDENT-VERIFICATION-V2.2.10.16'
+          SEED='cap-screening-v221015'
+          STATE='independent-verification-v221016'
+
+          MATCH='PROVIDER_PRELIMINARY_IDENTITY_REVIEW'
+          ABOVE='PROVIDER_CAP_AT_OR_ABOVE_LIMIT'
+
+          RETRY={
+              'MISSING_CAP_OR_PRICE',
+              'QUOTE_FRESHNESS_REVIEW',
+              'MARKET_IDENTITY_OR_EXCHANGE_REVIEW',
+              'PROVIDER_OR_CALENDAR_ERROR'
+          }
+
+          LIMIT=5000000
+          NY=ZoneInfo('America/New_York')
+          CONTACT=os.getenv('SEC_CONTACT_EMAIL','').strip()
+
+          TAGS=[
+              ('dei','EntityCommonStockSharesOutstanding'),
+              ('us-gaap','CommonStockSharesOutstanding'),
+              ('ifrs-full','NumberOfSharesOutstanding')
+          ]
+
+          ACC=r'\d{10}-\d{2}-\d{6}'
+
+          VENUES={
+              'NASDAQ':'NASDAQ',
+              'NYSE':'NYSE',
+              'NYSEAMERICAN':'NYSE AMERICAN'
+          }
+
+          blocked=False
+          requests=0
+          downloaded=0
+          started=time.monotonic()
+
+          def day(v):
+              try:
+                  return date.fromisoformat(str(v))
+              except (ValueError,TypeError):
+                  return None
+
+          def pos(v):
+              try:
+                  n=float(v)
+                  return n if not isinstance(v,bool) and math.isfinite(n) and n>0 else None
+              except (ValueError,TypeError,OverflowError):
+                  return None
+
+          def norm(v):
+              return re.sub(r'[^A-Z0-9]','',str(v or '').upper())
+
+          def sha(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+
+          opener=build_opener(NoRedirect())
+
+          def fetch(url):
+              global requests,downloaded,blocked
+
+              meta=dict(url=url)
+
+              if (
+                  blocked
+                  or requests>=350
+                  or downloaded>=150000000
+                  or time.monotonic()-started>900
+              ):
+                  return {},dict(
+                      meta,
+                      status='SEC_ACCESS_OR_BUDGET_STOP'
+                  )
+
+              time.sleep(0.6)
+              requests+=1
+
+              try:
+                  with opener.open(
+                      Request(
+                          url,
+                          headers={
+                              'User-Agent':'AbuHishamShortScanner '+CONTACT,
+                              'Accept-Encoding':'identity'
+                          }
+                      ),
+                      timeout=15
+                  ) as res:
+                      limit=min(5000000,150000000-downloaded)
+                      raw=res.read(limit+1)
+
+                  downloaded+=len(raw)
+                  meta['sha256']=sha(raw)
+
+                  if not raw or len(raw)>limit:
+                      return {},dict(meta,status='EMPTY_OR_SIZE_LIMIT')
+
+                  obj=json.loads(raw)
+
+                  if not isinstance(obj,dict):
+                      return {},dict(meta,status='INVALID_SCHEMA')
+
+                  return obj,dict(meta,status='OK')
+
+              except HTTPError as e:
+                  blocked=e.code in (401,403,429,503)
+                  return {},dict(meta,status='HTTP_'+str(e.code))
+
+              except (OSError,URLError,TimeoutError):
+                  blocked=True
+                  return {},dict(meta,status='REQUEST_FAILED')
+
+              except ValueError:
+                  return {},dict(meta,status='INVALID_JSON')
+
+          def cik_matches(obj,cik):
+              return (
+                  str(obj.get('cik','')).lstrip('0')
+                  ==cik.lstrip('0')
+              )
+
+          def identity(obj,cik,a):
+              t=obj.get('tickers',[])
+              e=obj.get('exchanges',[])
+
+              return (
+                  cik_matches(obj,cik)
+                  and isinstance(t,list)
+                  and isinstance(e,list)
+                  and len(t)==len(e)==1
+                  and t[0]==a['symbol']
+                  and VENUES.get(norm(e[0]))==a['exchange']
+              )
+
+          def facts(obj,cik,ns,tag,cutoff,meta):
+              units=obj.get('units')
+
+              if (
+                  not cik_matches(obj,cik)
+                  or obj.get('taxonomy')!=ns
+                  or obj.get('tag')!=tag
+                  or not isinstance(units,dict)
+                  or not isinstance(units.get('shares'),list)
+                  or not all(isinstance(e,dict) for e in units['shares'])
+              ):
+                  meta['status']='INVALID_CONCEPT_SCHEMA'
+                  return []
+
+              out=[]
+
+              for e in units['shares']:
+                  a=day(e.get('end'))
+                  f=day(e.get('filed'))
+                  n=e.get('val')
+                  acc=str(e.get('accn',''))
+
+                  if (
+                      a and f
+                      and a<=f<cutoff
+                      and not e.get('start')
+                      and type(n) is int
+                      and 0<n<=10**16
+                      and re.fullmatch(ACC,acc)
+                  ):
+                      out.append(dict(
+                          as_of=str(a),
+                          filed=str(f),
+                          shares=n,
+                          basis=ns+':'+tag,
+                          accession=acc,
+                          form=e.get('form'),
+                          source_url=meta['url'],
+                          source_sha256=meta.get('sha256')
+                      ))
+
+              return out
+
+          def newest(rows):
+              d=max(
+                  (r['as_of'] for r in rows),
+                  default=None
+              )
+
+              evidence=[
+                  r for r in rows
+                  if r['as_of']==d
+              ]
+
+              return (
+                  d,
+                  sorted({r['shares'] for r in evidence}),
+                  evidence
+              )
+
+          def recent_filings(obj,cik,as_of,today):
+              r=obj.get('filings',{}).get('recent',{})
+
+              keys=(
+                  'form',
+                  'filingDate',
+                  'accessionNumber',
+                  'items'
+              )
+
+              arrays=[r.get(k) for k in keys]
+
+              if (
+                  not all(isinstance(x,list) for x in arrays)
+                  or len({len(x) for x in arrays})!=1
+              ):
+                  return [],False
+
+              rows=[]
+
+              for form,d,acc,items in zip(*arrays):
+                  dt=day(d)
+
+                  if not dt or not re.fullmatch(ACC,str(acc)):
+                      return [],False
+
+                  if as_of and day(as_of)<=dt<=today:
+                      rows.append(dict(
+                          form=form,
+                          filed=d,
+                          accession=acc,
+                          items=items,
+                          review_url=(
+                              f'https://www.sec.gov/Archives/edgar/data/'
+                              f'{int(cik)}/{acc.replace("-","")}/'
+                              f'{acc}-index.htm'
+                          )
+                      ))
+
+              dates=[day(x) for x in r['filingDate']]
+              older=obj.get('filings',{}).get('files')
+
+              window=bool(
+                  as_of and dates and min(dates)<=day(as_of)
+                  or as_of and dates and older==[]
+              )
+
+              return rows,window
+
+          def review(r,today):
+              a=r['source']
+              m=r['market']
+
+              result=dict(
+                  symbol=a['symbol'],
+                  provider_status=r['status'],
+                  source=a,
+                  provider_quote=m,
+                  final_verified=False,
+                  market_cap_independently_verified=False,
+                  complete_event_history_verified=False
+              )
+
+              try:
+                  stamp=datetime.fromisoformat(m['quote_time_utc'])
+
+                  q=(
+                      stamp.astimezone(NY).date()
+                      if stamp.tzinfo else None
+                  )
+
+                  if q and q>today:
+                      q=None
+
+              except (KeyError,ValueError,TypeError):
+                  q=None
+
+              cutoff=q or today
+
+              result['quote_date']=str(q) if q else None
+              result['facts_filed_before']=str(cutoff)
+
+              cik=str(a.get('sec_cik') or '')
+
+              if not re.fullmatch(r'\d{1,10}',cik) or int(cik)==0:
+                  return dict(result,status='NO_SEC_CIK_REVIEW')
+
+              cik=cik.zfill(10)
+
+              sub,meta=fetch(
+                  f'https://data.sec.gov/submissions/CIK{cik}.json'
+              )
+
+              result.update(
+                  sec_cik=cik,
+                  sec_submissions=meta
+              )
+
+              if meta['status']!='OK':
+                  return dict(result,status='SEC_DATA_UNAVAILABLE')
+
+              same=identity(sub,cik,a)
+
+              result['single_listing_identity_review_passed']=same
+              result['sec_tickers']=sub.get('tickers')
+              result['sec_exchanges']=sub.get('exchanges')
+
+              if not same:
+                  return dict(
+                      result,
+                      status='SEC_LISTING_OR_SHARE_CLASS_REVIEW'
+                  )
+
+              all_facts=[]
+              sources=[]
+
+              for ns,tag in TAGS:
+                  obj,meta=fetch(
+                      f'https://data.sec.gov/api/xbrl/companyconcept/'
+                      f'CIK{cik}/{ns}/{tag}.json'
+                  )
+
+                  sources.append(meta)
+
+                  if meta['status']=='OK':
+                      all_facts+=facts(
+                          obj,cik,ns,tag,cutoff,meta
+                      )
+
+              result['fact_sources']=sources
+
+              d,values,evidence=newest(all_facts)
+
+              result.update(
+                  sec_count_as_of=d,
+                  sec_reported_counts=values,
+                  sec_count_evidence=evidence
+              )
+
+              filings,window=recent_filings(
+                  sub,cik,d,today
+              )
+
+              result.update(
+                  filings_since_count=filings,
+                  filing_index_window_covered=window,
+                  filings_since_count_count=len(filings)
+              )
+
+              if not all(
+                  x['status'] in ('OK','HTTP_404')
+                  for x in sources
+              ):
+                  return dict(
+                      result,
+                      status='SEC_FACTS_SOURCE_INCOMPLETE'
+                  )
+
+              if not values:
+                  return dict(
+                      result,
+                      status='NO_SEC_COUNT_REVIEW'
+                  )
+
+              if len(values)!=1:
+                  return dict(
+                      result,
+                      status='MULTIPLE_REPORTED_COUNTS_REVIEW'
+                  )
+
+              count=values[0]
+              price=pos(m.get('price'))
+              cap=pos(m.get('market_cap'))
+
+              result['sec_count_age_days']=(cutoff-day(d)).days
+
+              if (
+                  not q
+                  or price is None
+                  or m.get('market_identity_match') is not True
+              ):
+                  return dict(
+                      result,
+                      status='NO_ELIGIBLE_QUOTE_REVIEW'
+                  )
+
+              calc=pos(price*count)
+
+              if calc is None:
+                  return dict(
+                      result,
+                      status='INVALID_CAP_CALCULATION_REVIEW'
+                  )
+
+              difference=100*(calc/cap-1) if cap else None
+
+              result.update(
+                  illustrative_cap_usd=calc,
+                  provider_cap_usd=cap,
+                  provider_shares=pos(m.get('provider_shares')),
+                  cap_difference_pct=(
+                      difference
+                      if difference is not None
+                      and math.isfinite(difference)
+                      else None
+                  ),
+                  illustrative_below_limit=calc<LIMIT,
+                  share_basis_requires_review=True
+              )
+
+              if m.get('quote_freshness_review_passed') is not True:
+                  status='STALE_QUOTE_ILLUSTRATIVE_REVIEW'
+
+              elif cap is not None and (calc<LIMIT)!=(cap<LIMIT):
+                  status='THRESHOLD_DISAGREEMENT_REVIEW'
+
+              elif calc<LIMIT:
+                  status='ILLUSTRATIVE_BELOW_LIMIT_REVIEW'
+
+              else:
+                  status='ILLUSTRATIVE_AT_OR_ABOVE_LIMIT_REVIEW'
+
+              return dict(result,status=status)
+
+          def tests():
+              assert not identity(
+                  dict(
+                      cik=1,
+                      tickers=['T','U'],
+                      exchanges=['Nasdaq','NYSE']
+                  ),
+                  '0000000001',
+                  dict(symbol='T',exchange='NASDAQ')
+              )
+
+              assert identity(
+                  dict(
+                      cik=1,
+                      tickers=['T'],
+                      exchanges=['Nasdaq']
+                  ),
+                  '0000000001',
+                  dict(symbol='T',exchange='NASDAQ')
+              )
+
+              assert newest([
+                  dict(as_of='2026-01-01',shares=10),
+                  dict(as_of='2026-01-01',shares=12)
+              ])[1]==[10,12]
+
+              sample=dict(
+                  cik=1,
+                  taxonomy='dei',
+                  tag=TAGS[0][1],
+                  units={
+                      'shares':[
+                          dict(
+                              end='2026-12-01',
+                              filed='2026-12-22',
+                              val=100,
+                              accn='0000000001-26-000001'
+                          ),
+                          dict(
+                              end='2026-12-23',
+                              filed='2026-12-23',
+                              val=200,
+                              accn='0000000001-26-000002'
+                          )
+                      ]
+                  }
+              )
+
+              x=facts(
+                  sample,
+                  '0000000001',
+                  *TAGS[0],
+                  date(2026,12,23),
+                  dict(url='test')
+              )
+
+              assert len(x)==1 and x[0]['shares']==100
+              assert 5*1000000==LIMIT
+
+              print(
+                  'INDEPENDENT VERIFICATION SELF TESTS PASSED',
+                  flush=True
+              )
+
+          def gh(*args):
+              return subprocess.check_output(
+                  [
+                      'gh',
+                      *args,
+                      '--repo',
+                      os.environ['GITHUB_REPOSITORY']
+                  ],
+                  text=True
+              )
+
+          def main():
+              tests()
+
+              assert re.fullmatch(
+                  r'[^\s@]+@[^\s@]+\.[^\s@]+',
+                  CONTACT
+              ),'SEC_CONTACT_EMAIL missing'
+
+              rid=os.environ['CHECKPOINT_RUN_ID'].strip()
+
+              if not rid:
+                  runs=json.loads(
+                      gh(
+                          'run','list',
+                          '--workflow',
+                          'market-short-cap-screening-v221015.yml',
+                          '--branch','main',
+                          '--status','completed',
+                          '--limit','100',
+                          '--json','databaseId,conclusion'
+                      )
+                  )
+
+                  rid=next(
+                      (
+                          str(r['databaseId'])
+                          for r in runs
+                          if r['conclusion']=='success'
+                      ),
+                      ''
+                  )
+
+              assert rid.isdigit(),(
+                  'Missing successful V2.2.10.15 run'
+              )
+
+              gh(
+                  'run','download',rid,
+                  '--name',SEED,
+                  '--dir','input'
+              )
+
+              paths=list(
+                  Path('input').rglob(SEED+'.json')
+              )
+
+              assert len(paths)==1
+
+              raw=paths[0].read_bytes()
+              obj=json.loads(raw)
+
+              s=obj['summary']
+              rows=obj['rows']
+
+              assert (
+                  s['version']
+                  =='MARKET-SHORT-CAP-SCREENING-V2.2.10.15'
+              )
+
+              assert s['queue_first_pass_complete'] is True
+              assert s['pending_market_scan']==0
+              assert s['scanner_memory_modified'] is False
+              assert s['final_verified_matches']==0
+              assert s['max_short_inclusive']==10000
+              assert s['market_cap_limit_usd']==LIMIT
+
+              assert (
+                  len(rows)
+                  ==s['queue_symbols']
+                  ==len({r['source']['symbol'] for r in rows})
+              )
+
+              assert all(
+                  r['status'] in RETRY|{MATCH,ABOVE}
+                  and r['market']['status']==r['status']
+                  and r['source']['currency']=='USD'
+                  and type(r['source']['available']) is int
+                  and 0<=r['source']['available']<=10000
+                  for r in rows
+              )
+
+              counts=Counter(
+                  r['status'] for r in rows
+              )
+
+              assert dict(counts)==s['screening_outcomes']
+
+              targets=[
+                  r for r in rows
+                  if r['status'] in RETRY|{MATCH}
+              ]
+
+              assert len(targets)==(
+                  s['provider_preliminary_matches']
+                  +s['unresolved_market_review']
+              )
+
+              targets.sort(
+                  key=lambda r:(
+                      r['status']!=MATCH,
+                      r['source']['available'],
+                      r['source']['symbol']
+                  )
+              )
+
+              today=datetime.now(
+                  timezone.utc
+              ).astimezone(NY).date()
+
+              report=[]
+
+              for r in targets:
+                  a=review(r,today)
+                  report.append(a)
+
+                  print(
+                      a['symbol'],
+                      a['status'],
+                      a.get('illustrative_cap_usd'),
+                      flush=True
+                  )
+
+              outcomes=Counter(
+                  r['status'] for r in report
+              )
+
+              summary=dict(
+                  version=VERSION,
+                  scope='TARGETED_SEC_EVIDENCE_REVIEW_ONLY',
+
+                  checkpoint_run_id=rid,
+                  input_sha256=sha(raw),
+
+                  ibkr_snapshot=s['ibkr_snapshot'],
+                  ibkr_sha256=s['ibkr_sha256'],
+                  ibkr_snapshot_refreshed=False,
+                  ibkr_timezone_verified=False,
+
+                  queue_symbols=len(rows),
+
+                  prior_provider_matches=counts[MATCH],
+                  prior_unresolved=len(targets)-counts[MATCH],
+
+                  provider_above_limit_not_independently_reviewed=counts[ABOVE],
+
+                  targets=len(targets),
+                  outcomes=dict(outcomes),
+
+                  sec_counts_found=sum(
+                      bool(r.get('sec_reported_counts'))
+                      for r in report
+                  ),
+
+                  illustrative_below_limit=sum(
+                      r.get('illustrative_below_limit') is True
+                      for r in report
+                  ),
+
+                  threshold_disagreements=outcomes[
+                      'THRESHOLD_DISAGREEMENT_REVIEW'
+                  ],
+
+                  filing_index_windows_covered=sum(
+                      r.get('filing_index_window_covered') is True
+                      for r in report
+                  ),
+
+                  sec_requests=requests,
+                  sec_downloaded_bytes=downloaded,
+                  sec_access_stopped=blocked,
+
+                  price_refreshed=False,
+
+                  complete_market_scan=False,
+                  complete_event_history_verified=False,
+                  market_cap_independently_verified=False,
+                  final_verified_matches=0,
+                  scanner_memory_modified=False
+              )
+
+              out=Path('verification-output')
+              out.mkdir()
+
+              msg=json.dumps(
+                  summary,
+                  indent=2,
+                  allow_nan=False
+              )
+
+              (out/(STATE+'.json')).write_text(
+                  json.dumps(
+                      dict(summary=summary,rows=report),
+                      indent=2,
+                      allow_nan=False
+                  )
+              )
+
+              with (out/'sec-cap-review.csv').open(
+                  'w',
+                  newline='',
+                  encoding='utf-8'
+              ) as f:
+
+                  w=csv.writer(f)
+
+                  w.writerow([
+                      'Symbol',
+                      'Available',
+                      'CTB %',
+                      'SEC CIK',
+                      'Shares as of',
+                      'SEC counts',
+                      'Illustrative cap USD',
+                      'Later filings',
+                      'Status'
+                  ])
+
+                  for r in report:
+                      a=r['source']
+
+                      w.writerow([
+                          r['symbol'],
+                          a['available'],
+                          a['ctb_pct'],
+                          r.get('sec_cik'),
+                          r.get('sec_count_as_of'),
+                          ';'.join(
+                              map(
+                                  str,
+                                  r.get('sec_reported_counts',[])
+                              )
+                          ),
+                          r.get('illustrative_cap_usd'),
+                          r.get('filings_since_count_count'),
+                          r['status']
+                      ])
+
+              print(msg,flush=True)
+
+              with open(
+                  os.environ['GITHUB_STEP_SUMMARY'],
+                  'a'
+              ) as f:
+
+                  f.write(
+                      '## Independent SEC evidence review\n\n'
+                      '```json\n'
+                      +msg+
+                      '\n```\n'
+                  )
+
+              print(
+                  'READ-ONLY INDEPENDENT SEC EVIDENCE REVIEW COMPLETE',
+                  flush=True
+              )
+
+          if __name__=='__main__':
+              main()
+          PY
+
+      - name: Save independent review evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: independent-verification-v221016
+          path: verification-output/
+          if-no-files-found: error
