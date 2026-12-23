@@ -1,0 +1,1244 @@
+name: Abu Hisham V2.2.10.17 Smart Capital Events and Share Class Reconciliation
+
+on:
+  workflow_dispatch:
+    inputs:
+      checkpoint_run_id:
+        description: "V2.2.10.16 run ID (blank = latest successful)"
+        type: string
+        default: ""
+      maximum_documents:
+        description: "Maximum primary SEC documents per symbol (1-6)"
+        type: string
+        default: "4"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-reconciliation-v221017
+  cancel-in-progress: false
+
+jobs:
+  capital-reconciliation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+      CHECKPOINT_RUN_ID: ${{ inputs.checkpoint_run_id }}
+      MAX_DOCUMENTS: ${{ inputs.maximum_documents }}
+
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install filing parser
+        run: python3 -m pip install lxml==6.1.1
+
+      - name: Review primary filings and share basis
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, json, math, os, re, subprocess, time
+          from collections import Counter
+          from datetime import date, datetime, timedelta, timezone
+          from decimal import Decimal, InvalidOperation
+          from pathlib import Path
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError, URLError
+          from zoneinfo import ZoneInfo
+          from lxml import etree, html
+
+          VERSION='MARKET-SHORT-CAPITAL-RECONCILIATION-V2.2.10.17'
+
+          SEED='independent-verification-v221016'
+          STATE='capital-reconciliation-v221017'
+
+          LIMIT=5000000
+          CONTACT=os.getenv('SEC_CONTACT_EMAIL','').strip()
+
+          TODAY=datetime.now(
+              timezone.utc
+          ).astimezone(
+              ZoneInfo('America/New_York')
+          ).date()
+
+          X='{http://www.xbrl.org/2003/instance}'
+          IX='{http://www.xbrl.org/2013/inlineXBRL}'
+          D='{http://xbrl.org/2006/xbrldi}'
+
+          ACC=r'\d{10}-\d{2}-\d{6}'
+
+          DOC=r'[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:htm|html)'
+
+          PERIODIC={
+              '10-K','10-Q','20-F','40-F',
+              '10-K/A','10-Q/A','20-F/A','40-F/A'
+          }
+
+          VENUES={
+              'NASDAQ':'NASDAQ',
+              'NYSE':'NYSE',
+              'NYSEAMERICAN':'NYSE AMERICAN'
+          }
+
+          PATTERNS={
+              'SPLIT':r'\breverse[\s-]+(?:stock[\s-]+)?split\b',
+              'ISSUANCE':r'\b(?:issu(?:ed|ance|ances|able)\b[^.;]{0,65}\b(?:shares?|common stock)|registered direct offering|at-the-market offering|conversion of (?:notes?|preferred stock)|exercise of warrants|unregistered sales of equity)\b',
+              'ADS':r'\b(?:American depositary (?:shares?|receipts?)|ADS ratio|ADR ratio)\b',
+              'CLASS':r'\b(?:class [a-z] (?:common|ordinary) shares?|class [a-z] common stock|multiple classes of (?:stock|shares)|dual-class)\b'
+          }
+
+          requests=0
+          downloaded=0
+          blocked=False
+          budget_stop=False
+          started=time.monotonic()
+          directory=None
+
+          def day(v):
+              try:
+                  return date.fromisoformat(str(v))
+              except (TypeError,ValueError):
+                  return None
+
+          def sha(b):
+              return hashlib.sha256(b).hexdigest()
+
+          def venue(v):
+              return VENUES.get(
+                  re.sub(r'[^A-Z0-9]','',str(v).upper())
+              )
+
+          def cik(v):
+              s=str(v or '')
+
+              if re.fullmatch(r'\d{1,10}',s) and int(s)>0:
+                  return s.zfill(10)
+
+              return None
+
+          def pos(v):
+              try:
+                  n=float(v)
+
+                  return (
+                      n if not isinstance(v,bool)
+                      and math.isfinite(n)
+                      and n>0
+                      else None
+                  )
+
+              except (ValueError,TypeError,OverflowError):
+                  return None
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw):
+                  return None
+
+          opener=build_opener(NoRedirect())
+
+          def fetch(url,cap=6000000):
+              global requests,downloaded,blocked,budget_stop
+
+              if blocked:
+                  return None,'SEC_ACCESS_STOPPED'
+
+              cap=min(cap,220000000-downloaded)
+
+              if (
+                  requests>=350
+                  or cap<=1
+                  or time.monotonic()-started>1000
+              ):
+                  budget_stop=True
+                  return None,'RUN_BUDGET_REACHED'
+
+              time.sleep(0.7)
+              requests+=1
+
+              try:
+                  with opener.open(
+                      Request(
+                          url,
+                          headers={
+                              'User-Agent':'AbuHishamShortScanner '+CONTACT,
+                              'Accept-Encoding':'identity'
+                          }
+                      ),
+                      timeout=20
+                  ) as f:
+                      raw=f.read(cap+1)
+
+                  downloaded+=len(raw)
+
+                  if 0<len(raw)<=cap:
+                      return raw,'OK'
+
+                  return None,'SIZE_OR_EMPTY_REVIEW'
+
+              except HTTPError as e:
+                  blocked=e.code in (401,403,429,503)
+                  return None,'HTTP_'+str(e.code)
+
+              except (OSError,URLError,TimeoutError):
+                  blocked=True
+                  return None,'REQUEST_FAILED'
+
+          def get_json(url):
+              raw,status=fetch(url)
+
+              if raw:
+                  try:
+                      obj=json.loads(raw)
+
+                      if isinstance(obj,dict):
+                          return obj,status
+
+                  except ValueError:
+                      pass
+
+                  status='INVALID_JSON'
+
+              return {},status
+
+          def resolve(r):
+              global directory
+
+              a=r['source']
+
+              old=cik(
+                  r.get('sec_cik')
+                  or a.get('sec_cik')
+              )
+
+              if old:
+                  return old,'PRIOR_CIK'
+
+              if directory is None:
+                  obj,status=get_json(
+                      'https://www.sec.gov/files/company_tickers_exchange.json'
+                  )
+
+                  h=obj.get('fields',[])
+                  data=obj.get('data',[])
+
+                  directory=([],status)
+
+                  if status=='OK' and all(
+                      k in h for k in ('cik','ticker','exchange')
+                  ):
+                      directory=(
+                          [
+                              dict(zip(h,x))
+                              for x in data
+                              if isinstance(x,list)
+                              and len(x)==len(h)
+                          ],
+                          'OK'
+                      )
+
+              rows,status=directory
+
+              values={
+                  cik(x['cik'])
+                  for x in rows
+                  if x['ticker']==a['symbol']
+                  and venue(x['exchange'])==a['exchange']
+              }
+
+              values.discard(None)
+
+              if len(values)==1:
+                  return next(iter(values)),'DIRECTORY_CIK_HINT'
+
+              return None,'CIK_REVIEW_'+status
+
+          def qname(e,value):
+              if not isinstance(value,str) or ':' not in value:
+                  return None
+
+              p,n=value.split(':',1)
+
+              return (e.nsmap[p],n) if p in e.nsmap else None
+
+          def dei(e,name):
+              q=qname(e,e.get('name'))
+
+              return bool(
+                  q
+                  and q[1]==name
+                  and re.fullmatch(
+                      r'https?://xbrl\.sec\.gov/dei/\d{4}(?:-\d{2}-\d{2})?',
+                      q[0]
+                  )
+              )
+
+          def dims(ctx):
+              result=[]
+
+              containers=(
+                  list(ctx.iter(X+'segment'))
+                  +list(ctx.iter(X+'scenario'))
+              )
+
+              for container in containers:
+                  for e in container:
+
+                      a=qname(
+                          e,e.get('dimension')
+                      )
+
+                      b=qname(
+                          e,(e.text or '').strip()
+                      )
+
+                      if (
+                          e.tag!=D+'explicitMember'
+                          or len(e)
+                          or not a
+                          or not b
+                      ):
+                          return None
+
+                      result.append(
+                          [list(a),list(b)]
+                      )
+
+              if len({
+                  tuple(a) for a,b in result
+              })!=len(result):
+                  return None
+
+              return sorted(result)
+
+          def numeric(e,unit):
+              measures=unit.findall(X+'measure')
+
+              if (
+                  len(unit)!=1
+                  or len(measures)!=1
+                  or qname(
+                      measures[0],
+                      (measures[0].text or '').strip()
+                  )!=(X[1:-1],'shares')
+              ):
+                  return None
+
+              if len(e) or any(
+                  e.get(k) is not None
+                  for k in (
+                      'sign',
+                      'target',
+                      'tupleRef',
+                      'continuedAt'
+                  )
+              ):
+                  return None
+
+              if e.get(
+                  '{http://www.w3.org/2001/XMLSchema-instance}nil'
+              ) in ('true','1'):
+                  return None
+
+              t=(e.text or '').strip()
+              fmt=e.get('format')
+
+              if fmt:
+                  q=qname(e,fmt)
+
+                  if (
+                      not q
+                      or not re.fullmatch(
+                          r'http://www\.xbrl\.org/inlineXBRL/transformation/\d{4}-\d{2}-\d{2}',
+                          q[0]
+                      )
+                      or q[1] not in (
+                          'num-dot-decimal',
+                          'numdotdecimal'
+                      )
+                  ):
+                      return None
+
+                  if not re.fullmatch(
+                      r'(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?',
+                      t
+                  ):
+                      return None
+
+                  t=t.replace(',','')
+
+              if not re.fullmatch(
+                  r'\d+(?:\.\d+)?',t
+              ) or len(t)>30:
+                  return None
+
+              scale=e.get('scale','0')
+              precision=e.get('decimals','')
+
+              if (
+                  not re.fullmatch(r'[+-]?\d{1,2}',scale)
+                  or abs(int(scale))>12
+              ):
+                  return None
+
+              if precision!='INF' and not re.fullmatch(
+                  r'\+?\d+',precision
+              ):
+                  return None
+
+              try:
+                  n=Decimal(t)*Decimal(10)**int(scale)
+
+                  if (
+                      0<n<=10**16
+                      and n==n.to_integral_value()
+                  ):
+                      return int(n)
+
+                  return None
+
+              except (InvalidOperation,ValueError):
+                  return None
+
+          def extract(raw,c,filing,url):
+              facts=[]
+              hints=[]
+              errors=Counter()
+
+              if re.search(rb'<!ENTITY\b',raw,re.I):
+                  return [],[],{'XML_ENTITY_REVIEW':1}
+
+              try:
+                  root=etree.fromstring(
+                      raw,
+                      etree.XMLParser(
+                          resolve_entities=False,
+                          no_network=True,
+                          load_dtd=False
+                      )
+                  )
+
+                  contexts={}
+                  units={}
+
+                  for tag,table in [
+                      (X+'context',contexts),
+                      (X+'unit',units)
+                  ]:
+                      for e in root.iter(tag):
+                          table.setdefault(
+                              e.get('id'),[]
+                          ).append(e)
+
+                  for e in root.iter(IX+'nonFraction'):
+
+                      if not dei(
+                          e,'EntityCommonStockSharesOutstanding'
+                      ):
+                          continue
+
+                      ctx=contexts.get(
+                          e.get('contextRef'),[]
+                      )
+
+                      unit=units.get(
+                          e.get('unitRef'),[]
+                      )
+
+                      if len(ctx)!=1 or len(unit)!=1:
+                          errors['CONTEXT_UNIT_REVIEW']+=1
+                          continue
+
+                      ctx=ctx[0]
+
+                      ids=ctx.findall(
+                          X+'entity/'+X+'identifier'
+                      )
+
+                      ps=ctx.findall(X+'period')
+
+                      n=numeric(e,unit[0])
+                      ds=dims(ctx)
+
+                      if (
+                          len(ids)!=1
+                          or ids[0].get('scheme')!='http://www.sec.gov/CIK'
+                          or cik((ids[0].text or '').strip())!=c
+                          or len(ps)!=1
+                          or len(ps[0])!=1
+                          or ps[0][0].tag!=X+'instant'
+                          or n is None
+                          or ds is None
+                      ):
+                          errors['BASIS_REVIEW']+=1
+                          continue
+
+                      asof=day(
+                          ps[0][0].text
+                      )
+
+                      if (
+                          not asof
+                          or not asof<=day(filing['filed'])<=TODAY
+                      ):
+                          errors['DATE_REVIEW']+=1
+                          continue
+
+                      facts.append(dict(
+                          shares=n,
+                          as_of=str(asof),
+                          filed=filing['filed'],
+                          dimensions=ds,
+                          context=e.get('contextRef'),
+                          accession=filing['accession'],
+                          url=url,
+                          source_sha256=sha(raw)
+                      ))
+
+              except (etree.XMLSyntaxError,ValueError):
+                  errors['STRICT_XML_UNSUPPORTED']+=1
+
+              try:
+                  doc=html.fromstring(
+                      raw,
+                      parser=html.HTMLParser(
+                          no_network=True
+                      )
+                  )
+
+                  for e in doc.xpath(
+                      '//*[local-name()="script" or '
+                      'local-name()="style" or '
+                      'local-name()="ix:header" or '
+                      'local-name()="ix:hidden"]'
+                  ):
+                      if e.getparent() is not None:
+                          e.drop_tree()
+
+                  txt=' '.join(
+                      doc.text_content().split()
+                  )
+
+                  for category,pattern in PATTERNS.items():
+
+                      matches=list(
+                          re.finditer(pattern,txt,re.I)
+                      )
+
+                      for m in matches[:3]:
+
+                          hints.append(dict(
+                              category=category,
+                              occurrences=len(matches),
+                              excerpt=txt[
+                                  max(0,m.start()-140):
+                                  m.end()+200
+                              ],
+                              filed=filing['filed'],
+                              accession=filing['accession'],
+                              url=url,
+                              event_execution_verified=False
+                          ))
+
+              except (etree.LxmlError,ValueError):
+                  errors['TEXT_PARSE_REVIEW']+=1
+
+              return facts,hints,dict(errors)
+
+          def filings(sub):
+              arr=sub.get(
+                  'filings',{}
+              ).get('recent',{})
+
+              keys=[
+                  'form',
+                  'filingDate',
+                  'accessionNumber',
+                  'primaryDocument'
+              ]
+
+              a=[arr.get(k) for k in keys]
+
+              if (
+                  not all(isinstance(x,list) for x in a)
+                  or len({len(x) for x in a})!=1
+              ):
+                  return []
+
+              rows=[]
+
+              for form,d,acc,doc in zip(*a):
+                  if (
+                      day(d)
+                      and day(d)<=TODAY
+                      and re.fullmatch(ACC,str(acc))
+                  ):
+                      rows.append(dict(
+                          form=form,
+                          filed=d,
+                          accession=acc,
+                          doc=doc
+                      ))
+
+              return sorted(
+                  rows,
+                  key=lambda r:(
+                      r['filed'],r['accession']
+                  ),
+                  reverse=True
+              )
+
+          def choose(r,rows,maximum):
+              quote=day(r.get('quote_date'))
+
+              base=(
+                  day(r.get('sec_count_as_of'))
+                  or (
+                      (quote or TODAY)
+                      -timedelta(days=120)
+                  )
+              )
+
+              prior={
+                  x['accession']
+                  for x in r.get('sec_count_evidence',[])
+              }
+
+              selected={}
+
+              def add(items):
+                  for x in items:
+                      selected.setdefault(
+                          x['accession'],x
+                      )
+
+              prior_docs=[
+                  x for x in rows
+                  if x['accession'] in prior
+              ]
+
+              add(prior_docs[:1])
+
+              add([
+                  x for x in rows
+                  if x['form'] in PERIODIC
+                  and day(x['filed'])<(quote or TODAY)
+              ][:1])
+
+              events=[
+                  x for x in rows
+                  if day(x['filed'])>=base
+                  and (
+                      x['form'] in PERIODIC
+                      or x['form'].startswith((
+                          '8-K','6-K','424B',
+                          'S-1','S-3','F-1','F-3',
+                          'EFFECT','DEF 14A',
+                          'PRE 14A','POS AM'
+                      ))
+                  )
+              ]
+
+              add(events)
+              add(prior_docs[1:])
+
+              return (
+                  list(selected.values())[:maximum],
+                  len(selected)
+              )
+
+          def audit(r,maximum):
+              a=r['source']
+              m=r['provider_quote']
+
+              out=dict(
+                  symbol=r['symbol'],
+                  prior_status=r['status'],
+                  prior_review=r,
+                  final_verified=False,
+                  documents=[],
+                  direct_counts=[],
+                  event_hints=[]
+              )
+
+              c,identity_source=resolve(r)
+
+              out.update(
+                  sec_cik=c,
+                  cik_source=identity_source
+              )
+
+              if not c:
+                  return dict(
+                      out,
+                      status='CIK_UNRESOLVED_REVIEW'
+                  )
+
+              sub,st=get_json(
+                  f'https://data.sec.gov/submissions/CIK{c}.json'
+              )
+
+              out['submissions_status']=st
+
+              if st!='OK' or cik(sub.get('cik'))!=c:
+                  return dict(
+                      out,
+                      status='SUBMISSIONS_UNAVAILABLE_REVIEW'
+                  )
+
+              t=sub.get('tickers',[])
+              e=sub.get('exchanges',[])
+
+              pairs=(
+                  list(zip(t,e))
+                  if isinstance(t,list)
+                  and isinstance(e,list)
+                  and len(t)==len(e)
+                  else []
+              )
+
+              matches=[
+                  p for p in pairs
+                  if p[0]==a['symbol']
+                  and venue(p[1])==a['exchange']
+              ]
+
+              out.update(
+                  sec_listings=pairs,
+                  listing_pairs_match=len(matches)==1
+              )
+
+              if len(matches)!=1:
+                  return dict(
+                      out,
+                      status='LISTING_IDENTITY_UNRESOLVED_REVIEW'
+                  )
+
+              selected,total=choose(
+                  r,filings(sub),maximum
+              )
+
+              out['documents_selected']=len(selected)
+              out['documents_not_selected']=total-len(selected)
+
+              for f in selected:
+
+                  doc=f['doc']
+                  item=dict(f)
+
+                  if not re.fullmatch(
+                      DOC,str(doc),re.I
+                  ):
+                      item['status']='PRIMARY_DOCUMENT_NAME_REVIEW'
+
+                  else:
+                      url=(
+                          f"https://www.sec.gov/Archives/edgar/data/"
+                          f"{int(c)}/{f['accession'].replace('-','')}/{doc}"
+                      )
+
+                      raw,status=fetch(url)
+
+                      item.update(
+                          url=url,
+                          status=status
+                      )
+
+                      if raw:
+                          ev,hints,errors=extract(
+                              raw,c,f,url
+                          )
+
+                          item.update(
+                              sha256=sha(raw),
+                              parse_notes=errors,
+                              share_facts=len(ev),
+                              event_hints=len(hints)
+                          )
+
+                          out['direct_counts'].extend(ev)
+                          out['event_hints'].extend(hints)
+
+                  out['documents'].append(item)
+
+              quote=day(r.get('quote_date'))
+
+              eligible=[
+                  x for x in out['direct_counts']
+                  if quote and day(x['filed'])<quote
+              ]
+
+              d=max(
+                  (x['as_of'] for x in eligible),
+                  default=None
+              )
+
+              latest=[
+                  x for x in eligible
+                  if x['as_of']==d
+              ]
+
+              counts=sorted({
+                  x['shares'] for x in latest
+              })
+
+              dimensions=any(
+                  x['dimensions'] for x in latest
+              )
+
+              ads=any(
+                  x['category']=='ADS'
+                  for x in out['event_hints']
+              )
+
+              class_hint=any(
+                  x['category']=='CLASS'
+                  for x in out['event_hints']
+              )
+
+              out.update(
+                  latest_direct_count_date=d,
+                  latest_direct_counts=counts,
+                  latest_count_dimensioned=dimensions,
+                  ads_language_review=ads,
+                  class_language_review=class_hint
+              )
+
+              if (
+                  len(pairs)!=1
+                  or dimensions
+                  or ads
+                  or class_hint
+              ):
+                  return dict(
+                      out,
+                      status='SHARE_CLASS_OR_ADS_BASIS_REVIEW'
+                  )
+
+              if len(counts)!=1:
+                  return dict(
+                      out,
+                      status=(
+                          'DIRECT_COUNT_CONFLICT_REVIEW'
+                          if counts
+                          else 'NO_DIRECT_DATED_COUNT_REVIEW'
+                      )
+                  )
+
+              price=pos(m.get('price'))
+
+              if (
+                  not price
+                  or m.get('market_identity_match') is not True
+              ):
+                  return dict(
+                      out,
+                      status='PRICE_OR_IDENTITY_REVIEW'
+                  )
+
+              calc=pos(price*counts[0])
+
+              if calc is None:
+                  return dict(
+                      out,
+                      status='INVALID_CALCULATION_REVIEW'
+                  )
+
+              cap=pos(
+                  m.get('market_cap')
+              )
+
+              out.update(
+                  direct_illustrative_cap_usd=calc,
+                  provider_cap_usd=cap,
+                  direct_below_limit=calc<LIMIT,
+                  differs_from_provider_threshold=(
+                      (calc<LIMIT)!=(cap<LIMIT)
+                      if cap else None
+                  ),
+                  historical_quote_used=True,
+                  prior_quote_freshness_passed=(
+                      m.get('quote_freshness_review_passed') is True
+                  )
+              )
+
+              return dict(
+                  out,
+                  status=(
+                      'DIRECT_CAP_BELOW_LIMIT_REVIEW'
+                      if calc<LIMIT
+                      else 'DIRECT_CAP_AT_OR_ABOVE_LIMIT_REVIEW'
+                  )
+              )
+
+          def tests():
+              f=dict(
+                  filed=str(TODAY-timedelta(days=1)),
+                  accession='0000000001-26-000001'
+              )
+
+              d=str(
+                  TODAY-timedelta(days=2)
+              )
+
+              sample=f'''<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL"
+                xmlns:x="http://www.xbrl.org/2003/instance" xmlns:dei="https://xbrl.sec.gov/dei/2026">
+                <x:context id="c"><x:entity><x:identifier scheme="http://www.sec.gov/CIK">1</x:identifier></x:entity>
+                <x:period><x:instant>{d}</x:instant></x:period></x:context>
+                <x:unit id="u"><x:measure>x:shares</x:measure></x:unit>
+                <ix:nonFraction contextRef="c" unitRef="u" name="dei:EntityCommonStockSharesOutstanding" decimals="INF">1000000</ix:nonFraction>
+                <p>The company may implement a reverse stock split.</p></html>'''.encode()
+
+              facts,hints,_=extract(
+                  sample,'0000000001',f,'test'
+              )
+
+              assert (
+                  len(facts)==1
+                  and facts[0]['shares']==1000000
+                  and not facts[0]['dimensions']
+              )
+
+              assert any(
+                  x['category']=='SPLIT'
+                  and not x['event_execution_verified']
+                  for x in hints
+              )
+
+              assert not extract(
+                  sample,'0000000002',f,'test'
+              )[0]
+
+              assert not extract(
+                  sample.replace(
+                      b'decimals="INF"',
+                      b'decimals="-3"'
+                  ),
+                  '0000000001',f,'test'
+              )[0]
+
+              print(
+                  'CAPITAL RECONCILIATION SELF TESTS PASSED',
+                  flush=True
+              )
+
+          def gh(*args):
+              return subprocess.check_output(
+                  [
+                      'gh',*args,
+                      '--repo',
+                      os.environ['GITHUB_REPOSITORY']
+                  ],
+                  text=True
+              )
+
+          def main():
+              tests()
+
+              assert re.fullmatch(
+                  r'[^\s@]+@[^\s@]+\.[^\s@]+',
+                  CONTACT
+              ),'SEC_CONTACT_EMAIL missing'
+
+              maximum=int(
+                  os.environ['MAX_DOCUMENTS']
+              )
+
+              assert 1<=maximum<=6
+
+              rid=os.environ[
+                  'CHECKPOINT_RUN_ID'
+              ].strip()
+
+              if not rid:
+
+                  runs=json.loads(
+                      gh(
+                          'run','list',
+                          '--workflow',
+                          'market-short-independent-verification-v221016.yml',
+                          '--branch','main',
+                          '--status','completed',
+                          '--limit','100',
+                          '--json','databaseId,conclusion'
+                      )
+                  )
+
+                  rid=next(
+                      (
+                          str(x['databaseId'])
+                          for x in runs
+                          if x['conclusion']=='success'
+                      ),
+                      ''
+                  )
+
+              assert rid.isdigit(),(
+                  'Missing successful V2.2.10.16 run'
+              )
+
+              gh(
+                  'run','download',rid,
+                  '--name',SEED,
+                  '--dir','input'
+              )
+
+              path=list(
+                  Path('input').rglob(SEED+'.json')
+              )
+
+              assert len(path)==1
+
+              raw=path[0].read_bytes()
+              obj=json.loads(raw)
+
+              s=obj['summary']
+              rows=obj['rows']
+
+              assert (
+                  s['version']
+                  =='MARKET-SHORT-INDEPENDENT-VERIFICATION-V2.2.10.16'
+              )
+
+              assert s['scanner_memory_modified'] is False
+              assert s['final_verified_matches']==0
+
+              assert (
+                  len(rows)
+                  ==s['targets']
+                  ==len({r['symbol'] for r in rows})
+              )
+
+              assert dict(
+                  Counter(r['status'] for r in rows)
+              )==s['outcomes']
+
+              assert all(
+                  r['source']['symbol']==r['symbol']
+                  and r['source']['currency']=='USD'
+                  and type(r['source']['available']) is int
+                  and 0<=r['source']['available']<=10000
+                  and r['source']['exchange'] in VENUES.values()
+                  and r['final_verified'] is False
+                  for r in rows
+              )
+
+              priority={
+                  'ILLUSTRATIVE_BELOW_LIMIT_REVIEW':0,
+                  'THRESHOLD_DISAGREEMENT_REVIEW':1
+              }
+
+              rows.sort(
+                  key=lambda r:(
+                      priority.get(r['status'],2),
+                      r['source']['available'],
+                      r['symbol']
+                  )
+              )
+
+              report=[]
+
+              for r in rows:
+
+                  x=audit(r,maximum)
+
+                  report.append(x)
+
+                  print(
+                      x['symbol'],
+                      x['status'],
+                      len(x['direct_counts']),
+                      len(x['event_hints']),
+                      x.get('direct_illustrative_cap_usd'),
+                      flush=True
+                  )
+
+              summary=dict(
+                  version=VERSION,
+                  scope='BOUNDED_PRIMARY_FILING_EVIDENCE_REVIEW',
+
+                  checkpoint_run_id=rid,
+                  input_sha256=sha(raw),
+
+                  ibkr_snapshot=s['ibkr_snapshot'],
+                  ibkr_sha256=s['ibkr_sha256'],
+
+                  targets=len(rows),
+                  prior_outcomes=s['outcomes'],
+
+                  outcomes=dict(
+                      Counter(
+                          x['status'] for x in report
+                      )
+                  ),
+
+                  listing_pairs_matched=sum(
+                      x.get('listing_pairs_match') is True
+                      for x in report
+                  ),
+
+                  recovered_cik_hints=sum(
+                      x['cik_source']=='DIRECTORY_CIK_HINT'
+                      for x in report
+                  ),
+
+                  symbols_with_direct_count=sum(
+                      bool(x['direct_counts'])
+                      for x in report
+                  ),
+
+                  symbols_with_split_language=sum(
+                      any(
+                          h['category']=='SPLIT'
+                          for h in x['event_hints']
+                      )
+                      for x in report
+                  ),
+
+                  symbols_with_issuance_language=sum(
+                      any(
+                          h['category']=='ISSUANCE'
+                          for h in x['event_hints']
+                      )
+                      for x in report
+                  ),
+
+                  direct_illustrative_below_limit=sum(
+                      x.get('direct_below_limit') is True
+                      for x in report
+                  ),
+
+                  direct_threshold_disagreements=sum(
+                      x.get('differs_from_provider_threshold') is True
+                      for x in report
+                  ),
+
+                  documents_downloaded=sum(
+                      d['status']=='OK'
+                      for x in report
+                      for d in x['documents']
+                  ),
+
+                  documents_not_selected=sum(
+                      x.get('documents_not_selected',0)
+                      for x in report
+                  ),
+
+                  document_download_outcomes=dict(
+                      Counter(
+                          d['status']
+                          for x in report
+                          for d in x['documents']
+                      )
+                  ),
+
+                  sec_requests=requests,
+                  sec_downloaded_bytes=downloaded,
+                  sec_access_stopped=blocked,
+                  sec_budget_reached=budget_stop,
+
+                  price_refreshed=False,
+                  ibkr_snapshot_refreshed=False,
+                  complete_market_scan=False,
+                  complete_event_history_verified=False,
+                  market_cap_independently_verified=False,
+                  final_verified_matches=0,
+                  scanner_memory_modified=False
+              )
+
+              out=Path('capital-output')
+              out.mkdir()
+
+              (out/(STATE+'.json')).write_text(
+                  json.dumps(
+                      dict(
+                          summary=summary,
+                          rows=report
+                      ),
+                      indent=2,
+                      allow_nan=False
+                  )
+              )
+
+              with (out/'capital-review.csv').open(
+                  'w',
+                  newline='',
+                  encoding='utf-8'
+              ) as f:
+
+                  w=csv.writer(f)
+
+                  w.writerow([
+                      'Symbol',
+                      'Short available',
+                      'CTB %',
+                      'Prior',
+                      'CIK',
+                      'Count date',
+                      'Direct counts',
+                      'Illustrative cap USD',
+                      'Event hints',
+                      'Status'
+                  ])
+
+                  for x in report:
+
+                      a=x['prior_review']['source']
+
+                      w.writerow([
+                          x['symbol'],
+                          a['available'],
+                          a.get('ctb_pct'),
+                          x['prior_status'],
+                          x['sec_cik'],
+                          x.get('latest_direct_count_date'),
+                          ';'.join(
+                              map(
+                                  str,
+                                  x.get('latest_direct_counts',[])
+                              )
+                          ),
+                          x.get('direct_illustrative_cap_usd'),
+                          len(x['event_hints']),
+                          x['status']
+                      ])
+
+              msg=json.dumps(
+                  summary,
+                  indent=2,
+                  allow_nan=False
+              )
+
+              print(msg,flush=True)
+
+              with open(
+                  os.environ['GITHUB_STEP_SUMMARY'],
+                  'a'
+              ) as f:
+
+                  f.write(
+                      '## Primary filing evidence review\n\n'
+                      '```json\n'
+                      +msg+
+                      '\n```\n'
+                  )
+
+              print(
+                  'READ-ONLY CAPITAL RECONCILIATION COMPLETE',
+                  flush=True
+              )
+
+          if __name__=='__main__':
+              main()
+          PY
+
+      - name: Save capital reconciliation report
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-reconciliation-v221017
+          path: capital-output/
+          if-no-files-found: error
