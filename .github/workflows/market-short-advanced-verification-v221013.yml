@@ -1,0 +1,376 @@
+name: Abu Hisham V2.2.10.13 Advanced Verification Engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      checkpoint_run_id:
+        description: "V2.2.10.12 run ID (blank = latest successful)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-advanced-v221013
+  cancel-in-progress: false
+
+jobs:
+  advanced-verification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+      CHECKPOINT_RUN_ID: ${{ inputs.checkpoint_run_id }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install data dependencies
+        run: python -m pip install yfinance==1.9.0 pandas-market-calendars
+      - name: Review SEC facts and recover market prices
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, json, math, os, re, subprocess, time
+          from collections import Counter
+          from datetime import date, datetime, timedelta, timezone
+          from pathlib import Path
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError, URLError
+          from html.parser import HTMLParser
+          from zoneinfo import ZoneInfo
+
+          VERSION='MARKET-SHORT-ADVANCED-VERIFICATION-V2.2.10.13'
+          STATE='batch-scanner-v221012'
+          MATCH='PROVIDER_PRELIMINARY_IDENTITY_REVIEW'
+          RETRY={'MISSING_CAP_OR_PRICE','QUOTE_FRESHNESS_REVIEW',
+                 'MARKET_IDENTITY_OR_EXCHANGE_REVIEW','PROVIDER_OR_CALENDAR_ERROR'}
+          LIMIT=5_000_000
+          NY=ZoneInfo('America/New_York')
+          ACC=r'\d{10}-\d{2}-\d{6}'
+          VENUES={'NMS':'NASDAQ','NGM':'NASDAQ','NCM':'NASDAQ','NASDAQ':'NASDAQ',
+                  'NYQ':'NYSE','NYSE':'NYSE','ASE':'NYSE AMERICAN',
+                  'NYSEAMERICAN':'NYSE AMERICAN'}
+          PERIODIC={'10-K','10-Q','20-F','40-F'}
+          EVENTS={'8-K','6-K','S-1','S-3','F-1','F-3','EFFECT','DEF 14A','PRE 14A'}
+          TAGS=[('dei','EntityCommonStockSharesOutstanding'),
+                ('us-gaap','CommonStockSharesOutstanding'),
+                ('ifrs-full','NumberOfSharesOutstanding')]
+          PATTERNS={'split':r'reverse\s+(?:stock\s+|share\s+)?split|share consolidation',
+                    'issuance':r'\b(?:issued|issuance|offering|private placement|warrant exercise|conversion)\b',
+                    'depositary':r'\b(?:ADSs?|ADRs?|depositary shares?)\b'}
+          CONTACT=os.getenv('SEC_CONTACT_EMAIL','').strip()
+          START=time.monotonic()
+          blocked=False
+          requests=total=0
+
+          def day(x):
+              try:
+                  return date.fromisoformat(str(x))
+              except ValueError:
+                  return None
+
+          def pos(x):
+              try:
+                  n=float(x)
+                  return n if not isinstance(x,bool) and math.isfinite(n) and n>0 else None
+              except (ValueError,TypeError,OverflowError):
+                  return None
+
+          def venue(x):
+              return VENUES.get(re.sub(r'[^A-Z0-9]','',str(x or '').upper()))
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+
+          opener=build_opener(NoRedirect())
+
+          def fetch(url,limit):
+              global blocked,requests,total
+              if blocked:
+                  return None,'SEC_ACCESS_STOPPED'
+              limit=min(limit,220_000_000-total)
+              if limit<=1 or requests>=400 or time.monotonic()-START>930:
+                  return None,'SEC_BUDGET_REACHED'
+              time.sleep(0.7)
+              requests+=1
+              try:
+                  with opener.open(Request(url,headers={
+                      'User-Agent':'AbuHishamShortScanner '+CONTACT,
+                      'Accept-Encoding':'identity'}),timeout=15) as r:
+                      raw=r.read(limit)
+                  total+=len(raw)
+                  return (raw,'OK') if 0<len(raw)<limit else (None,'EMPTY_OR_SIZE_LIMIT')
+              except HTTPError as e:
+                  blocked=e.code in (401,403,429,503)
+                  return None,'HTTP_'+str(e.code)
+              except (OSError,URLError,TimeoutError):
+                  blocked=True
+                  return None,'REQUEST_FAILED'
+
+          def api(url,limit=16_000_000):
+              raw,status=fetch(url,limit)
+              if raw is None:
+                  return {},status
+              try:
+                  x=json.loads(raw)
+                  return (x,'OK') if isinstance(x,dict) else ({},'INVALID_SCHEMA')
+              except ValueError:
+                  return {},'INVALID_JSON'
+
+          def facts(obj,cik,cutoff):
+              out=[]
+              if str(obj.get('cik','')).lstrip('0')!=cik.lstrip('0'):
+                  return out
+              for ns,tag in TAGS:
+                  rows=obj.get('facts',{}).get(ns,{}).get(tag,{}).get('units',{}).get('shares',[])
+                  for e in rows:
+                      a,f=day(e.get('end')),day(e.get('filed'))
+                      n,acc=e.get('val'),str(e.get('accn',''))
+                      if a and f and a<=f<cutoff and not e.get('start') and type(n) is int and 0<n<=10**16 and re.fullmatch(ACC,acc):
+                          out.append(dict(as_of=str(a),filed=str(f),shares=n,accession=acc,
+                              basis=ns+':'+tag,form=e.get('form'),
+                              source_url='https://data.sec.gov/api/xbrl/companyfacts/CIK'+cik+'.json'))
+              return out
+
+          def newest(rows):
+              d=max((e['as_of'] for e in rows),default=None)
+              evidence=[e for e in rows if e['as_of']==d]
+              return d,sorted({e['shares'] for e in evidence}),evidence
+
+          class Visible(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.parts=[]
+                  self.hidden=0
+              def handle_starttag(self,tag,attrs):
+                  if tag in ('script','style','head','ix:hidden'):
+                      self.hidden+=1
+                  if tag in ('p','div','br','td','tr'):
+                      self.parts.append(' ')
+              def handle_endtag(self,tag):
+                  if tag in ('script','style','head','ix:hidden'):
+                      self.hidden=max(0,self.hidden-1)
+                  self.parts.append(' ')
+              def handle_data(self,data):
+                  if not self.hidden:
+                      self.parts.append(data)
+
+          def cover(txt,filing,cutoff):
+              out=[]
+              for m in re.finditer(r'\bas of ((?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},?\s+\d{4}),?\s+(?:(?:there were|the company had|the registrant had)\s+)?(\d{1,3}(?:,\d{3})+|\d+)\s+shares of (common stock|ordinary shares)\s+(?:were\s+)?(?:issued and\s+)?outstanding\b',txt,re.I):
+                  try:
+                      a=datetime.strptime(m[1].replace(',',''),'%B %d %Y').date()
+                  except ValueError:
+                      continue
+                  n=int(m[2].replace(',',''))
+                  if 0<n<=10**16 and a<=day(filing['filed'])<cutoff:
+                      out.append(dict(as_of=str(a),shares=n,basis='COVER_TEXT:'+m[3].lower(),
+                          excerpt=m[0],**filing))
+              return out
+
+          def filings(obj,cik):
+              recent=obj.get('filings',{}).get('recent',{})
+              out=[]
+              for f,d,a,p in zip(*(recent.get(k,[]) for k in
+                  ('form','filingDate','accessionNumber','primaryDocument'))):
+                  if not day(d) or not re.fullmatch(ACC,str(a)) or not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:htm|html)',str(p),re.I):
+                      continue
+                  out.append(dict(form=f,filed=d,accession=a,
+                      source_url=f'https://www.sec.gov/Archives/edgar/data/{int(cik)}/{a.replace("-","")}/{p}'))
+              return sorted(out,key=lambda f:f['filed'],reverse=True)
+
+          def gh(*args):
+              return subprocess.check_output(['gh',*args,'--repo',os.environ['GITHUB_REPOSITORY']],text=True)
+
+          def main():
+              global blocked
+              assert re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',CONTACT),'SEC_CONTACT_EMAIL missing'
+              assert venue('NYSE American')=='NYSE AMERICAN'
+              assert pos(False) is None and pos(float('nan')) is None
+              assert newest([{'as_of':'2026-01-01','shares':10},{'as_of':'2026-01-01','shares':11}])[1]==[10,11]
+              assert not facts({'cik':2},'0000000001',date(2026,12,23))
+              print('ADVANCED VERIFICATION SELF TESTS PASSED',flush=True)
+              rid=os.getenv('CHECKPOINT_RUN_ID','').strip()
+              if not rid:
+                  runs=json.loads(gh('run','list','--workflow','market-short-batch-scanner-v221012.yml',
+                      '--branch','main','--status','completed','--limit','100','--json','databaseId,conclusion'))
+                  rid=next((str(r['databaseId']) for r in runs if r['conclusion']=='success'),'')
+              assert rid.isdigit(),'Missing successful checkpoint run'
+              gh('run','download',rid,'--name',STATE,'--dir','input')
+              paths=list(Path('input').rglob(STATE+'.json'))
+              assert len(paths)==1
+              raw=paths[0].read_bytes()
+              prior=json.loads(raw)
+              s,queue=prior['summary'],prior['queue']
+              assert s['version']=='MARKET-SHORT-BATCH-SCANNER-V2.2.10.12'
+              assert s['queue_first_pass_complete'] is True and s['pending_market_scan']==0
+              assert s['scanner_memory_modified'] is False and s['final_verified_matches']==0
+              assert len(queue)==s['queue_symbols']==len({r['symbol'] for r in queue})
+              targets=[r for r in queue if r['screening_status'] in RETRY|{MATCH}]
+              assert len(targets)==s['provider_preliminary_matches']+s['unresolved_market_review']
+              assert all(type(r['available']) is int and 0<=r['available']<=10000
+                  and r['exchange'] in VENUES.values() and r['directory_eligible'] is True
+                  and r['symbol']==r['ibkr_symbol'] and r['final_verified'] is False for r in targets)
+
+              import yfinance as yf
+              import pandas_market_calendars as pmc
+              now=datetime.now(timezone.utc)
+              today=now.astimezone(NY).date()
+              sched=pmc.get_calendar('NYSE').schedule(start_date=today-timedelta(days=14),end_date=today)
+              completed=sched[sched['market_close']+timedelta(minutes=20)<=now]
+              assert not completed.empty
+              cutoff=completed.index[-1].date()
+              print('HISTORICAL PRICE SESSION:',cutoff,flush=True)
+              directory,ds=api('https://www.sec.gov/files/company_tickers_exchange.json',4_000_000)
+              fields=directory.get('fields',[])
+              directory=[dict(zip(fields,x)) for x in directory.get('data',[]) if len(x)==len(fields)]
+              if not {'cik','ticker','exchange'}.issubset(fields) or not directory:
+                  ds='DIRECTORY_UNAVAILABLE:'+ds
+                  directory=[]
+
+              rows=[]
+              for r in targets:
+                  symbol=r['symbol']
+                  a=dict(symbol=symbol,exchange=r['exchange'],security_name=r['security_name'],
+                      available=r['available'],ctb_pct=r['ctb_pct'],figi=r['figi'],isin=r['isin'],
+                      prior_status=r['screening_status'],prior_market=r.get('market',{}),
+                      sec_cik=None,sec_identity='UNRESOLVED',facts_status='NOT_REQUESTED',
+                      submissions_status='NOT_REQUESTED',price=None,price_date=None,
+                      price_status='NOT_REQUESTED',documents=[],count_evidence=[],event_filings=[],
+                      final_verified=False)
+                  ids={int(x['cik']) for x in directory if x.get('ticker')==symbol
+                       and venue(x.get('exchange'))==r['exchange'] and str(x.get('cik','')).isdigit()}
+                  if len(ids)==1:
+                      cik=str(next(iter(ids))).zfill(10)
+                      a['sec_cik']=cik
+                      a['sec_identity']='DIRECTORY_MATCH_REVIEW'
+                      obj,st=api('https://data.sec.gov/api/xbrl/companyfacts/CIK'+cik+'.json')
+                      a['facts_status']=st
+                      a['count_evidence']=facts(obj,cik,cutoff)
+                      sub,st=api('https://data.sec.gov/submissions/CIK'+cik+'.json')
+                      a['submissions_status']=st
+                      if str(sub.get('cik','')).lstrip('0')==cik.lstrip('0') and symbol in sub.get('tickers',[]):
+                          a['sec_identity']='SEC_TICKER_CIK_MATCH_REVIEW'
+                          a['issuer_tickers']=sub.get('tickers',[])
+                          a['event_filings']=[f for f in filings(sub,cik) if f['form'].split('/')[0] in PERIODIC|EVENTS or f['form'].startswith('424')]
+                      else:
+                          a['count_evidence']=[]
+                  rows.append(a)
+                  print('SEC',symbol,a['sec_identity'],a['facts_status'],flush=True)
+
+              # Selected primary filings only; not an exhaustive event history.
+              for a in rows:
+                  fs=a['event_filings']
+                  periodic=next((f for f in fs if f['form'].split('/')[0] in PERIODIC and day(f['filed'])<cutoff),None)
+                  event=next((f for f in fs if f['form'].split('/')[0] not in PERIODIC),None)
+                  for f in [x for x in (periodic,event) if x]:
+                      b,st=fetch(f['source_url'],6_000_000)
+                      d=dict(**f,status=st,mentions={})
+                      if b:
+                          p=Visible()
+                          p.feed(b.decode('utf-8',errors='replace'))
+                          txt=' '.join(''.join(p.parts).split())
+                          d['mentions']={k:[txt[max(0,m.start()-80):m.end()+100] for m in list(re.finditer(v,txt,re.I))[:3]] for k,v in PATTERNS.items()}
+                          a['count_evidence']+=cover(txt,f,cutoff)
+                      a['documents'].append(d)
+
+              market_stopped=False
+              for a in rows:
+                  if market_stopped or time.monotonic()-START>1250:
+                      a['price_status']='PROVIDER_STOP_OR_BUDGET'
+                      continue
+                  time.sleep(1.5)
+                  try:
+                      t=yf.Ticker(a['symbol'])
+                      h=t.history(start=str(cutoff),end=str(cutoff+timedelta(days=1)),
+                                  auto_adjust=False,timeout=12)
+                      meta=t.get_history_metadata()
+                      ok=(meta.get('symbol')==a['symbol'] and meta.get('currency')=='USD'
+                          and meta.get('instrumentType')=='EQUITY' and venue(meta.get('exchangeName'))==a['exchange'])
+                      a['market_identity_review']=bool(ok)
+                      if ok and len(h)==1 and h.index.tz is not None and h.index[0].tz_convert(NY).date()==cutoff:
+                          a['price']=pos(h.iloc[0]['Close'])
+                      if a['price'] is not None:
+                          a['price_date']=str(cutoff)
+                          a['price_status']='HISTORICAL_CLOSE_REVIEW'
+                      else:
+                          a['price_status']='NO_VALID_CLOSE_OR_IDENTITY'
+                  except Exception as e:
+                      a['price_status']='PROVIDER_ERROR:'+type(e).__name__
+                      market_stopped='ratelimit' in type(e).__name__.lower() or '429' in str(e)
+                  print('PRICE',a['symbol'],a['price_status'],flush=True)
+
+              for a in rows:
+                  d,values,evidence=newest(a.pop('count_evidence'))
+                  a['count_date']=d
+                  a['reported_counts']=values
+                  a['latest_count_evidence']=evidence
+                  a['count_age_days']=(cutoff-day(d)).days if d else None
+                  a['later_capital_form_count']=sum(f['filed']>=d for f in a['event_filings']) if d else None
+                  a['event_mentions']=[k for k in PATTERNS if any(doc['mentions'].get(k) for doc in a['documents'])]
+                  a['basis_review_required']=True
+                  a['illustrative_cap']=None
+                  if a['price'] is not None and len(values)==1 and a['sec_identity']=='SEC_TICKER_CIK_MATCH_REVIEW':
+                      a['illustrative_cap']=a['price']*values[0]
+                  cap=a['illustrative_cap']
+                  a['status']=('NO_VALID_PRICE' if a['price'] is None else
+                      'NO_SEC_COUNT_OR_IDENTITY' if not values or a['sec_identity']!='SEC_TICKER_CIK_MATCH_REVIEW' else
+                      'MULTIPLE_REPORTED_COUNTS_REVIEW' if len(values)>1 else
+                      'ILLUSTRATIVE_BELOW_LIMIT_REVIEW' if cap<LIMIT else 'ILLUSTRATIVE_AT_OR_ABOVE_LIMIT_REVIEW')
+                  a['review_flags']=['SHARE_CLASS_ADS_AND_SPLIT_BASIS_UNVERIFIED','IBKR_SNAPSHOT_FROZEN','EVENT_HISTORY_INCOMPLETE']
+                  if a['count_age_days'] is not None and a['count_age_days']>90:
+                      a['review_flags'].append('COUNT_OLDER_THAN_90_DAYS')
+                  if a['later_capital_form_count']:
+                      a['review_flags'].append('POSSIBLE_LATER_CAPITAL_EVENTS')
+                  if len(a.get('issuer_tickers',[]))>1:
+                      a['review_flags'].append('MULTIPLE_ISSUER_TICKERS')
+                  print('REVIEW',a['symbol'],a['status'],cap,flush=True)
+
+              outcomes=Counter(a['status'] for a in rows)
+              summary=dict(version=VERSION,checkpoint_run_id=rid,input_sha256=hashlib.sha256(raw).hexdigest(),
+                  scope='FROZEN_QUEUE_TARGETED_REVIEW',ibkr_snapshot=s['ibkr_snapshot'],
+                  ibkr_snapshot_refreshed=False,price_session=str(cutoff),
+                  price_basis='YAHOO_HISTORICAL_CLOSE_MAY_BE_SPLIT_ADJUSTED',
+                  targets=len(rows),prior_preliminary_matches=s['provider_preliminary_matches'],
+                  prior_unresolved=s['unresolved_market_review'],sec_directory_status=ds,
+                  sec_identity_matches=sum(a['sec_identity']=='SEC_TICKER_CIK_MATCH_REVIEW' for a in rows),
+                  symbols_with_reported_counts=sum(bool(a['reported_counts']) for a in rows),
+                  historical_prices_found=sum(a['price'] is not None for a in rows),
+                  unresolved_with_historical_price=sum(a['prior_status'] in RETRY and a['price'] is not None for a in rows),
+                  unresolved_now_illustrative_below_limit=[a['symbol'] for a in rows if a['prior_status'] in RETRY and a['status']=='ILLUSTRATIVE_BELOW_LIMIT_REVIEW'],
+                  outcomes=dict(outcomes),sec_requests=requests,sec_downloaded_bytes=total,
+                  sec_access_stopped=blocked,market_provider_access_stopped=market_stopped,
+                  outside_queue_unmatched_ibkr_low_rows=s['outside_queue_unmatched_ibkr_low_rows'],
+                  complete_market_scan=False,complete_event_history_verified=False,
+                  market_cap_independently_verified=False,final_verified_matches=0,
+                  scanner_memory_modified=False)
+              out=Path('verification-output')
+              out.mkdir(exist_ok=True)
+              (out/'advanced-verification-v221013.json').write_text(json.dumps(dict(summary=summary,rows=rows),indent=2,allow_nan=False))
+              cols=['symbol','exchange','available','ctb_pct','price','price_date','count_date',
+                    'reported_counts','illustrative_cap','status','review_flags']
+              with (out/'review.csv').open('w',newline='',encoding='utf-8') as f:
+                  w=csv.DictWriter(f,fieldnames=cols,extrasaction='ignore')
+                  w.writeheader()
+                  w.writerows(rows)
+              msg=json.dumps(summary,indent=2)
+              print(msg,flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+                  f.write('## Advanced verification - review only\n\n```json\n'+msg+'\n```\n')
+              print('READ-ONLY ADVANCED VERIFICATION COMPLETE',flush=True)
+
+          if __name__=='__main__':
+              main()
+          PY
+      - name: Save verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: advanced-verification-v221013
+          path: verification-output/
+          retention-days: 30
+          if-no-files-found: warn
