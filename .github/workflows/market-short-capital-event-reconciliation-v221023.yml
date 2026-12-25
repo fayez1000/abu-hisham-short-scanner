@@ -1,0 +1,1785 @@
+name: Abu Hisham V2.2.10.23 Capital Event Reconciliation Engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      checkpoint_run_id:
+        description: "V2.2.10.22 run ID (blank = latest successful)"
+        type: string
+        default: "51769584674"
+      maximum_primary_documents:
+        description: "Maximum primary documents per symbol (1-5)"
+        type: string
+        default: "3"
+      maximum_exhibits:
+        description: "Maximum selected exhibits per symbol (0-2)"
+        type: string
+        default: "2"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-event-reconciliation-v221023
+  cancel-in-progress: false
+
+jobs:
+  capital-event-reconciliation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+      RUN_ID: ${{ inputs.checkpoint_run_id }}
+      MAX_DOCS: ${{ inputs.maximum_primary_documents }}
+      MAX_EXHIBITS: ${{ inputs.maximum_exhibits }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install yfinance==1.9.0 pandas-market-calendars lxml==6.1.1 PyYAML==6.0.3
+
+      - name: Reconcile capital events and filing exhibits
+        run: |
+          python3 - <<'PY'
+          import csv, json, os, re, subprocess, types
+          from collections import Counter, defaultdict
+          from datetime import datetime, timedelta
+          from decimal import Decimal
+          from pathlib import Path
+          from urllib.parse import urlsplit, urljoin
+          import yaml
+
+          VERSION = 'MARKET-SHORT-CAPITAL-EVENT-RECONCILIATION-V2.2.10.23'
+          PRIOR = 'capital-intelligence-v221022'
+          STATE = 'capital-event-reconciliation-v221023'
+          WF = 'market-short-capital-intelligence-v221022.yml'
+
+          path = Path('.github/workflows') / WF
+          w = yaml.safe_load(path.read_text())
+
+          step = next(
+              s for s in w['jobs']['capital-intelligence']['steps']
+              if s.get('name') == 'Recover and classify capital evidence'
+          )
+
+          script = step['run']
+
+          assert script.startswith("python3 - <<'PY'\n")
+          assert script.rstrip().endswith('\nPY')
+
+          v22 = types.ModuleType('v22')
+
+          exec(
+              compile(
+                  script.split('\n',1)[1].rsplit('\nPY',1)[0],
+                  str(path),
+                  'exec'
+              ),
+              v22.__dict__
+          )
+
+          assert v22.VERSION == 'MARKET-SHORT-CAPITAL-INTELLIGENCE-V2.2.10.22'
+
+          core, v21 = v22.core, v22.v21
+
+          assert core.LIMIT == 5_000_000
+          assert core.MAX_SHORT == 10_000
+
+          MONTH = r'(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?'
+          DATE = rf'(?:{MONTH}\s+\d{{1,2}},?\s+20\d{{2}}|20\d{{2}}-\d{{2}}-\d{{2}})'
+          D = rf'(?P<d>{DATE})(?!\d)'
+          R = r'(?P<a>\d{1,6})\s*(?:-\s*for\s*-|\s+for\s+|:)\s*(?P<b>\d{1,6})(?!\d)'
+          S = r'(?:reverse[\s-]+(?:stock[\s-]+)?split|share consolidation)'
+          SUB = r'(?:the\s+company|we|the\s+registrant|the\s+issuer)'
+          V = r'(?:effected|implemented|completed|executed|consummated)'
+          T = r'(?:became effective|took effect|was effected|was implemented|was completed)'
+          A = r'(?:(?:a|the|its)\s+)?'
+
+          PATS = [
+              rf'\bon\s+{D},?\s+{SUB}\s+{V}\s+{A}{R}\s+{S}\b',
+              rf'\b{SUB}\s+{V}\s+{A}{R}\s+{S}\s+(?:on|as of)\s+{D}',
+              rf'\b{R}\s+{S}\s+{T}\s+(?:on|as of)\s+{D}',
+              rf'\b{S}\s+(?:at a ratio of|at the ratio of|of)\s+{R}\s+{T}\s+(?:on|as of)\s+{D}',
+          ]
+
+          BLOCK = r'\b(?:will|would|may|might|could|planned|proposed|expected|intended|subject to|not|never|if approved|if implemented|unless|hypothetical)\b'
+
+          COUNT = rf'\bas of\s+{D},?\s+(?:{SUB}\s+had\s+)?(?P<n>{v22.NUM})\s+(?:shares of (?:its )?common stock|(?:ordinary|common) shares)\s+(?:were\s+|are\s+|was\s+|is\s+)?outstanding\b'
+
+          EX_TYPES = re.compile(
+              r'EX-(?:99\.[0-9]+|3\.[0-9]+)',
+              re.I
+          )
+
+          def parsed_date(s):
+              d = core.day(s)
+
+              if d:
+                  return d
+
+              s = re.sub(r'\.', '', s).replace(',', '')
+              s = re.sub(r'^Sept\b', 'Sep', s, flags=re.I)
+
+              for fmt in ('%B %d %Y', '%b %d %Y'):
+                  try:
+                      return datetime.strptime(s, fmt).date()
+                  except ValueError:
+                      pass
+
+              return None
+
+          def evidence(txt, doc, origin, full):
+              out = []
+
+              for clause in re.split(
+                  r'(?<=[.!?])\s+(?=[A-Z])',
+                  txt
+              ):
+                  if (
+                      not clause
+                      or len(clause) > 3000
+                      or re.search(BLOCK, clause, re.I)
+                  ):
+                      continue
+
+                  for kind, patterns in [
+                      ('REVERSE_SPLIT', PATS),
+                      ('OUTSTANDING_COUNT', [COUNT])
+                  ]:
+                      for p in patterns:
+                          for m in re.finditer(p, clause, re.I):
+
+                              d = parsed_date(m['d'])
+                              filed = core.day(doc.get('filed'))
+
+                              if not d or not filed or d > filed:
+                                  continue
+
+                              e = dict(
+                                  kind=kind,
+                                  date=str(d),
+                                  origin=origin,
+                                  full_document=full,
+                                  accession=doc['accession'],
+                                  filed=doc['filed'],
+                                  form=doc['form'],
+                                  url=doc.get('url'),
+                                  sha256=doc.get('sha256'),
+                                  excerpt=clause[
+                                      max(0,m.start()-100):
+                                      m.end()+180
+                                  ]
+                              )
+
+                              if kind == 'REVERSE_SPLIT':
+
+                                  a = int(m['a'])
+                                  b = int(m['b'])
+
+                                  if a != 1 or b <= 1:
+                                      continue
+
+                                  e['ratio'] = [a,b]
+
+                              else:
+
+                                  n = v22.integer(m['n'])
+
+                                  if not n:
+                                      continue
+
+                                  e['quantity'] = n
+
+                              out.append(e)
+
+              return out
+
+          def archive(c,f):
+
+              assert core.cik(c) == c
+              assert re.fullmatch(
+                  core.ACC,
+                  f['accession']
+              )
+
+              return (
+                  f"https://www.sec.gov/Archives/edgar/data/"
+                  f"{int(c)}/{f['accession'].replace('-','')}/"
+              )
+
+          def read_doc(c,f,filename,role,base,q):
+
+              assert re.fullmatch(
+                  core.DOC,
+                  filename,
+                  re.I
+              )
+
+              url = archive(c,f) + filename
+
+              d = dict(
+                  f,
+                  doc=filename,
+                  url=url,
+                  role=role,
+                  events=[],
+                  associated=[],
+                  inline_counts=[]
+              )
+
+              raw,st = core.fetch(url,8_000_000)
+
+              d['status'] = st
+
+              if raw is None:
+                  return d
+
+              d['sha256'] = core.sha(raw)
+
+              try:
+
+                  root = core.html.fromstring(
+                      raw,
+                      parser=core.html.HTMLParser(
+                          no_network=True
+                      )
+                  )
+
+                  if role == 'PRIMARY':
+                      d['inline_counts'] = v21.inline_counts(
+                          root,
+                          c
+                      )
+
+                  for e in root.xpath('//script|//style'):
+                      if e.getparent() is not None:
+                          e.drop_tree()
+
+                  txt = ' '.join(
+                      ' '.join(root.itertext()).split()
+                  )
+
+                  d['status'] = (
+                      'TEXT_REVIEW_OK'
+                      if txt
+                      else 'EMPTY_TEXT_REVIEW'
+                  )
+
+                  d['hints'] = [
+                      k for k,p in core.PATTERNS.items()
+                      if re.search(p,txt,re.I)
+                  ]
+
+                  d['events'] = v22.extract(
+                      txt,
+                      d,
+                      base,
+                      q,
+                      'V23_'+role
+                  )
+
+                  d['associated'] = evidence(
+                      txt,
+                      d,
+                      'V23_'+role,
+                      True
+                  )
+
+              except (
+                  ValueError,
+                  core.html.etree.LxmlError,
+                  ArithmeticError
+              ):
+                  d['status'] = 'TEXT_PARSE_REVIEW'
+
+              return d
+
+          def exhibit_index(c,f):
+
+              folder = archive(c,f)
+
+              url = folder + f['accession'] + '-index.htm'
+
+              raw,st = core.fetch(
+                  url,
+                  2_000_000
+              )
+
+              out = dict(
+                  accession=f['accession'],
+                  url=url,
+                  status=st,
+                  documents=[]
+              )
+
+              if raw is None:
+                  return out
+
+              out['sha256'] = core.sha(raw)
+
+              try:
+
+                  root = core.html.fromstring(
+                      raw,
+                      parser=core.html.HTMLParser(
+                          no_network=True
+                      )
+                  )
+
+                  items = {}
+
+                  for tr in root.xpath('//table//tr'):
+
+                      td = tr.xpath('./td')
+
+                      if len(td) < 4:
+                          continue
+
+                      typ = td[3].text_content().strip().upper()
+
+                      if not EX_TYPES.fullmatch(typ):
+                          continue
+
+                      for href in td[2].xpath('.//a/@href'):
+
+                          u = urlsplit(urljoin(url,href))
+
+                          if (
+                              u.scheme != 'https'
+                              or u.netloc != 'www.sec.gov'
+                              or u.query
+                              or u.fragment
+                          ):
+                              continue
+
+                          target = u.geturl()
+
+                          if not target.startswith(folder):
+                              continue
+
+                          name = target[len(folder):]
+
+                          if (
+                              not re.fullmatch(
+                                  core.DOC,
+                                  name,
+                                  re.I
+                              )
+                              or name == f.get('doc')
+                          ):
+                              continue
+
+                          items[name] = dict(
+                              filename=name,
+                              type=typ,
+                              description=td[1].text_content().strip()
+                          )
+
+                  out['documents'] = sorted(
+                      items.values(),
+                      key=lambda z:(
+                          not z['type'].startswith('EX-99.'),
+                          z['filename']
+                      )
+                  )
+
+                  out['status'] = (
+                      'INDEX_REVIEW_OK'
+                      if items
+                      else 'NO_ELIGIBLE_EXHIBITS_FOUND'
+                  )
+
+              except (
+                  ValueError,
+                  core.html.etree.LxmlError
+              ):
+                  out['status'] = 'INDEX_PARSE_REVIEW'
+
+              return out
+
+          def plans(x,max_docs):
+
+              r = x['capital_review']
+              v = x['capital_intelligence']
+              m = x['market']
+
+              q = core.day(m.get('quote_date'))
+              base = core.day(r.get('count_date'))
+              c = core.cik(r.get('cik'))
+
+              pending = {
+                  f['accession']:f
+                  for f in r.get(
+                      'unreviewed_primary_filings',
+                      []
+                  )
+                  if v22.valid_filing(f)
+              }
+
+              old = {
+                  f['accession']:f
+                  for f in (
+                      r.get('documents',[])
+                      + v.get('new_documents',[])
+                  )
+                  if v22.valid_filing(f)
+              }
+
+              done = {
+                  f['accession']
+                  for f in v.get('new_documents',[])
+                  if f.get('status') == 'TEXT_REVIEW_OK'
+              }
+
+              if not q or not c:
+                  return [],None
+
+              start = base or q-timedelta(days=180)
+
+              in_window = lambda f: (
+                  start <= core.day(f['filed']) <= q
+              )
+
+              score = Counter()
+
+              for e in v.get('events',[]):
+
+                  if (
+                      e['kind'] == 'REVERSE_SPLIT'
+                      and e['language'] == 'EXECUTION_LANGUAGE'
+                  ):
+                      score[e['accession']] += (
+                          1
+                          + int(bool(e.get('ratio')))
+                          + int(bool(e.get('date_candidate')))
+                      )
+
+                  if e['kind'] == 'OUTSTANDING_COUNT':
+                      score[e['accession']] += 3
+
+              key = lambda f:(
+                  -score[f['accession']],
+                  v22.priority(f,base is None),
+                  -core.day(f['filed']).toordinal(),
+                  f['accession']
+              )
+
+              repeat = sorted(
+                  (
+                      f for f in old.values()
+                      if in_window(f)
+                      and f.get('status') == 'TEXT_REVIEW_OK'
+                      and score[f['accession']]
+                  ),
+                  key=key
+              )
+
+              fresh = sorted(
+                  (
+                      f for f in pending.values()
+                      if in_window(f)
+                      and f['accession'] not in done
+                  ),
+                  key=key
+              )
+
+              selected = (
+                  repeat[:1]+fresh
+              )[:max_docs]
+
+              if len(selected) < max_docs:
+
+                  ids = {
+                      f['accession']
+                      for f in selected
+                  }
+
+                  selected += [
+                      f for f in repeat+fresh
+                      if f['accession'] not in ids
+                  ][:max_docs-len(selected)]
+
+              exhibit = next(
+                  (
+                      f for f in selected
+                      if str(f['form']).startswith(
+                          ('8-K','6-K')
+                      )
+                  ),
+                  None
+              )
+
+              if exhibit is None:
+
+                  exhibit = next(
+                      (
+                          f for f in repeat+fresh
+                          if str(f['form']).startswith(
+                              ('8-K','6-K')
+                          )
+                      ),
+                      None
+                  )
+
+              return selected,exhibit
+
+          def grouped(events):
+
+              groups = {}
+
+              for e in events:
+
+                  val = (
+                      tuple(e['ratio'])
+                      if e['kind'] == 'REVERSE_SPLIT'
+                      else e['quantity']
+                  )
+
+                  k = (
+                      e['kind'],
+                      e['date'],
+                      val
+                  )
+
+                  g = groups.setdefault(
+                      k,
+                      dict(
+                          kind=e['kind'],
+                          date=e['date'],
+                          value=val,
+                          sources=[]
+                      )
+                  )
+
+                  ident = (
+                      e['accession'],
+                      e.get('url'),
+                      e.get('sha256')
+                  )
+
+                  old = next(
+                      (
+                          i
+                          for i,s in enumerate(g['sources'])
+                          if (
+                              s['accession'],
+                              s.get('url'),
+                              s.get('sha256')
+                          ) == ident
+                      ),
+                      None
+                  )
+
+                  if old is None:
+
+                      g['sources'].append(e)
+
+                  elif (
+                      e['full_document']
+                      and not g['sources'][old]['full_document']
+                  ):
+
+                      g['sources'][old] = e
+
+              for g in groups.values():
+
+                  g['full_document_sources'] = sum(
+                      bool(e['full_document'])
+                      for e in g['sources']
+                  )
+
+                  g['distinct_accessions'] = len({
+                      e['accession']
+                      for e in g['sources']
+                  })
+
+              return sorted(
+                  groups.values(),
+                  key=lambda g:(
+                      g['kind'],
+                      g['date'],
+                      str(g['value'])
+                  )
+              )
+
+          def review(x,docs,index,planned):
+
+              r = x['capital_review']
+              v = x['capital_intelligence']
+              m = x['market']
+
+              q = core.day(m.get('quote_date'))
+              base = core.day(r.get('count_date'))
+
+              events = v.get('events',[]) + [
+                  e for d in docs
+                  for e in d.get('events',[])
+              ]
+
+              associated = []
+
+              for e in v.get('events',[]):
+
+                  if (
+                      e['kind'] in (
+                          'REVERSE_SPLIT',
+                          'OUTSTANDING_COUNT'
+                      )
+                      and e.get('excerpt')
+                  ):
+
+                      associated += evidence(
+                          e['excerpt'],
+                          e,
+                          'V22_EXCERPT',
+                          False
+                      )
+
+              for d in docs:
+
+                  if d['status'] == 'TEXT_REVIEW_OK':
+
+                      associated += d.get(
+                          'associated',
+                          []
+                      )
+
+              groups = grouped(associated)
+
+              for g in groups:
+
+                  g['date_relation'] = (
+                      v22.relation(
+                          core.day(g['date']),
+                          base,
+                          q
+                      )
+                      if q
+                      else 'NO_QUOTE_DATE'
+                  )
+
+              splits = [
+                  g for g in groups
+                  if g['kind'] == 'REVERSE_SPLIT'
+              ]
+
+              counts = [
+                  g for g in groups
+                  if g['kind'] == 'OUTSTANDING_COUNT'
+              ]
+
+              strong = [
+                  g for g in splits
+                  if g['date_relation'] == 'AFTER_COUNT_BEFORE_QUOTE'
+                  and any(
+                      e['full_document']
+                      and core.day(e['filed']) < q
+                      for e in g['sources']
+                  )
+              ]
+
+              execs = [
+                  e for e in events
+                  if e['kind'] == 'REVERSE_SPLIT'
+                  and e['language'] == 'EXECUTION_LANGUAGE'
+              ]
+
+              hints = set(
+                  r.get('capital_event_language',[])
+              )
+
+              for d in v.get('new_documents',[])+docs:
+
+                  hints.update(
+                      d.get('hints',[])
+                  )
+
+              blockers = []
+
+              n = r.get('shares')
+              price = core.positive(m.get('price'))
+
+              if (
+                  not q
+                  or not base
+                  or type(n) is not int
+                  or n <= 0
+                  or not price
+              ):
+
+                  blockers.append(
+                      'MISSING_COUNT_OR_PRICE_BASIS'
+                  )
+
+              if (
+                  len(r.get('listing_pairs',[])) != 1
+                  or hints & {'ADS','CLASS'}
+                  or any(
+                      e['kind'] == 'ADS_BASIS'
+                      for e in events
+                  )
+              ):
+
+                  blockers.append(
+                      'SHARE_CLASS_OR_ADS_BASIS'
+                  )
+
+              if not strong:
+
+                  blockers.append(
+                      'NO_FULL_DOCUMENT_DATED_SPLIT_IN_WINDOW'
+                  )
+
+              if sum(
+                  g['date_relation'] == 'AFTER_COUNT_BEFORE_QUOTE'
+                  for g in splits
+              ) > 1:
+
+                  blockers.append(
+                      'MULTIPLE_SPLIT_GROUPS'
+                  )
+
+              def unresolved(e):
+
+                  if e['date_relation'] in (
+                      'ON_OR_BEFORE_COUNT',
+                      'ON_QUOTE_DAY_OR_LATER'
+                  ):
+                      return False
+
+                  direct = {
+                      (
+                          z['date'],
+                          tuple(z['ratio'])
+                      )
+                      for z in evidence(
+                          e.get('excerpt',''),
+                          e,
+                          'EXCERPT_TEST',
+                          False
+                      )
+                      if z['kind'] == 'REVERSE_SPLIT'
+                  }
+
+                  if (
+                      e.get('date_candidate')
+                      and e.get('ratio')
+                  ):
+
+                      direct.add((
+                          e['date_candidate'],
+                          tuple(e['ratio'])
+                      ))
+
+                  if (
+                      direct
+                      and q
+                      and base
+                      and all(
+                          core.day(d) <= base
+                          or core.day(d) >= q
+                          for d,_ in direct
+                      )
+                  ):
+                      return False
+
+                  return not any(
+                      (
+                          g['date'],
+                          tuple(g['value'])
+                      ) in direct
+                      for g in strong
+                  )
+
+              if any(
+                  unresolved(e)
+                  for e in execs
+              ):
+
+                  blockers.append(
+                      'OTHER_UNRESOLVED_EXECUTION_LANGUAGE'
+                  )
+
+              if any(
+                  e['kind'] == 'ISSUANCE'
+                  and e['date_relation'] not in (
+                      'ON_OR_BEFORE_COUNT',
+                      'ON_QUOTE_DAY_OR_LATER'
+                  )
+                  for e in events
+              ):
+
+                  blockers.append(
+                      'ISSUANCE_BASIS_UNRESOLVED'
+                  )
+
+              if (
+                  'ISSUANCE' in hints
+                  and 'ISSUANCE_BASIS_UNRESOLVED' not in blockers
+              ):
+
+                  blockers.append(
+                      'ISSUANCE_LANGUAGE_NEEDS_REVIEW'
+                  )
+
+              if (
+                  base
+                  and q
+                  and any(
+                      base < core.day(g['date']) < q
+                      and g['full_document_sources']
+                      for g in counts
+                  )
+              ):
+
+                  blockers.append(
+                      'NEWER_TEXT_COUNT_BASIS_REVIEW'
+                  )
+
+              hyp = None
+
+              if not blockers:
+
+                  g = strong[0]
+
+                  adj = Decimal(n)/Decimal(g['value'][1])
+
+                  hyp = dict(
+                      status='SPLIT_ONLY_SCENARIO_NOT_VERIFIED',
+                      date=g['date'],
+                      ratio=list(g['value']),
+                      hypothetical_shares=str(adj),
+                      hypothetical_cap_usd=float(
+                          adj*Decimal(str(price))
+                      )
+                  )
+
+              old_counts = [
+                  e for e in v.get('events',[])
+                  if e['kind'] == 'OUTSTANDING_COUNT'
+              ]
+
+              usable = [
+                  g for g in counts
+                  if q
+                  and core.day(g['date']) < q
+                  and any(
+                      e['full_document']
+                      and core.day(e['filed']) < q
+                      for e in g['sources']
+                  )
+              ]
+
+              newest = max(
+                  (
+                      g['date']
+                      for g in usable
+                  ),
+                  default=None
+              )
+
+              newest_counts = [
+                  g for g in usable
+                  if g['date'] == newest
+              ]
+
+              inline,ist = (
+                  v21.select_inline(
+                      r.get('documents',[])
+                      + v.get('new_documents',[])
+                      + [
+                          d for d in docs
+                          if d['role'] == 'PRIMARY'
+                      ],
+                      q
+                  )
+                  if q
+                  else ([], 'NO_QUOTE_DATE')
+              )
+
+              if newest_counts and len(newest_counts)>1:
+
+                  count_status = 'TEXT_COUNT_CONFLICT_REVIEW'
+
+              elif newest_counts:
+
+                  count_status = 'DATED_TEXT_COUNT_BASIS_REVIEW'
+
+              elif old_counts:
+
+                  count_status = 'PRIOR_COUNT_MENTION_ONLY_REVIEW'
+
+              else:
+
+                  count_status = 'NO_DATED_TEXT_COUNT'
+
+              if (
+                  ist == 'OK'
+                  and newest_counts
+                  and inline[0]['as_of'] == newest
+              ):
+
+                  count_status = (
+                      'TEXT_INLINE_COUNT_AGREEMENT_REVIEW'
+                      if len(newest_counts) == 1
+                      and newest_counts[0]['value'] == inline[0]['shares']
+                      else 'TEXT_INLINE_COUNT_CONFLICT_REVIEW'
+                  )
+
+              if hyp:
+
+                  status = 'SPLIT_SCENARIO_REVIEW'
+
+              elif strong:
+
+                  status = 'DATED_SPLIT_WITH_BASIS_BLOCKERS'
+
+              elif newest_counts:
+
+                  status = 'DATED_COUNT_BASIS_REVIEW'
+
+              elif splits:
+
+                  status = 'SPLIT_DATE_OR_WINDOW_REVIEW'
+
+              elif execs:
+
+                  status = 'EXECUTION_LANGUAGE_UNASSOCIATED'
+
+              else:
+
+                  status = 'CAPITAL_EVIDENCE_REVIEW'
+
+              pending = {
+                  f['accession']
+                  for f in r.get(
+                      'unreviewed_primary_filings',
+                      []
+                  )
+                  if v22.valid_filing(f)
+              }
+
+              prev = {
+                  d['accession']
+                  for d in v.get('new_documents',[])
+                  if d['status'] == 'TEXT_REVIEW_OK'
+              }
+
+              fresh = {
+                  d['accession']
+                  for d in docs
+                  if d['role'] == 'PRIMARY'
+                  and d['status'] == 'TEXT_REVIEW_OK'
+              }
+
+              return dict(
+                  status=status,
+                  groups=groups,
+                  split_groups=len(splits),
+                  dated_split_groups_in_window=len(strong),
+                  prior_execution_mentions=sum(
+                      e['kind'] == 'REVERSE_SPLIT'
+                      and e['language'] == 'EXECUTION_LANGUAGE'
+                      for e in v.get('events',[])
+                  ),
+                  execution_mentions=len(execs),
+                  split_blockers=blockers,
+                  split_scenario=hyp,
+                  prior_count_mentions=len(old_counts),
+                  count_status=count_status,
+                  latest_text_count_groups=newest_counts,
+                  inline_count_status=ist,
+                  inline_count_evidence=inline,
+                  documents=docs,
+                  exhibit_index=index,
+                  planned_primary_documents=len(planned),
+                  new_pending_recovered=len(
+                      (fresh-prev)&pending
+                  ),
+                  pending_primary_after=len(
+                      pending-(prev|fresh)
+                  ),
+                  event_history_verified=False,
+                  final_verified=False
+              )
+
+          def tests():
+
+              v22.tests()
+
+              d = dict(
+                  accession='0000000001-26-000001',
+                  filed='2026-12-21',
+                  form='8-K',
+                  url='https://www.sec.gov/test.htm',
+                  sha256='a'
+              )
+
+              t = (
+                  'On Dec. 15, 2026, the company '
+                  'effected a 1-for-20 reverse stock split.'
+              )
+
+              e = evidence(
+                  t,
+                  d,
+                  'TEST',
+                  True
+              )
+
+              assert len(e) == 1
+              assert e[0]['ratio'] == [1,20]
+              assert e[0]['date'] == '2026-12-15'
+
+              assert not evidence(
+                  'The company will implement a 1-for-20 reverse stock split on December 15, 2026.',
+                  d,
+                  'TEST',
+                  True
+              )
+
+              assert not evidence(
+                  'The company effected a 1-for-20 reverse stock split on December 24, 2026.',
+                  d,
+                  'TEST',
+                  True
+              )
+
+              assert not evidence(
+                  'The company effected a 20-for-1 reverse stock split on December 15, 2026.',
+                  d,
+                  'TEST',
+                  True
+              )
+
+              assert len(grouped(e+e)) == 1
+
+              assert len(
+                  grouped(e+e)[0]['sources']
+              ) == 1
+
+              assert grouped(
+                  e+[
+                      dict(
+                          e[0],
+                          accession='0000000001-26-000002'
+                      )
+                  ]
+              )[0]['distinct_accessions'] == 2
+
+              assert evidence(
+                  'As of December 19, 2026, 123,456 ordinary shares were outstanding.',
+                  d,
+                  'TEST',
+                  True
+              )[0]['quantity'] == 123456
+
+              x = dict(
+                  capital_review=dict(
+                      count_date='2026-12-01',
+                      shares=20_000_000,
+                      listing_pairs=[
+                          ['TEST','NASDAQ']
+                      ]
+                  ),
+                  capital_intelligence=dict(
+                      events=[]
+                  ),
+                  market=dict(
+                      price=2,
+                      quote_date='2026-12-24'
+                  )
+              )
+
+              doc = dict(
+                  d,
+                  status='TEXT_REVIEW_OK',
+                  role='PRIMARY',
+                  associated=e,
+                  events=[],
+                  inline_counts=[]
+              )
+
+              z = review(
+                  x,
+                  [doc],
+                  None,
+                  []
+              )
+
+              assert z['dated_split_groups_in_window'] == 1
+
+              assert z['split_scenario']['hypothetical_cap_usd'] == 2_000_000
+
+              x['capital_review']['capital_event_language'] = [
+                  'ADS'
+              ]
+
+              assert review(
+                  x,
+                  [doc],
+                  None,
+                  []
+              )['split_scenario'] is None
+
+              print(
+                  'CAPITAL EVENT RECONCILIATION SELF TESTS PASSED',
+                  flush=True
+              )
+
+          def gh(*args):
+
+              return subprocess.check_output(
+                  [
+                      'gh',
+                      *args,
+                      '--repo',
+                      os.environ['GITHUB_REPOSITORY']
+                  ],
+                  text=True
+              )
+
+          def main():
+
+              tests()
+
+              assert re.fullmatch(
+                  r'[^\s@]+@[^\s@]+\.[^\s@]+',
+                  core.CONTACT
+              ), 'SEC_CONTACT_EMAIL missing'
+
+              rid = os.environ['RUN_ID'].strip()
+
+              if not rid:
+
+                  runs = json.loads(
+                      gh(
+                          'run','list',
+                          '--workflow',WF,
+                          '--branch','main',
+                          '--status','completed',
+                          '--limit','100',
+                          '--json','databaseId,conclusion'
+                      )
+                  )
+
+                  rid = next(
+                      (
+                          str(z['databaseId'])
+                          for z in runs
+                          if z['conclusion'] == 'success'
+                      ),
+                      ''
+                  )
+
+              assert rid.isdigit()
+
+              gh(
+                  'run',
+                  'download',
+                  rid,
+                  '--name',
+                  PRIOR,
+                  '--dir',
+                  'input'
+              )
+
+              files = list(
+                  Path('input').rglob(
+                      PRIOR+'.json'
+                  )
+              )
+
+              assert len(files) == 1
+
+              raw = files[0].read_bytes()
+              obj = json.loads(raw)
+              s = obj['summary']
+              rows = obj['rows']
+
+              assert s['version'] == v22.VERSION
+              assert s['scanner_memory_modified'] is False
+              assert s['final_verified_matches'] == 0
+
+              assert s['max_short_inclusive'] == core.MAX_SHORT
+              assert s['market_cap_limit_usd'] == core.LIMIT
+
+              assert (
+                  len(rows)
+                  == s['queue_symbols']
+                  == len({
+                      x['source']['symbol']
+                      for x in rows
+                  })
+              )
+
+              assert dict(
+                  Counter(
+                      x['status']
+                      for x in rows
+                  )
+              ) == s['screening_outcomes']
+
+              assert dict(
+                  Counter(
+                      x['status']
+                      for x in obj['low_row_ledger']
+                  )
+              ) == obj['prior_summary_v21']['identity_outcomes_v20']
+
+              for x in rows:
+
+                  a = x['source']
+
+                  assert a['currency'] == 'USD'
+
+                  assert type(a['available']) is int
+
+                  assert (
+                      0 <= a['available'] <= core.MAX_SHORT
+                  )
+
+                  assert a['exchange'] in (
+                      'NASDAQ',
+                      'NYSE',
+                      'NYSE AMERICAN'
+                  )
+
+                  assert re.fullmatch(
+                      r'[A-Z0-9]{1,15}',
+                      a['symbol']
+                  )
+
+              matches = [
+                  x for x in rows
+                  if x['status'] == core.MATCH
+              ]
+
+              assert len(matches) == s['provider_matches']
+
+              assert {
+                  x['source']['symbol']
+                  for x in matches
+              } == set(s['provider_match_symbols'])
+
+              assert sum(
+                  len(
+                      x['capital_intelligence'].get(
+                          'events',
+                          []
+                      )
+                  )
+                  for x in matches
+              ) == s['evidence_candidates']
+
+              md = int(os.environ['MAX_DOCS'])
+              me = int(os.environ['MAX_EXHIBITS'])
+
+              assert 1 <= md <= 5
+              assert 0 <= me <= 2
+
+              matches.sort(
+                  key=lambda x:(
+                      0 if x['capital_review'].get(
+                          'threshold_disagreement'
+                      )
+                      else 1 if x['capital_review'].get(
+                          'estimate'
+                      ) is None
+                      else 2,
+                      x['source']['available'],
+                      x['source']['symbol']
+                  )
+              )
+
+              todo = []
+              data = {}
+              indexes = {}
+
+              for x in matches:
+
+                  sym = x['source']['symbol']
+
+                  selected,ex = plans(
+                      x,
+                      md
+                  )
+
+                  todo.append(
+                      (x,selected,ex)
+                  )
+
+                  data[sym] = []
+                  indexes[sym] = None
+
+              for i in range(md):
+
+                  for x,selected,_ in todo:
+
+                      if (
+                          core.sec_stopped
+                          or core.sec_budget
+                      ):
+                          break
+
+                      if i >= len(selected):
+                          continue
+
+                      a = x['source']
+                      r = x['capital_review']
+                      m = x['market']
+                      f = selected[i]
+
+                      d = read_doc(
+                          core.cik(r['cik']),
+                          f,
+                          f['doc'],
+                          'PRIMARY',
+                          core.day(r.get('count_date')),
+                          core.day(m['quote_date'])
+                      )
+
+                      data[a['symbol']].append(d)
+
+                      print(
+                          'PRIMARY',
+                          a['symbol'],
+                          f['accession'],
+                          d['status'],
+                          flush=True
+                      )
+
+                  if (
+                      core.sec_stopped
+                      or core.sec_budget
+                  ):
+                      break
+
+              if me:
+
+                  for x,_,f in todo:
+
+                      if (
+                          core.sec_stopped
+                          or core.sec_budget
+                      ):
+                          break
+
+                      if not f:
+                          continue
+
+                      a = x['source']
+                      r = x['capital_review']
+                      m = x['market']
+
+                      c = core.cik(r['cik'])
+
+                      ix = exhibit_index(
+                          c,
+                          f
+                      )
+
+                      indexes[a['symbol']] = ix
+
+                      for item in ix['documents'][:me]:
+
+                          if (
+                              core.sec_stopped
+                              or core.sec_budget
+                          ):
+                              break
+
+                          d = read_doc(
+                              c,
+                              f,
+                              item['filename'],
+                              'EXHIBIT',
+                              core.day(r.get('count_date')),
+                              core.day(m['quote_date'])
+                          )
+
+                          d['exhibit_type'] = item['type']
+
+                          data[a['symbol']].append(d)
+
+                          print(
+                              'EXHIBIT',
+                              a['symbol'],
+                              item['filename'],
+                              d['status'],
+                              flush=True
+                          )
+
+              for x,selected,_ in todo:
+
+                  sym = x['source']['symbol']
+
+                  z = review(
+                      x,
+                      data[sym],
+                      indexes[sym],
+                      selected
+                  )
+
+                  x['event_reconciliation'] = z
+
+                  print(
+                      'RECONCILIATION',
+                      sym,
+                      z['status'],
+                      z['split_groups'],
+                      z['count_status'],
+                      flush=True
+                  )
+
+              for x in rows:
+
+                  if x['status'] != core.MATCH:
+
+                      x['event_reconciliation'] = dict(
+                          status='NOT_TARGETED'
+                      )
+
+              rr = [
+                  x['event_reconciliation']
+                  for x in matches
+              ]
+
+              ds = [
+                  d for z in rr
+                  for d in z['documents']
+              ]
+
+              syms = lambda pred:[
+                  x['source']['symbol']
+                  for x in matches
+                  if pred(x['event_reconciliation'])
+              ]
+
+              summary = dict(
+
+                  version=VERSION,
+
+                  scope='FROZEN_V22_CAPITAL_EVENT_RECONCILIATION',
+
+                  prior_run_id=rid,
+
+                  input_sha256=core.sha(raw),
+
+                  v22_workflow_sha256=core.sha(
+                      path.read_bytes()
+                  ),
+
+                  completed_utc=core.now().isoformat(),
+
+                  ibkr_snapshot=s['ibkr_snapshot'],
+
+                  ibkr_sha256=s['ibkr_sha256'],
+
+                  ibkr_snapshot_refreshed=False,
+
+                  ibkr_timezone_verified=False,
+
+                  quote_times_may_differ_from_ibkr_snapshot=True,
+
+                  queue_symbols=len(rows),
+
+                  provider_matches=len(matches),
+
+                  provider_match_symbols=s['provider_match_symbols'],
+
+                  unresolved_market_review=s['unresolved_market_review'],
+
+                  screening_outcomes=s['screening_outcomes'],
+
+                  both_below_limit_estimate=s['both_below_limit_estimate'],
+
+                  both_below_symbols=s['both_below_symbols'],
+
+                  threshold_disagreements=s['threshold_disagreements'],
+
+                  threshold_disagreement_symbols=s['threshold_disagreement_symbols'],
+
+                  prior_evidence_candidates=s['evidence_candidates'],
+
+                  prior_reverse_split_mentions=s['event_kinds'].get(
+                      'REVERSE_SPLIT',
+                      0
+                  ),
+
+                  reconciliation_targets=len(rr),
+
+                  reconciliation_outcomes=dict(
+                      Counter(
+                          z['status']
+                          for z in rr
+                      )
+                  ),
+
+                  prior_split_execution_mentions=sum(
+                      z['prior_execution_mentions']
+                      for z in rr
+                  ),
+
+                  distinct_dated_split_groups=sum(
+                      z['split_groups']
+                      for z in rr
+                  ),
+
+                  dated_split_groups_in_window=sum(
+                      z['dated_split_groups_in_window']
+                      for z in rr
+                  ),
+
+                  associated_split_symbols=syms(
+                      lambda z:z['dated_split_groups_in_window']>0
+                  ),
+
+                  split_scenario_symbols=syms(
+                      lambda z:bool(z['split_scenario'])
+                  ),
+
+                  split_blockers=dict(
+                      Counter(
+                          b for z in rr
+                          for b in z['split_blockers']
+                      )
+                  ),
+
+                  prior_dated_count_mentions=sum(
+                      z['prior_count_mentions']
+                      for z in rr
+                  ),
+
+                  count_outcomes=dict(
+                      Counter(
+                          z['count_status']
+                          for z in rr
+                      )
+                  ),
+
+                  dated_count_candidate_symbols=syms(
+                      lambda z:bool(
+                          z['latest_text_count_groups']
+                      )
+                  ),
+
+                  primary_documents_read=sum(
+                      d['role']=='PRIMARY'
+                      and d['status']=='TEXT_REVIEW_OK'
+                      for d in ds
+                  ),
+
+                  exhibit_indexes_attempted=sum(
+                      z['exhibit_index'] is not None
+                      for z in rr
+                  ),
+
+                  exhibit_documents_read=sum(
+                      d['role']=='EXHIBIT'
+                      and d['status']=='TEXT_REVIEW_OK'
+                      for d in ds
+                  ),
+
+                  additional_pending_primary_recovered=sum(
+                      z['new_pending_recovered']
+                      for z in rr
+                  ),
+
+                  valid_pending_primary_after=sum(
+                      z['pending_primary_after']
+                      for z in rr
+                  ),
+
+                  sec_requests=core.sec_requests,
+
+                  sec_downloaded_bytes=core.sec_bytes,
+
+                  sec_access_stopped=core.sec_stopped,
+
+                  sec_budget_reached=core.sec_budget,
+
+                  max_short_inclusive=core.MAX_SHORT,
+
+                  market_cap_limit_usd=core.LIMIT,
+
+                  complete_market_scan=False,
+
+                  complete_event_history_verified=False,
+
+                  market_cap_independently_verified=False,
+
+                  final_verified_matches=0,
+
+                  scanner_memory_modified=False
+
+              )
+
+              out = Path(
+                  'event-reconciliation-report'
+              )
+
+              out.mkdir(exist_ok=True)
+
+              obj['prior_summary_v22'] = s
+              obj['summary'] = summary
+
+              (out/(STATE+'.json')).write_text(
+                  json.dumps(
+                      obj,
+                      indent=2,
+                      allow_nan=False
+                  ),
+                  encoding='utf-8'
+              )
+
+              (out/'summary.json').write_text(
+                  json.dumps(
+                      summary,
+                      indent=2,
+                      allow_nan=False
+                  ),
+                  encoding='utf-8'
+              )
+
+              with (out/'reconciliation.csv').open(
+                  'w',
+                  newline='',
+                  encoding='utf-8'
+              ) as f:
+
+                  wr = csv.writer(f)
+
+                  wr.writerow([
+                      'Symbol',
+                      'Short available',
+                      'CTB %',
+                      'Provider cap USD',
+                      'SEC estimate USD',
+                      'Status',
+                      'Dated split groups',
+                      'In-window groups',
+                      'Count status',
+                      'Blockers',
+                      'Hypothetical cap USD'
+                  ])
+
+                  for x in matches:
+
+                      a = x['source']
+                      m = x['market']
+                      r = x['capital_review']
+                      z = x['event_reconciliation']
+
+                      wr.writerow([
+                          a['symbol'],
+                          a['available'],
+                          a.get('ctb_pct'),
+                          m.get('market_cap'),
+                          r.get('estimate'),
+                          z['status'],
+                          z['split_groups'],
+                          z['dated_split_groups_in_window'],
+                          z['count_status'],
+                          ';'.join(z['split_blockers']),
+                          (
+                              z['split_scenario'] or {}
+                          ).get('hypothetical_cap_usd')
+                      ])
+
+              with (out/'associated-evidence.csv').open(
+                  'w',
+                  newline='',
+                  encoding='utf-8'
+              ) as f:
+
+                  wr = csv.writer(f)
+
+                  wr.writerow([
+                      'Symbol',
+                      'Kind',
+                      'Date',
+                      'Value',
+                      'Date relation',
+                      'Full document',
+                      'Accession',
+                      'URL',
+                      'SHA256',
+                      'Excerpt'
+                  ])
+
+                  for x in matches:
+
+                      for g in x['event_reconciliation']['groups']:
+
+                          for e in g['sources']:
+
+                              wr.writerow([
+                                  x['source']['symbol'],
+                                  g['kind'],
+                                  g['date'],
+                                  g['value'],
+                                  g['date_relation'],
+                                  e['full_document'],
+                                  e['accession'],
+                                  e.get('url'),
+                                  e.get('sha256'),
+                                  e['excerpt']
+                              ])
+
+              with open(
+                  os.environ['GITHUB_STEP_SUMMARY'],
+                  'a',
+                  encoding='utf-8'
+              ) as f:
+
+                  f.write(
+                      '## Capital event reconciliation — frozen snapshot, evidence only\n\n'
+                  )
+
+                  f.write(
+                      'No scenario changes the existing market cap or constitutes final verification.\n\n'
+                  )
+
+                  f.write(
+                      '```json\n'
+                      + json.dumps(
+                          summary,
+                          indent=2,
+                          allow_nan=False
+                      )
+                      + '\n```\n'
+                  )
+
+              print(
+                  json.dumps(
+                      summary,
+                      indent=2,
+                      allow_nan=False
+                  ),
+                  flush=True
+              )
+
+              print(
+                  'READ-ONLY CAPITAL EVENT RECONCILIATION REPORT COMPLETE',
+                  flush=True
+              )
+
+          if __name__ == '__main__':
+              main()
+          PY
+
+      - name: Save capital event reconciliation report
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-event-reconciliation-v221023
+          path: event-reconciliation-report/
+          if-no-files-found: error
