@@ -1,0 +1,560 @@
+name: Abu Hisham V2.2.10.24 Market Cap Reconciliation Engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      checkpoint_run_id:
+        description: "V2.2.10.23 run ID (required)"
+        type: string
+        default: "51844331728"
+      maximum_primary_documents:
+        description: "Maximum additional primary documents per symbol (0-3)"
+        type: string
+        default: "2"
+      maximum_total_documents:
+        description: "Maximum additional primary documents total (0-100)"
+        type: string
+        default: "60"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-market-cap-reconciliation-v221024
+  cancel-in-progress: false
+
+jobs:
+  market-cap-reconciliation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+      RUN_ID: ${{ inputs.checkpoint_run_id }}
+      MAX_DOCS: ${{ inputs.maximum_primary_documents }}
+      MAX_TOTAL: ${{ inputs.maximum_total_documents }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install yfinance==1.9.0 pandas-market-calendars lxml==6.1.1 PyYAML==6.0.3
+
+      - name: Reconcile dated shares and market cap
+        run: |
+          python3 - <<'PY'
+          import csv, json, os, re, subprocess, types
+          from collections import Counter
+          from decimal import Decimal, InvalidOperation, localcontext
+          from pathlib import Path
+          import yaml
+
+          VERSION = 'MARKET-SHORT-MARKET-CAP-RECONCILIATION-V2.2.10.24'
+          PRIOR = 'capital-event-reconciliation-v221023'
+          STATE = 'market-cap-reconciliation-v221024'
+          path = Path('.github/workflows/market-short-capital-event-reconciliation-v221023.yml')
+          w = yaml.safe_load(path.read_text())
+          script = next(s['run'] for s in w['jobs']['capital-event-reconciliation']['steps']
+                        if s.get('name') == 'Reconcile capital events and filing exhibits')
+          assert script.startswith("python3 - <<'PY'\n") and script.rstrip().endswith('\nPY')
+          v23 = types.ModuleType('v23')
+          exec(compile(script.split('\n',1)[1].rsplit('\nPY',1)[0],str(path),'exec'),v23.__dict__)
+          assert v23.VERSION == 'MARKET-SHORT-CAPITAL-EVENT-RECONCILIATION-V2.2.10.23'
+          core,v21,v22 = v23.core,v23.v21,v23.v22
+          assert core.LIMIT == 5_000_000 and core.MAX_SHORT == 10_000
+
+          NUM = r'(?P<n>(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+))(?![0-9]|[,.][0-9])'
+          DATE = rf'(?P<d>{v23.DATE})(?!\d)'
+          STOCK = r'(?:shares of (?:its |our |the )?common stock|ordinary shares|common shares)'
+          OUT = r'(?:(?:were|are|was|is)\s+)?(?:issued and\s+)?outstanding'
+          TEXT_PATTERNS = [
+              rf'\bas of\s+{DATE},?\s+(?:(?:there (?:were|are)|(?:the company|we|the registrant) had)\s+)?{NUM}\s+{STOCK}\s+{OUT}\b',
+              rf'\b{NUM}\s+{STOCK}\s+{OUT}\s+as of\s+{DATE}',
+              rf'\b(?:the )?number of {STOCK}\s+outstanding\s+as of\s+{DATE}\s+(?:was|is)\s+{NUM}(?!\s*(?:million|billion|thousand|hundred))(?=\s|[.;]|$)'
+          ]
+          BLOCK = r'\b(?:will|would|may|might|could|not|approximately|about|assuming|proposed|expected|authorized|weighted.average|fully diluted|public float|American depositary|ADSs?|ADRs?|class [a-z])\b'
+
+          def dec(v):
+              try:
+                  n=Decimal(str(v))
+                  return n if n.is_finite() and 0<n<=Decimal('1e20') else None
+              except (InvalidOperation,ValueError,TypeError):
+                  return None
+
+          def valid_sha(s):
+              return bool(re.fullmatch(r'[0-9a-f]{64}',str(s)))
+
+          def doc_ok(d,c):
+              if not v22.valid_filing(d) or not valid_sha(d.get('sha256')):
+                  return False
+              return (d.get('status')=='TEXT_REVIEW_OK'
+                      and d.get('url')==v23.archive(c,d)+d['doc'])
+
+          def historical_docs(x):
+              return (x['capital_review'].get('documents',[])
+                      +x['capital_intelligence'].get('new_documents',[])
+                      +x['event_reconciliation'].get('documents',[]))
+
+          def text_counts(txt,d):
+              out=[]
+              # Do not merge a date and a share count across different clauses.
+              for p in TEXT_PATTERNS:
+                  for m in re.finditer(p,txt,re.I):
+                      left=max(0,m.start()-160)
+                      right=min(len(txt),m.end()+100)
+                      context=txt[left:right]
+                      if re.search(BLOCK,context,re.I): continue
+                      day=v23.parsed_date(m['d'])
+                      n=int(m['n'].replace(',',''))
+                      if day and 0<n<=10**16:
+                          out.append(dict(shares=n,as_of=str(day),excerpt=context))
+              return out
+
+          def read_primary(c,f):
+              d=dict(f,role='PRIMARY',url=v23.archive(c,f)+f['doc'],
+                     inline_counts=[],text_counts=[],hints=[])
+              raw,st=core.fetch(d['url'],8_000_000)
+              d['status']=st
+              if raw is None: return d
+              d['sha256']=core.sha(raw)
+              try:
+                  root=core.html.fromstring(raw,parser=core.html.HTMLParser(no_network=True))
+                  d['inline_counts']=v21.inline_counts(root,c)
+                  for e in root.xpath('//script|//style'):
+                      if e.getparent() is not None: e.drop_tree()
+                  txt=' '.join(' '.join(root.itertext()).split())
+                  d['status']='TEXT_REVIEW_OK' if txt else 'EMPTY_TEXT_REVIEW'
+                  d['text_counts']=text_counts(txt,d)
+                  d['hints']=[k for k,p in core.PATTERNS.items() if re.search(p,txt,re.I)]
+              except (ValueError,ArithmeticError,core.html.etree.LxmlError):
+                  d['status']='TEXT_PARSE_REVIEW'
+              return d
+
+          def reconcile(x,new):
+              a,m,r,z=x['source'],x['market'],x['capital_review'],x['event_reconciliation']
+              q=core.day(m.get('quote_date'))
+              c=core.cik(r.get('cik'))
+              price,cap=dec(m.get('price')),dec(m.get('market_cap'))
+              docs=historical_docs(x)+new
+              primary=[d for d in docs if c and d.get('role','PRIMARY')=='PRIMARY' and doc_ok(d,c)]
+              evidence=[]
+
+              def add(n,as_of,source,d,url,sha,excerpt=None):
+                  day,filed=core.day(as_of),core.day(d.get('filed'))
+                  acc=d.get('accession')
+                  if (not q or not day or not filed or not day<=filed<q
+                      or type(n) is not int or not 0<n<=10**16
+                      or not re.fullmatch(core.ACC,str(acc)) or not valid_sha(sha)):
+                      return
+                  e=dict(shares=n,as_of=str(day),source=source,filed=str(filed),
+                         accession=acc,form=d.get('form'),url=url,sha256=sha)
+                  if excerpt: e['excerpt']=excerpt
+                  key=lambda v:(v['source'],v['as_of'],v['shares'],v['accession'],v['url'],v['sha256'])
+                  if not any(key(v)==key(e) for v in evidence): evidence.append(e)
+
+              facts_url=f'https://data.sec.gov/api/xbrl/companyfacts/CIK{c}.json'
+              if c and r.get('facts_status')=='OK' and r.get('facts_url')==facts_url:
+                  for f in r.get('companyfacts_count_evidence',[]):
+                      add(f.get('shares'),f.get('as_of'),'SEC_COMPANYFACTS',f,facts_url,r.get('facts_sha256'))
+
+              for d in primary:
+                  for f in d.get('inline_counts',[]):
+                      add(f.get('shares'),f.get('as_of'),'PRIMARY_INLINE_XBRL',d,d['url'],d['sha256'])
+                  for f in d.get('text_counts',[]):
+                      add(f.get('shares'),f.get('as_of'),'PRIMARY_TEXT_CANDIDATE',d,d['url'],d['sha256'],f.get('excerpt'))
+
+              # V23 excerpts alone are not full-document evidence.
+              # Only join to a validated saved primary.
+              by_ref={(d['accession'],d['url'],d['sha256']):d for d in primary}
+              for g in z.get('groups',[]):
+                  if g.get('kind')!='OUTSTANDING_COUNT': continue
+                  for e in g.get('sources',[]):
+                      d=by_ref.get((e.get('accession'),e.get('url'),e.get('sha256')))
+                      if d and e.get('full_document') is True:
+                          add(g.get('value'),g.get('date'),'PRIMARY_TEXT_CANDIDATE',d,d['url'],d['sha256'],e.get('excerpt'))
+
+              latest=max((e['as_of'] for e in evidence),default=None)
+              chosen=[e for e in evidence if e['as_of']==latest]
+              values={e['shares'] for e in chosen}
+              n=next(iter(values)) if len(values)==1 else None
+              sources=sorted({e['source'] for e in chosen})
+              structured=bool(set(sources)&{'SEC_COMPANYFACTS','PRIMARY_INLINE_XBRL'})
+
+              hints=set(r.get('capital_event_language',[]))
+              for d in docs:
+                  if d.get('status')=='TEXT_REVIEW_OK': hints.update(d.get('hints',[]))
+
+              # Broad historic class/ADS language is a blocker for automatic
+              # equivalence, not proof of multiple share classes.
+              pairs=r.get('listing_pairs',[])
+              basis=(bool(c) and pairs==[[a['symbol'],a['exchange']]]
+                     and not hints&{'ADS','CLASS'})
+
+              quote_ok=(q and price and cap and m.get('identity_match') is True
+                        and m.get('quote_fresh') is True and m.get('currency')=='USD'
+                        and m.get('quote_type')=='EQUITY' and m.get('exchange')==a['exchange'])
+
+              pending=r.get('unreviewed_primary_filings',[])
+              done={d['accession'] for d in primary}
+              unresolved=[f for f in pending if isinstance(f,dict) and f.get('accession') not in done]
+              base=core.day(latest)
+              after=[f for f in unresolved if not base or not core.day(f.get('filed')) or core.day(f['filed'])>=base]
+              same_day=[f for f in pending+docs if q and core.day(f.get('filed'))==q]
+
+              blockers=['FROZEN_IBKR_SNAPSHOT','EVENT_HISTORY_NOT_VERIFIED']
+
+              if not basis:
+                  blockers.append('SHARE_CLASS_OR_ADS_BASIS')
+              if not quote_ok:
+                  blockers.append('QUOTE_BASIS')
+              if not chosen:
+                  blockers.append('NO_DATED_COUNT')
+              elif n is None:
+                  blockers.append('LATEST_COUNT_CONFLICT')
+              elif not structured:
+                  blockers.append('TEXT_COUNT_ONLY')
+
+              if after:
+                  blockers.append('UNREVIEWED_PRIMARY_FILINGS')
+              if same_day:
+                  blockers.append('QUOTE_DAY_FILING_TIMING')
+              if not r.get('index_window_covered'):
+                  blockers.append('SEC_INDEX_COVERAGE')
+              if hints&{'SPLIT','ISSUANCE'}:
+                  blockers.append('CAPITAL_EVENT_LANGUAGE')
+              if not {'SEC_COMPANYFACTS','PRIMARY_INLINE_XBRL'}<=set(sources):
+                  blockers.append('STRUCTURED_COUNT_CROSSCHECK_MISSING')
+
+              age=(q-base).days if q and base else None
+              if age is not None and age>90:
+                  blockers.append('COUNT_OLDER_THAN_90_DAYS')
+
+              with localcontext() as ctx:
+                  ctx.prec=60
+                  raw=n*price if n is not None and price else None
+
+              est=raw if raw is not None and basis and quote_ok and structured else None
+              below=(est<core.LIMIT) if est is not None else None
+              disagree=(below!=(cap<core.LIMIT)) if below is not None else None
+
+              if not quote_ok:
+                  status='PRICE_BASIS_REVIEW'
+              elif not chosen:
+                  status='NO_DATED_COUNT_REVIEW'
+              elif n is None:
+                  status='LATEST_COUNT_CONFLICT_REVIEW'
+              elif not basis:
+                  status='SHARE_CLASS_OR_ADS_REVIEW'
+              elif not structured:
+                  status='DATED_TEXT_COUNT_ONLY_REVIEW'
+              elif disagree:
+                  status='DATED_ESTIMATE_THRESHOLD_CONFLICT_REVIEW'
+              elif below:
+                  status='DATED_ESTIMATE_BELOW_LIMIT_AGREEMENT_REVIEW'
+              else:
+                  status='DATED_ESTIMATE_AT_OR_ABOVE_LIMIT_REVIEW'
+
+              return dict(status=status,count_date=latest,shares=n,count_age_days=age,
+                          count_sources=sources,selected_evidence=chosen,all_count_evidence=evidence,
+                          raw_count_times_price=str(raw) if raw is not None else None,
+                          comparable_dated_estimate_usd=str(est) if est is not None else None,
+                          below_limit_estimate=below,threshold_disagreement=disagree,
+                          pending_primary_after=len(unresolved),pending_since_count=len(after),
+                          blockers=blockers,new_documents=new,final_verified=False)
+
+          def plan(x,limit):
+              r=x['capital_review']
+              q=core.day(x['market'].get('quote_date'))
+              c=core.cik(r.get('cik'))
+              if not q or not c or not limit: return []
+
+              docs=historical_docs(x)
+              known={d['accession'] for d in docs if d.get('role','PRIMARY')=='PRIMARY' and doc_ok(d,c)}
+
+              z=reconcile(x,[])
+              latest=core.day(z['count_date'])
+              hard=(z['comparable_dated_estimate_usd'] is None or z['threshold_disagreement'])
+              if not hard: return []
+
+              pool={f['accession']:f for f in r.get('unreviewed_primary_filings',[])
+                    if v22.valid_filing(f) and core.day(f['filed'])<q and f['accession'] not in known
+                    and (not latest or core.day(f['filed'])>=latest)}
+
+              key=lambda f:(0 if f['form'] in core.PERIODIC else 1,
+                            -core.day(f['filed']).toordinal(),f['accession'])
+
+              # First use new filings; for a missing count also
+              # re-read a known periodic filing once.
+              fresh=sorted(pool.values(),key=key)
+              if z['shares'] is None or not z['count_sources']:
+                  old={d['accession']:d for d in docs if d.get('role','PRIMARY')=='PRIMARY'
+                       and doc_ok(d,c) and d['form'] in core.PERIODIC and core.day(d['filed'])<q}
+                  fresh=sorted(old.values(),key=key)[:1]+fresh
+
+              return fresh[:limit]
+
+          def tests():
+              v23.tests()
+
+              d=dict(accession='0000000001-26-000001',filed='2026-12-21',form='10-Q',
+                     doc='sample.htm',status='TEXT_REVIEW_OK',sha256='a'*64,
+                     url='https://www.sec.gov/Archives/edgar/data/1/000000000126000001/sample.htm')
+
+              assert text_counts('As of December 19, 2026, there were 123,456 ordinary shares outstanding.',d)[0]['shares']==123456
+
+              assert not text_counts('As of December 19, 2026, there were approximately 123,456 ordinary shares outstanding.',d)
+
+              x=dict(source=dict(symbol='TEST',exchange='NASDAQ'),
+                     market=dict(price=2,market_cap=4_000_000,quote_date='2026-12-24',
+                                 identity_match=True,quote_fresh=True,currency='USD',quote_type='EQUITY',exchange='NASDAQ'),
+                     capital_review=dict(cik='0000000001',listing_pairs=[['TEST','NASDAQ']],documents=[]),
+                     capital_intelligence={},event_reconciliation={})
+
+              f=dict(shares=2_500_000,as_of='2026-12-19')
+              d['inline_counts']=[f]
+
+              # Exactly $5m is excluded.
+              assert reconcile(x,[d])['threshold_disagreement'] is True
+
+              d['inline_counts']=[dict(f,shares=2_000_000)]
+              assert reconcile(x,[d])['below_limit_estimate'] is True
+              assert reconcile(x,[d])['final_verified'] is False
+
+              d['inline_counts'].append(f)
+              assert reconcile(x,[d])['status']=='LATEST_COUNT_CONFLICT_REVIEW'
+
+              d['inline_counts']=[f]
+              x['capital_review']['capital_event_language']=['ADS']
+              assert reconcile(x,[d])['comparable_dated_estimate_usd'] is None
+
+              print('MARKET CAP RECONCILIATION SELF TESTS PASSED',flush=True)
+
+          def main():
+              tests()
+
+              assert re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',core.CONTACT),'SEC_CONTACT_EMAIL missing'
+
+              rid=os.environ['RUN_ID'].strip()
+              assert rid.isdigit(),'V23 checkpoint run ID required'
+
+              subprocess.run(['gh','run','download',rid,'--name',PRIOR,'--dir','input',
+                              '--repo',os.environ['GITHUB_REPOSITORY']],check=True)
+
+              files=list(Path('input').rglob(PRIOR+'.json'))
+              assert len(files)==1
+
+              raw=files[0].read_bytes()
+              obj=json.loads(raw)
+              s,rows=obj['summary'],obj['rows']
+
+              assert s['version']==v23.VERSION
+              assert s['scanner_memory_modified'] is False and s['final_verified_matches']==0
+              assert s['max_short_inclusive']==core.MAX_SHORT and s['market_cap_limit_usd']==core.LIMIT
+              assert len(rows)==s['queue_symbols']==len({x['source']['symbol'] for x in rows})
+              assert dict(Counter(x['status'] for x in rows))==s['screening_outcomes']
+              assert dict(Counter(x['status'] for x in obj['low_row_ledger']))==obj['prior_summary_v21']['identity_outcomes_v20']
+
+              for x in rows:
+                  a=x['source']
+                  assert a['currency']=='USD' and type(a['available']) is int and 0<=a['available']<=core.MAX_SHORT
+                  assert a['exchange'] in ('NASDAQ','NYSE','NYSE AMERICAN') and re.fullmatch(r'[A-Z0-9]{1,15}',a['symbol'])
+
+              matches=[x for x in rows if x['status']==core.MATCH]
+
+              assert len(matches)==s['provider_matches']
+              assert {x['source']['symbol'] for x in matches}==set(s['provider_match_symbols'])
+
+              md=int(os.environ['MAX_DOCS'])
+              budget=int(os.environ['MAX_TOTAL'])
+
+              assert 0<=md<=3 and 0<=budget<=100
+
+              matches.sort(key=lambda x:(0 if x['capital_review'].get('estimate') is None else
+                                         1 if x['capital_review'].get('threshold_disagreement') else 2,
+                                         x['source']['available'],x['source']['symbol']))
+
+              tasks=[(x,plan(x,md),[]) for x in matches]
+              attempted=0
+
+              for i in range(md):
+                  for x,planned,new in tasks:
+                      if attempted>=budget or core.sec_stopped or core.sec_budget:
+                          break
+                      if i>=len(planned):
+                          continue
+
+                      c=core.cik(x['capital_review'].get('cik'))
+                      d=read_primary(c,planned[i])
+                      new.append(d)
+                      attempted+=1
+
+                      print('PRIMARY',x['source']['symbol'],d['accession'],d['status'],flush=True)
+
+              for x,planned,new in tasks:
+                  z=reconcile(x,new)
+                  x['market_cap_reconciliation']=z
+
+                  print('CAP RECONCILIATION',x['source']['symbol'],z['status'],
+                        z['comparable_dated_estimate_usd'],flush=True)
+
+              for x in rows:
+                  if x['status']!=core.MATCH:
+                      x['market_cap_reconciliation']=dict(status='NOT_TARGETED',final_verified=False)
+
+              zs=[x['market_cap_reconciliation'] for x in matches]
+
+              syms=lambda fn:[x['source']['symbol'] for x in matches if fn(x['market_cap_reconciliation'])]
+
+              summary=dict(
+                  version=VERSION,
+                  scope='FROZEN_V23_DATED_COUNT_RECONCILIATION',
+                  prior_run_id=rid,
+                  input_sha256=core.sha(raw),
+                  v23_workflow_sha256=core.sha(path.read_bytes()),
+                  completed_utc=core.now().isoformat(),
+
+                  ibkr_snapshot=s['ibkr_snapshot'],
+                  ibkr_sha256=s['ibkr_sha256'],
+                  ibkr_snapshot_refreshed=False,
+                  ibkr_timezone_verified=False,
+                  quote_times_may_differ_from_ibkr_snapshot=True,
+
+                  queue_symbols=len(rows),
+                  provider_matches=len(matches),
+                  provider_match_symbols=s['provider_match_symbols'],
+                  unresolved_market_review=s['unresolved_market_review'],
+                  screening_outcomes=s['screening_outcomes'],
+
+                  prior_both_below_limit_estimate=s['both_below_limit_estimate'],
+                  prior_threshold_disagreements=s['threshold_disagreements'],
+
+                  reconciliation_outcomes=dict(Counter(z['status'] for z in zs)),
+
+                  comparable_dated_estimates=sum(z['comparable_dated_estimate_usd'] is not None for z in zs),
+
+                  below_limit_agreement_symbols=syms(
+                      lambda z:z['below_limit_estimate'] is True and z['threshold_disagreement'] is False
+                  ),
+
+                  threshold_conflict_symbols=syms(
+                      lambda z:z['threshold_disagreement'] is True
+                  ),
+
+                  text_only_symbols=syms(
+                      lambda z:z['status']=='DATED_TEXT_COUNT_ONLY_REVIEW'
+                  ),
+
+                  latest_count_conflict_symbols=syms(
+                      lambda z:z['status']=='LATEST_COUNT_CONFLICT_REVIEW'
+                  ),
+
+                  pending_primary_after=sum(z['pending_primary_after'] for z in zs),
+
+                  blockers=dict(Counter(b for z in zs for b in z['blockers'])),
+
+                  additional_documents_attempted=attempted,
+
+                  additional_documents_read=sum(
+                      d['status']=='TEXT_REVIEW_OK'
+                      for _,_,ds in tasks for d in ds
+                  ),
+
+                  sec_requests=core.sec_requests,
+                  sec_downloaded_bytes=core.sec_bytes,
+                  sec_access_stopped=core.sec_stopped,
+                  sec_budget_reached=core.sec_budget,
+
+                  max_short_inclusive=core.MAX_SHORT,
+                  market_cap_limit_usd=core.LIMIT,
+                  market_cap_limit_exclusive=True,
+
+                  complete_market_scan=False,
+                  complete_event_history_verified=False,
+                  market_cap_independently_verified=False,
+                  final_verified_matches=0,
+                  scanner_memory_modified=False
+              )
+
+              out=Path('market-cap-reconciliation-report')
+              out.mkdir(exist_ok=True)
+
+              obj['prior_summary_v23']=s
+              obj['summary']=summary
+
+              for name,value in [(STATE+'.json',obj),('summary.json',summary)]:
+                  (out/name).write_text(
+                      json.dumps(value,indent=2,allow_nan=False),
+                      encoding='utf-8'
+                  )
+
+              with (out/'market-cap-review.csv').open(
+                  'w',newline='',encoding='utf-8'
+              ) as f:
+
+                  wr=csv.writer(f)
+
+                  wr.writerow([
+                      'Symbol',
+                      'Short available',
+                      'CTB %',
+                      'Price USD',
+                      'Provider cap USD',
+                      'Dated SEC estimate USD',
+                      'Count date',
+                      'Shares',
+                      'Sources',
+                      'Status',
+                      'Pending',
+                      'Blockers'
+                  ])
+
+                  for x in matches:
+                      a,m,z=x['source'],x['market'],x['market_cap_reconciliation']
+
+                      wr.writerow([
+                          a['symbol'],
+                          a['available'],
+                          a.get('ctb_pct'),
+                          m.get('price'),
+                          m.get('market_cap'),
+                          z['comparable_dated_estimate_usd'],
+                          z['count_date'],
+                          z['shares'],
+                          ';'.join(z['count_sources']),
+                          z['status'],
+                          z['pending_primary_after'],
+                          ';'.join(z['blockers'])
+                      ])
+
+              report=json.dumps(summary,indent=2,allow_nan=False)
+
+              with open(
+                  os.environ['GITHUB_STEP_SUMMARY'],
+                  'a',
+                  encoding='utf-8'
+              ) as f:
+                  f.write('## Dated market cap reconciliation - frozen snapshot, not verified\n\n```json\n'+report+'\n```\n')
+
+              print(report,flush=True)
+
+              print(
+                  'READ-ONLY MARKET CAP RECONCILIATION REPORT COMPLETE',
+                  flush=True
+              )
+
+          if __name__=='__main__':
+              main()
+          PY
+
+      - name: Save market cap reconciliation report
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-cap-reconciliation-v221024
+          path: market-cap-reconciliation-report/
+          if-no-files-found: error
