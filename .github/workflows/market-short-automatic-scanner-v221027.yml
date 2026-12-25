@@ -1,5 +1,5 @@
 
-name: Abu Hisham V2.2.10.27 Automatic Smart Scanner
+name: Abu Hisham V2.2.10.27.1 Automatic Smart Scanner
 
 on:
   workflow_dispatch:
@@ -29,6 +29,7 @@ jobs:
   automatic-scanner:
     runs-on: ubuntu-latest
     timeout-minutes: 55
+
     env:
       GH_TOKEN: ${{ github.token }}
       SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
@@ -36,6 +37,7 @@ jobs:
       MAX_DOCS: ${{ inputs.maximum_documents }}
       EVENT: ${{ github.event_name }}
       CRON: ${{ github.event.schedule }}
+
     steps:
       - uses: actions/checkout@v5
         with:
@@ -81,7 +83,9 @@ jobs:
 
           v26 = load('v26',source(W26,'operational-scanner',
                      'Resume capital evidence and build operational report'))
+
           v25,core,v24 = v26.v25,v26.core,v26.v24
+
           assert v26.VERSION == 'MARKET-SHORT-OPERATIONAL-SCANNER-V2.2.10.26'
           assert core.MAX_SHORT == 10000 and core.LIMIT == 5000000
 
@@ -90,16 +94,19 @@ jobs:
 
           def latest():
               candidates = []
+
               for wf,names in [(W25,[A25]),(W26,[A26]),(W27,[A25,A26])]:
                   runs = json.loads(gh('run','list','--repo',REPO,
                       '--workflow',wf,'--branch','main','--status','success',
                       '--limit','15','--json','databaseId,createdAt,conclusion'))
+
                   for run in runs:
                       if run['conclusion']=='success':
                           candidates.append((run['createdAt'],int(run['databaseId']),wf,names))
 
               for _,rid,wf,names in sorted(candidates,reverse=True):
                   z = json.loads(gh('api',f'repos/{REPO}/actions/runs/{rid}/artifacts?per_page=100'))
+
                   good = [a['name'] for a in z['artifacts']
                           if a['name'] in names and a['expired'] is False]
 
@@ -107,6 +114,7 @@ jobs:
                       continue
 
                   assert len(good)==1,'Ambiguous checkpoint artifacts'
+
                   return str(rid),good[0]
 
               return None,None
@@ -128,15 +136,22 @@ jobs:
               s,rows=obj['summary'],obj['rows']
 
               assert s['version']==(v25.VERSION if artifact==A25 else v26.VERSION)
-              assert s['final_verified_matches']==0 and s['scanner_memory_modified'] is False
-              assert s['max_short_inclusive']==10000 and s['market_cap_limit_usd']==5000000
+
+              assert s['final_verified_matches']==0
+              assert s['scanner_memory_modified'] is False
+              assert s['max_short_inclusive']==10000
+              assert s['market_cap_limit_usd']==5000000
               assert s['market_cap_limit_exclusive'] is True
+
               assert len(rows)==s['queue_symbols']==len({x['source']['symbol'] for x in rows})
+
               assert dict(Counter(x['status'] for x in rows))==s['screening_outcomes']
 
               for x in rows:
                   a=x['source']
-                  assert a['currency']=='USD' and v25.low_short(a['available'])
+
+                  assert a['currency']=='USD'
+                  assert v25.low_short(a['available'])
                   assert a['exchange'] in ('NASDAQ','NYSE','NYSE AMERICAN')
 
               if artifact==A26:
@@ -172,6 +187,7 @@ jobs:
               reused=set()
 
               for d in v26.history(old):
+
                   if (d.get('role','PRIMARY')!='PRIMARY' or not v24.doc_ok(d,c)
                       or ident(d) not in allowed or core.day(d['filed'])>=q
                       or d['accession'] in seen):
@@ -182,215 +198,616 @@ jobs:
                        'evidence_excerpts') if k in d}
 
                   keep.update(role='PRIMARY',origin='V27_REUSED_PRIMARY')
+
                   docs.append(keep)
                   seen.add(d['accession'])
                   reused.add(d['accession'])
 
               r['documents']=docs
-              r['unreviewed_primary_filings']=[f for f in pending if f['accession'] not in reused]
+
+              r['unreviewed_primary_filings']=[
+                  f for f in pending
+                  if f['accession'] not in reused
+              ]
 
               if 'later_event_filings_unreviewed' in r:
-                  r['later_event_filings_unreviewed']=len(r['unreviewed_primary_filings'])
+                  r['later_event_filings_unreviewed']=len(
+                      r['unreviewed_primary_filings']
+                  )
 
               r['reused_primary_count']=len(reused)
+
               return len(reused)
 
-          def replace_one(s,old,new):
-              assert s.count(old)==1,'Prior engine structure changed'
-              return s.replace(old,new,1)
+          def refresh_code(code):
+              import ast
+
+              tree = ast.parse(code)
+
+              mains = [
+                  n for n in tree.body
+                  if isinstance(n, ast.FunctionDef) and n.name == 'main'
+              ]
+
+              if len(mains) != 1:
+                  raise RuntimeError('V25 main function not unique')
+
+              main = mains[0]
+
+              def is_download(n):
+                  return (
+                      isinstance(n, ast.Expr)
+                      and isinstance(n.value, ast.Call)
+                      and ast.unparse(n.value.func) == 'subprocess.run'
+                      and bool(n.value.args)
+                      and isinstance(n.value.args[0], (ast.List, ast.Tuple))
+                      and [ast.unparse(v) for v in n.value.args[0].elts[:4]]
+                      == ["'gh'", "'run'", "'download'", 'rid']
+                  )
+
+              def assigns(n, name):
+                  return (
+                      isinstance(n, ast.Assign)
+                      and len(n.targets) == 1
+                      and isinstance(n.targets[0], ast.Name)
+                      and n.targets[0].id == name
+                  )
+
+              def unique(items, description):
+                  if len(items) != 1:
+                      raise RuntimeError(
+                          f'V25 structure review: {description}; found {len(items)}'
+                      )
+                  return items[0]
+
+              lo = unique(
+                  [i for i,n in enumerate(main.body) if is_download(n)],
+                  'checkpoint download'
+              )
+
+              hi = unique(
+                  [i for i,n in enumerate(main.body) if assigns(n,'old')],
+                  'prior identity table'
+              )
+
+              block = main.body[lo+1:hi]
+
+              if lo >= hi or not all(
+                  any(assigns(n,k) for n in block)
+                  for k in ('files','prior_raw','prior','ps')
+              ) or any(
+                  not isinstance(n,(ast.Assign,ast.Assert))
+                  for n in block
+              ):
+                  raise RuntimeError('V25 checkpoint block structure changed')
+
+              # Prior checkpoint has already been downloaded
+              # and validated by V27.
+
+              main.body[lo:hi] = ast.parse(
+                  "prior_raw, prior = auto_reference\n"
+                  "ps = prior['summary']"
+              ).body
+
+              def signature(n):
+                  return ast.dump(n, include_attributes=False)
+
+              def expr(s):
+                  return ast.parse(s, mode='eval').body
+
+              rid_check = unique(
+                  [n for n in main.body
+                   if isinstance(n,ast.Assert)
+                   and signature(n.test)==signature(expr('rid.isdigit()'))],
+                  'run ID guard'
+              )
+
+              rid_check.test = expr('not rid or rid.isdigit()')
+
+              # Match Python structure instead of whitespace,
+              # line breaks or quotation formatting.
+
+              deep = signature(
+                  ast.parse(
+                      "x['capital_review'] = json.loads("
+                      "json.dumps(v21.deep(x,candidates,3),allow_nan=False))"
+                  ).body[0]
+              )
+
+              locations = [
+                  (n,i) for n in ast.walk(main)
+                  if isinstance(n,ast.For)
+                  for i,s in enumerate(n.body)
+                  if signature(s)==deep
+              ]
+
+              loop,i = unique(
+                  locations,
+                  'capital review assignment'
+              )
+
+              loop.body[i+1:i+1] = ast.parse(
+                  "reuse_primary(x,old.get(identity_key(x['source'])))"
+              ).body
+
+              rewrites = {
+                  "ps['ibkr_snapshot']":
+                      "ps.get('ibkr_snapshot')",
+
+                  "ps['ibkr_sha256']":
+                      "ps.get('ibkr_sha256')",
+
+                  "ps['provider_matches']":
+                      "ps.get('provider_matches')",
+
+                  "ps.get('below_limit_agreement_symbols',[])":
+                      "ps.get('dual_estimate_symbols',[])",
+
+                  "core.sha(prior_raw)":
+                      "core.sha(prior_raw) if prior_raw else None",
+              }
+
+              expr_map = {
+                  signature(expr(k)):(k,v)
+                  for k,v in rewrites.items()
+              }
+
+              renamed = {
+                  'ibkr_snapshot_changed_from_v24':
+                      'ibkr_snapshot_changed_from_prior',
+
+                  'ibkr_content_changed_from_v24':
+                      'ibkr_content_changed_from_prior',
+
+                  'same_identity_as_v24':
+                      'same_identity_as_prior',
+
+                  'prior_summary_v24':
+                      'comparison_summary',
+              }
+
+              hits = Counter()
+
+              class Rewrite(ast.NodeTransformer):
+
+                  def visit(self,node):
+                      match = expr_map.get(signature(node))
+
+                      if match:
+                          k,v = match
+                          hits[k] += 1
+                          return ast.copy_location(expr(v),node)
+
+                      return super().visit(node)
+
+                  def visit_keyword(self,node):
+                      self.generic_visit(node)
+
+                      if node.arg in renamed:
+                          old = node.arg
+                          hits[old] += 1
+                          node.arg = renamed[old]
+
+                          if old in (
+                              'ibkr_snapshot_changed_from_v24',
+                              'ibkr_content_changed_from_v24'
+                          ):
+                              node.value = ast.IfExp(
+                                  test=ast.Name(id='ps',ctx=ast.Load()),
+                                  body=node.value,
+                                  orelse=ast.Constant(value=None)
+                              )
+
+                      return node
+
+              Rewrite().visit(main)
+
+              for k in [*rewrites,*renamed]:
+
+                  if hits[k]!=1:
+                      raise RuntimeError(
+                          f'V25 structure review: {k}; found {hits[k]}'
+                      )
+
+              ast.fix_missing_locations(tree)
+
+              compile(tree,'v25_refresh_check','exec')
+
+              return ast.unparse(tree)
 
           def fresh_engine(raw,prior,rid):
-              # Keep the V25 screening rules; replace only the comparison
-              # loader and add conservative historical-document reuse.
-              code=source(W25,'unified-live-scanner','Refresh and integrate live scanner')
 
-              start="    subprocess.run(['gh','run','download',rid,"
-              end="    assert len(old)==len(prior['rows'])"
+              code = source(
+                  W25,
+                  'unified-live-scanner',
+                  'Refresh and integrate live scanner'
+              )
 
-              assert code.count(start)==1 and code.count(end)==1
+              code = refresh_code(code)
 
-              lo=code.index(start)
-              hi=code.index(end,lo)+len(end)
+              print('REFRESH_ENGINE_STRUCTURE_OK',flush=True)
 
-              code=code[:lo]+"""    prior_raw,prior = auto_reference
-              ps=prior['summary']
-              old={identity_key(x['source']):x for x in prior['rows']}
-              assert len(old)==len(prior['rows'])"""+code[hi:]
+              m = load('v25_automatic_refresh',code)
 
-              # All comparisons are optional, never a source of live prices.
-              code=replace_one(code,"    assert rid.isdigit()","    assert not rid or rid.isdigit()")
-              code=replace_one(code,"ps['ibkr_snapshot']","ps.get('ibkr_snapshot')")
-              code=replace_one(code,"ps['ibkr_sha256']","ps.get('ibkr_sha256')")
-              code=replace_one(code,"ps['provider_matches']","ps.get('provider_matches')")
-              code=replace_one(code,"prior_input_sha256=core.sha(prior_raw)","prior_input_sha256=core.sha(prior_raw) if prior_raw else None")
-              code=replace_one(code,"ps.get('below_limit_agreement_symbols',[])","ps.get('dual_estimate_symbols',[])")
-              code=replace_one(code,"ibkr_snapshot_changed_from_v24=snapshot!=ps.get('ibkr_snapshot')","ibkr_snapshot_changed_from_prior=(snapshot!=ps.get('ibkr_snapshot')) if ps else None")
-              code=replace_one(code,"ibkr_content_changed_from_v24=snapshot_hash!=ps.get('ibkr_sha256')","ibkr_content_changed_from_prior=(snapshot_hash!=ps.get('ibkr_sha256')) if ps else None")
-              code=replace_one(code,"same_identity_as_v24=","same_identity_as_prior=")
-              code=replace_one(code,"prior_summary_v24=ps","comparison_summary=ps")
+              assert m.VERSION == v25.VERSION
 
-              line="        x['capital_review']=json.loads(json.dumps(v21.deep(x,candidates,3),allow_nan=False))"
+              m.auto_reference = (raw,prior)
+              m.reuse_primary = reuse_primary
 
-              code=replace_one(code,line,line+"\n        reuse_primary(x,old.get(identity_key(x['source'])))")
-
-              m=load('v25_automatic_refresh',code)
-              m.auto_reference=(raw,prior)
-              m.reuse_primary=reuse_primary
-
-              os.environ.update(RUN_ID=rid or '',MAX_SYMBOLS='500',
-                                MAX_RETRIES='120',MAX_SEC='100')
+              os.environ.update(
+                  RUN_ID=rid or '',
+                  MAX_SYMBOLS='500',
+                  MAX_RETRIES='120',
+                  MAX_SEC='100'
+              )
 
               return m
 
           def tests():
               v26.tests()
+
               import copy
 
-              a=dict(symbol='TEST',exchange='NASDAQ',currency='USD',
-                     available=0,conid='1',figi='BBG000000001',isin='TEST')
+              a=dict(
+                  symbol='TEST',
+                  exchange='NASDAQ',
+                  currency='USD',
+                  available=0,
+                  conid='1',
+                  figi='BBG000000001',
+                  isin='TEST'
+              )
 
               c='0000000001'
 
-              f=dict(accession='0000000001-26-000001',filed='2026-12-21',
-                     form='10-Q',doc='sample.htm')
+              f=dict(
+                  accession='0000000001-26-000001',
+                  filed='2026-12-21',
+                  form='10-Q',
+                  doc='sample.htm'
+              )
 
-              d=dict(f,role='PRIMARY',status='TEXT_REVIEW_OK',sha256='a'*64,
-                     url=v25.v23.archive(c,f)+f['doc'],
-                     inline_counts=[dict(shares=2000000,as_of='2026-12-19')])
+              d=dict(
+                  f,
+                  role='PRIMARY',
+                  status='TEXT_REVIEW_OK',
+                  sha256='a'*64,
+                  url=v25.v23.archive(c,f)+f['doc'],
+                  inline_counts=[
+                      dict(
+                          shares=2000000,
+                          as_of='2026-12-19'
+                      )
+                  ]
+              )
 
-              old=dict(source=a,capital_review=dict(cik=c,documents=[d]),
-                       capital_intelligence={},event_reconciliation={},
-                       market_cap_reconciliation={})
+              old=dict(
+                  source=a,
+                  capital_review=dict(cik=c,documents=[d]),
+                  capital_intelligence={},
+                  event_reconciliation={},
+                  market_cap_reconciliation={}
+              )
 
-              x=dict(source=a,market=dict(quote_date='2026-12-24'),
-                     capital_review=dict(cik=c,submissions_status='OK',
-                         listing_pairs=[['TEST','NASDAQ']],documents=[],
-                         unreviewed_primary_filings=[f]))
+              x=dict(
+                  source=a,
+                  market=dict(quote_date='2026-12-24'),
+                  capital_review=dict(
+                      cik=c,
+                      submissions_status='OK',
+                      listing_pairs=[['TEST','NASDAQ']],
+                      documents=[],
+                      unreviewed_primary_filings=[f]
+                  )
+              )
 
-              assert reuse_primary(copy.deepcopy(x),dict(old,source=dict(a,conid='2')))==0
+              assert reuse_primary(
+                  copy.deepcopy(x),
+                  dict(old,source=dict(a,conid='2'))
+              )==0
 
-              assert reuse_primary(copy.deepcopy(x),dict(old,capital_review=dict(cik='0000000002',documents=[d])))==0
+              assert reuse_primary(
+                  copy.deepcopy(x),
+                  dict(
+                      old,
+                      capital_review=dict(
+                          cik='0000000002',
+                          documents=[d]
+                      )
+                  )
+              )==0
 
-              assert reuse_primary(dict(x,market=dict(quote_date='2026-12-21')),old)==0
+              assert reuse_primary(
+                  dict(
+                      x,
+                      market=dict(quote_date='2026-12-21')
+                  ),
+                  old
+              )==0
+
               assert reuse_primary(x,old)==1
+
               assert not x['capital_review']['unreviewed_primary_filings']
+
               assert reuse_primary(x,old)==0
+
               assert x['capital_review']['documents'][0]['origin']=='V27_REUSED_PRIMARY'
 
-              print('AUTOMATIC SCANNER SELF TESTS PASSED',flush=True)
+              print(
+                  'AUTOMATIC SCANNER SELF TESTS PASSED',
+                  flush=True
+              )
 
           def report(message):
+
               print(message,flush=True)
 
-              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
-                  f.write('## V27 Automatic Smart Scanner\n\n'+message+'\n\n')
+              with open(
+                  os.environ['GITHUB_STEP_SUMMARY'],
+                  'a',
+                  encoding='utf-8'
+              ) as f:
+
+                  f.write(
+                      '## V27 Automatic Smart Scanner\n\n'
+                      +message+'\n\n'
+                  )
 
           def publish(artifact,folder,mode,rid):
+
               root=Path(folder)
               state=root/(artifact+'.json')
+
               obj=json.loads(state.read_text())
               s=obj['summary']
 
-              s.update(automation_version=VERSION,automation_mode=mode,
-                       automatic_checkpoint_run_id=rid,
-                       historical_only=mode=='resume')
+              s.update(
+                  automation_version=VERSION,
+                  automation_patch="27.1",
+                  automation_mode=mode,
+                  automatic_checkpoint_run_id=rid,
+                  historical_only=mode=='resume'
+              )
 
               if mode=='refresh':
-                  s['reused_primary_documents']=sum(x['capital_review'].get('reused_primary_count',0)
-                                                    for x in obj['rows'])
 
-              for file,data in [(state,obj),(root/'summary.json',s)]:
-                  file.write_text(json.dumps(data,indent=2,allow_nan=False),encoding='utf-8')
+                  s['reused_primary_documents']=sum(
+                      x['capital_review'].get(
+                          'reused_primary_count',0
+                      )
+                      for x in obj['rows']
+                  )
 
-              report(f"Mode: **{mode}** | Checkpoint: **{rid or 'none'}** | "
-                     f"IBKR: `{s['ibkr_snapshot']}` | "
-                     f"Provider matches: **{s['provider_matches']}** | "
-                     f"Dual estimates: **{s['dual_estimate_below_limit']}** | Verified: **0**")
+              for file,data in [
+                  (state,obj),
+                  (root/'summary.json',s)
+              ]:
+
+                  file.write_text(
+                      json.dumps(
+                          data,
+                          indent=2,
+                          allow_nan=False
+                      ),
+                      encoding='utf-8'
+                  )
+
+              report(
+                  f"Mode: **{mode}** | "
+                  f"Checkpoint: **{rid or 'none'}** | "
+                  f"IBKR: `{s['ibkr_snapshot']}` | "
+                  f"Provider matches: **{s['provider_matches']}** | "
+                  f"Dual estimates: **{s['dual_estimate_below_limit']}** | "
+                  f"Verified: **0**"
+              )
 
               if mode=='refresh':
-                  with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
-                      f.write('Preliminary candidates only; not verified.\n\n')
-                      f.write('| Symbol | Short available | CTB % | Price USD | Provider cap USD | Dated SEC estimate USD |\n')
-                      f.write('|---|---:|---:|---:|---:|---:|\n')
 
-                      for x in sorted(obj['rows'],key=lambda x:(x['source']['available'],x['source']['symbol'])):
+                  with open(
+                      os.environ['GITHUB_STEP_SUMMARY'],
+                      'a',
+                      encoding='utf-8'
+                  ) as f:
+
+                      f.write(
+                          'Preliminary candidates only; not verified.\n\n'
+                      )
+
+                      f.write(
+                          '| Symbol | Short available | CTB % | '
+                          'Price USD | Provider cap USD | '
+                          'Dated SEC estimate USD |\n'
+                      )
+
+                      f.write(
+                          '|---|---:|---:|---:|---:|---:|\n'
+                      )
+
+                      for x in sorted(
+                          obj['rows'],
+                          key=lambda x:(
+                              x['source']['available'],
+                              x['source']['symbol']
+                          )
+                      ):
+
                           if x['result']!='DUAL_ESTIMATE_BELOW_LIMIT_REVIEW':
                               continue
 
-                          a,m,z=x['source'],x['market'],x['market_cap_reconciliation']
+                          a,m,z=(
+                              x['source'],
+                              x['market'],
+                              x['market_cap_reconciliation']
+                          )
 
-                          vals=[a['symbol'],a['available'],a.get('ctb_pct'),m.get('price'),
-                                m.get('market_cap'),z.get('comparable_dated_estimate_usd')]
+                          vals=[
+                              a['symbol'],
+                              a['available'],
+                              a.get('ctb_pct'),
+                              m.get('price'),
+                              m.get('market_cap'),
+                              z.get('comparable_dated_estimate_usd')
+                          ]
 
-                          f.write('| '+' | '.join('—' if v is None else str(v) for v in vals)+' |\n')
+                          f.write(
+                              '| '+' | '.join(
+                                  '—' if v is None else str(v)
+                                  for v in vals
+                              )+' |\n'
+                          )
 
-              print(json.dumps(s,indent=2,allow_nan=False),flush=True)
+              print(
+                  json.dumps(
+                      s,
+                      indent=2,
+                      allow_nan=False
+                  ),
+                  flush=True
+              )
 
-              with open(os.environ['GITHUB_OUTPUT'],'a') as f:
-                  f.write(f'artifact={artifact}\nfolder={folder}\n')
+              with open(
+                  os.environ['GITHUB_OUTPUT'],
+                  'a'
+              ) as f:
 
-              print('AUTOMATIC SCANNER REPORT COMPLETE',flush=True)
+                  f.write(
+                      f'artifact={artifact}\n'
+                      f'folder={folder}\n'
+                  )
+
+              print(
+                  'AUTOMATIC SCANNER REPORT COMPLETE',
+                  flush=True
+              )
 
           def main():
+
               tests()
 
               scheduled=os.environ['EVENT']=='schedule'
 
-              mode=('refresh' if os.environ['CRON']=='17 16 * * 1-5' else 'resume') if scheduled else os.environ['MODE']
+              mode=(
+                  'refresh'
+                  if os.environ['CRON']=='17 16 * * 1-5'
+                  else 'resume'
+              ) if scheduled else os.environ['MODE']
 
               assert mode in ('refresh','resume')
 
-              limit=100 if scheduled else int(os.environ['MAX_DOCS'])
+              limit=(
+                  100
+                  if scheduled
+                  else int(os.environ['MAX_DOCS'])
+              )
+
               assert 0<=limit<=100
 
               today=core.now().astimezone(core.NY).date()
 
               if scheduled:
+
                   import pandas_market_calendars as pmc
 
-                  if pmc.get_calendar('NYSE').schedule(start_date=today,end_date=today).empty:
-                      report('SKIP: US market holiday or weekend')
+                  if pmc.get_calendar('NYSE').schedule(
+                      start_date=today,
+                      end_date=today
+                  ).empty:
+
+                      report(
+                          'SKIP: US market holiday or weekend'
+                      )
+
                       return
 
               rid,artifact=latest()
+
               raw,prior=checkpoint(rid,artifact)
+
               s=prior['summary']
 
-              print('AUTO_CHECKPOINT',rid,artifact,flush=True)
+              print(
+                  'AUTO_CHECKPOINT',
+                  rid,
+                  artifact,
+                  flush=True
+              )
 
               if mode=='refresh':
-                  fresh_engine(raw,prior,rid).main()
-                  publish(A25,'unified-live-report',mode,rid)
+
+                  fresh_engine(
+                      raw,
+                      prior,
+                      rid
+                  ).main()
+
+                  publish(
+                      A25,
+                      'unified-live-report',
+                      mode,
+                      rid
+                  )
 
               else:
+
                   if not rid:
-                      report('No checkpoint available. Run refresh first.')
+
+                      report(
+                          'No checkpoint available. Run refresh first.'
+                      )
+
                       return
 
                   if scheduled and s.get('last_opened_session')!=str(today):
-                      report('SKIP: waiting for current-session refresh; old prices not reused.')
+
+                      report(
+                          'SKIP: waiting for current-session refresh; '
+                          'old prices not reused.'
+                      )
+
                       return
 
                   if s.get('sec_access_stopped') is True:
-                      report('STOP: prior SEC access stopped; review before continuing.')
+
+                      report(
+                          'STOP: prior SEC access stopped; '
+                          'review before continuing.'
+                      )
+
                       return
 
                   if s.get('eligible_unattempted_after')==0:
-                      report('No eligible unattempted documents remain in this checkpoint.')
+
+                      report(
+                          'No eligible unattempted documents '
+                          'remain in this checkpoint.'
+                      )
+
                       return
 
-                  os.environ.update(RUN_ID=rid,CHECKPOINT='v25' if artifact==A25 else 'v26',
-                                    MAX_DOCS=str(limit))
+                  os.environ.update(
+                      RUN_ID=rid,
+                      CHECKPOINT='v25' if artifact==A25 else 'v26',
+                      MAX_DOCS=str(limit)
+                  )
 
                   v26.main()
-                  publish(A26,'operational-report',mode,rid)
 
-          if __name__=='__main__': main()
+                  publish(
+                      A26,
+                      'operational-report',
+                      mode,
+                      rid
+                  )
+
+          if __name__=='__main__':
+              main()
+
           PY
 
       - name: Save automatic report and checkpoint
         if: steps.scanner.outputs.artifact != ''
         uses: actions/upload-artifact@v6
+
         with:
           name: ${{ steps.scanner.outputs.artifact }}
           path: ${{ steps.scanner.outputs.folder }}/
