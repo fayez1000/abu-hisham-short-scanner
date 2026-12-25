@@ -1,0 +1,760 @@
+name: Abu Hisham V2.2.10.26 Operational Scanner
+
+on:
+  workflow_dispatch:
+    inputs:
+      checkpoint_run_id:
+        description: "Successful V25 or V26 run ID"
+        type: string
+        default: "51848295231"
+      checkpoint_version:
+        description: "Version of the checkpoint"
+        type: choice
+        options:
+          - v25
+          - v26
+        default: v25
+      maximum_documents:
+        description: "Additional SEC primary documents (0-100)"
+        type: string
+        default: "80"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-operational-scanner-v221026
+  cancel-in-progress: false
+
+jobs:
+  operational-scanner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+      RUN_ID: ${{ inputs.checkpoint_run_id }}
+      CHECKPOINT: ${{ inputs.checkpoint_version }}
+      MAX_DOCS: ${{ inputs.maximum_documents }}
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install yfinance==1.9.0 pandas-market-calendars lxml==6.1.1 PyYAML==6.0.3
+
+      - name: Resume capital evidence and build operational report
+        run: |
+          python3 - <<'PY'
+          import csv, json, os, re, subprocess, time, types
+          from collections import Counter
+          from pathlib import Path
+          import yaml
+
+          VERSION = 'MARKET-SHORT-OPERATIONAL-SCANNER-V2.2.10.26'
+          STATE = 'operational-scanner-v221026'
+          PRIOR = 'unified-live-scanner-v221025'
+
+          path = Path('.github/workflows/market-short-unified-live-scanner-v221025.yml')
+          w = yaml.safe_load(path.read_text())
+
+          script = next(
+              s['run']
+              for s in w['jobs']['unified-live-scanner']['steps']
+              if s.get('name') == 'Refresh and integrate live scanner'
+          )
+
+          assert script.startswith("python3 - <<'PY'\n")
+          assert script.rstrip().endswith('\nPY')
+
+          v25 = types.ModuleType('v25')
+
+          exec(
+              compile(
+                  script.split('\n',1)[1].rsplit('\nPY',1)[0],
+                  str(path),
+                  'exec'
+              ),
+              v25.__dict__
+          )
+
+          assert v25.VERSION == 'MARKET-SHORT-UNIFIED-LIVE-SCANNER-V2.2.10.25'
+
+          core,v24,v22 = v25.core,v25.v24,v25.v22
+
+          assert core.LIMIT == 5_000_000
+          assert core.MAX_SHORT == 10_000
+
+          def frozen_hash(rows):
+              return core.sha(json.dumps(
+                  [[x['source'],x['market'],x['status']] for x in rows],
+                  sort_keys=True,
+                  allow_nan=False
+              ).encode())
+
+          def cumulative(x):
+              return x['market_cap_reconciliation'].get('new_documents',[])
+
+          def history(x):
+              return v24.historical_docs(x)+cumulative(x)
+
+          def done_ids(x):
+              c=core.cik(x['capital_review'].get('cik'))
+
+              return {
+                  d['accession']
+                  for d in history(x)
+                  if c
+                  and d.get('role','PRIMARY')=='PRIMARY'
+                  and v24.doc_ok(d,c)
+              }
+
+          def pending(x):
+              r=x['capital_review']
+              q=core.day(x['market'].get('quote_date'))
+              c=core.cik(r.get('cik'))
+              a=x['source']
+
+              if (
+                  not c
+                  or not q
+                  or [a['symbol'],a['exchange']]
+                  not in r.get('listing_pairs',[])
+              ):
+                  return []
+
+              done=done_ids(x)
+
+              attempted={
+                  d['accession']
+                  for d in cumulative(x)
+                  if d.get('origin')=='V26_PRIMARY'
+              }
+
+              pool={
+                  f['accession']:f
+                  for f in r.get('unreviewed_primary_filings',[])
+                  if v22.valid_filing(f)
+                  and core.day(f['filed'])<q
+                  and f['accession'] not in done|attempted
+              }
+
+              z=x['market_cap_reconciliation']
+              base=core.day(z.get('count_date'))
+
+              def key(f):
+                  d=core.day(f['filed'])
+
+                  return (
+                      0 if not base and f['form'] in core.PERIODIC else
+                      1 if not base or d>=base else 2,
+                      -d.toordinal(),
+                      v22.priority(f,base is None),
+                      f['accession']
+                  )
+
+              return sorted(pool.values(),key=key)
+
+          def update(x):
+              all_new=cumulative(x)
+
+              z=v24.reconcile(x,all_new)
+
+              if 'IBKR_TIMEZONE_UNVERIFIED' not in z['blockers']:
+                  z['blockers'].append('IBKR_TIMEZONE_UNVERIFIED')
+
+              x['market_cap_reconciliation']=z
+              x['result']=v25.label(x)
+
+              return z
+
+          def tests():
+              v25.tests()
+
+              a=dict(
+                  symbol='TEST',
+                  exchange='NASDAQ',
+                  currency='USD',
+                  available=0
+              )
+
+              m=dict(
+                  price=2,
+                  market_cap=4_000_000,
+                  quote_date='2026-12-24',
+                  identity_match=True,
+                  quote_fresh=True,
+                  currency='USD',
+                  quote_type='EQUITY',
+                  exchange='NASDAQ'
+              )
+
+              c='0000000001'
+
+              f=dict(
+                  accession='0000000001-26-000001',
+                  filed='2026-12-21',
+                  form='10-Q',
+                  doc='sample.htm'
+              )
+
+              g=dict(
+                  f,
+                  accession='0000000001-26-000002',
+                  filed='2026-12-24'
+              )
+
+              x=dict(
+                  source=a,
+                  market=m,
+                  status=core.MATCH,
+                  capital_review=dict(
+                      cik=c,
+                      listing_pairs=[['TEST','NASDAQ']],
+                      documents=[],
+                      unreviewed_primary_filings=[f,g]
+                  ),
+                  capital_intelligence={},
+                  event_reconciliation={},
+                  market_cap_reconciliation={}
+              )
+
+              assert pending(x)==[f]
+
+              d=dict(
+                  f,
+                  role='PRIMARY',
+                  status='TEXT_REVIEW_OK',
+                  origin='V26_PRIMARY',
+                  sha256='a'*64,
+                  url=v25.v23.archive(c,f)+f['doc'],
+                  inline_counts=[
+                      dict(
+                          shares=2_000_000,
+                          as_of='2026-12-19'
+                      )
+                  ]
+              )
+
+              x['market_cap_reconciliation']['new_documents']=[d]
+
+              h=frozen_hash([x])
+
+              assert pending(x)==[]
+              assert update(x)['below_limit_estimate'] is True
+              assert update(x)['final_verified'] is False
+              assert frozen_hash([x])==h
+
+              d['inline_counts'][0]['shares']=2_500_000
+
+              assert update(x)['threshold_disagreement'] is True
+
+              d['status']='HTTP_404'
+
+              assert pending(x)==[]
+
+              print(
+                  'OPERATIONAL SCANNER SELF TESTS PASSED',
+                  flush=True
+              )
+
+          def main():
+              tests()
+
+              rid=os.environ['RUN_ID'].strip()
+              mode=os.environ['CHECKPOINT']
+              limit=int(os.environ['MAX_DOCS'])
+
+              assert rid.isdigit()
+              assert mode in ('v25','v26')
+              assert 0<=limit<=100
+
+              assert re.fullmatch(
+                  r'[^\s@]+@[^\s@]+\.[^\s@]+',
+                  core.CONTACT
+              )
+
+              artifact=PRIOR if mode=='v25' else STATE
+
+              subprocess.run([
+                  'gh','run','download',rid,
+                  '--name',artifact,
+                  '--dir','input',
+                  '--repo',os.environ['GITHUB_REPOSITORY']
+              ],check=True)
+
+              files=list(
+                  Path('input').rglob(artifact+'.json')
+              )
+
+              assert len(files)==1
+
+              raw=files[0].read_bytes()
+              obj=json.loads(raw)
+
+              s=obj['summary']
+              rows=obj['rows']
+
+              assert s['version']==(
+                  v25.VERSION if mode=='v25' else VERSION
+              )
+
+              assert s['scanner_memory_modified'] is False
+              assert s['final_verified_matches']==0
+              assert s['max_short_inclusive']==core.MAX_SHORT
+              assert s['market_cap_limit_usd']==core.LIMIT
+              assert s['market_cap_limit_exclusive'] is True
+
+              assert (
+                  len(rows)==s['queue_symbols']
+                  ==len({x['source']['symbol'] for x in rows})
+              )
+
+              assert dict(
+                  Counter(x['status'] for x in rows)
+              )==s['screening_outcomes']
+
+              assert dict(
+                  Counter(
+                      x['status']
+                      for x in obj['low_row_ledger']
+                  )
+              )==s['identity_outcomes']
+
+              assert (
+                  len(obj['unknown_available_rows'])
+                  ==s['unknown_available_rows']
+              )
+
+              digest=frozen_hash(rows)
+
+              origin=(
+                  s if mode=='v25'
+                  else obj['original_summary_v25']
+              )
+
+              root_run=(
+                  rid if mode=='v25'
+                  else s['original_v25_run_id']
+              )
+
+              if mode=='v26':
+                  assert digest==s['frozen_market_sha256']
+                  assert origin['version']==v25.VERSION
+
+              for x in rows:
+                  a=x['source']
+
+                  assert a['currency']=='USD'
+                  assert v25.low_short(a['available'])
+
+                  assert a['exchange'] in (
+                      'NASDAQ',
+                      'NYSE',
+                      'NYSE AMERICAN'
+                  )
+
+                  assert re.fullmatch(
+                      r'[A-Z0-9]{1,15}',
+                      a['symbol']
+                  )
+
+              matches=[
+                  x for x in rows
+                  if x['status']==core.MATCH
+              ]
+
+              assert len(matches)==s['provider_matches']
+
+              assert {
+                  x['source']['symbol']
+                  for x in matches
+              }==set(s['provider_match_symbols'])
+
+              before={
+                  x['source']['symbol']:x['result']
+                  for x in matches
+              }
+
+              prior_done=sum(
+                  len(done_ids(x))
+                  for x in matches
+              )
+
+              tasks=[]
+
+              for x in matches:
+                  update(x)
+                  tasks.append((x,pending(x)))
+
+              order={
+                  'DUAL_ESTIMATE_BELOW_LIMIT_REVIEW':0,
+                  'CAP_THRESHOLD_CONFLICT_REVIEW':1,
+                  'PROVIDER_ONLY_CAP_REVIEW':2
+              }
+
+              tasks.sort(
+                  key=lambda t:(
+                      order[t[0]['result']],
+                      t[0]['source']['available'],
+                      t[0]['source']['symbol']
+                  )
+              )
+
+              planned=sum(
+                  len(fs) for _,fs in tasks
+              )
+
+              attempted=read=0
+              batch_stop=False
+
+              for i in range(
+                  max(
+                      (len(fs) for _,fs in tasks),
+                      default=0
+                  )
+              ):
+                  for x,fs in tasks:
+
+                      if (
+                          attempted>=limit
+                          or core.sec_stopped
+                          or core.sec_budget
+                          or core.sec_bytes>=170_000_000
+                          or time.monotonic()-core.started>1200
+                      ):
+                          batch_stop=True
+                          break
+
+                      if i>=len(fs):
+                          continue
+
+                      f=fs[i]
+
+                      c=core.cik(
+                          x['capital_review']['cik']
+                      )
+
+                      d=v24.read_primary(c,f)
+
+                      d['origin']='V26_PRIMARY'
+
+                      cumulative(x).append(d)
+
+                      attempted+=1
+                      read+=int(v24.doc_ok(d,c))
+
+                      print(
+                          'SEC CONTINUE',
+                          x['source']['symbol'],
+                          f['accession'],
+                          d['status'],
+                          flush=True
+                      )
+
+                  if batch_stop:
+                      break
+
+              for x in matches:
+                  update(x)
+
+              assert frozen_hash(rows)==digest
+
+              done=sum(
+                  len(done_ids(x))
+                  for x in matches
+              )
+
+              assert done-prior_done==read
+
+              aligned=[
+                  x for x in matches
+                  if x['result']=='DUAL_ESTIMATE_BELOW_LIMIT_REVIEW'
+              ]
+
+              conflict=[
+                  x for x in matches
+                  if x['result']=='CAP_THRESHOLD_CONFLICT_REVIEW'
+              ]
+
+              only=[
+                  x for x in matches
+                  if x['result']=='PROVIDER_ONLY_CAP_REVIEW'
+              ]
+
+              unresolved=[
+                  x for x in rows
+                  if x['status'] in core.RETRY
+              ]
+
+              assert (
+                  len(aligned)+len(conflict)+len(only)
+                  ==len(matches)
+              )
+
+              syms=lambda xs:[
+                  x['source']['symbol']
+                  for x in xs
+              ]
+
+              summary=dict(origin)
+
+              summary.update(
+                  version=VERSION,
+                  scope='FROZEN_V25_RESUMABLE_SEC_REVIEW',
+                  original_v25_run_id=root_run,
+                  prior_run_id=rid,
+                  input_sha256=core.sha(raw),
+                  frozen_market_sha256=digest,
+                  completed_utc=core.now().isoformat(),
+
+                  ibkr_downloaded_this_run=False,
+                  ibkr_snapshot_refreshed=False,
+                  quote_refreshed_this_run=False,
+                  ibkr_timezone_verified=False,
+
+                  result_outcomes=dict(
+                      Counter(x['result'] for x in rows)
+                  ),
+
+                  cap_review_outcomes=dict(
+                      Counter(
+                          x['market_cap_reconciliation']['status']
+                          for x in matches
+                      )
+                  ),
+
+                  dual_estimate_below_limit=len(aligned),
+                  dual_estimate_symbols=syms(aligned),
+                  threshold_conflict_symbols=syms(conflict),
+                  provider_only_symbols=syms(only),
+
+                  additional_documents_attempted=attempted,
+                  additional_documents_read=read,
+
+                  cumulative_unique_primary_documents=done,
+
+                  pending_primary_after=sum(
+                      x['market_cap_reconciliation']['pending_primary_after']
+                      for x in matches
+                  ),
+
+                  pending_since_count=sum(
+                      x['market_cap_reconciliation']['pending_since_count']
+                      for x in matches
+                  ),
+
+                  eligible_unattempted_before=planned,
+
+                  eligible_unattempted_after=sum(
+                      len(pending(x))
+                      for x in matches
+                  ),
+
+                  failed_v26_documents=sum(
+                      d.get('origin')=='V26_PRIMARY'
+                      and d.get('status')!='TEXT_REVIEW_OK'
+                      for x in matches
+                      for d in cumulative(x)
+                  ),
+
+                  changed_result_symbols=syms([
+                      x for x in matches
+                      if x['result']!=before[x['source']['symbol']]
+                  ]),
+
+                  blockers=dict(
+                      Counter(
+                          b
+                          for x in matches
+                          for b in x['market_cap_reconciliation']['blockers']
+                      )
+                  ),
+
+                  sec_requests=core.sec_requests,
+                  sec_downloaded_bytes=core.sec_bytes,
+                  sec_access_stopped=core.sec_stopped,
+                  sec_budget_reached=core.sec_budget,
+
+                  batch_stop_reached=batch_stop,
+
+                  complete_market_scan=False,
+                  complete_event_history_verified=False,
+                  market_cap_independently_verified=False,
+
+                  final_verified_matches=0,
+                  scanner_memory_modified=False
+              )
+
+              obj['original_summary_v25']=origin
+              obj['summary']=summary
+
+              out=Path('operational-report')
+              out.mkdir(exist_ok=True)
+
+              for name,val in [
+                  (STATE+'.json',obj),
+                  ('summary.json',summary)
+              ]:
+                  (out/name).write_text(
+                      json.dumps(
+                          val,
+                          indent=2,
+                          allow_nan=False
+                      ),
+                      encoding='utf-8'
+                  )
+
+              def table_row(x):
+                  a,m=x['source'],x['market']
+                  z=x['market_cap_reconciliation']
+
+                  return [
+                      a['symbol'],
+                      a['exchange'],
+                      a['available'],
+                      a.get('ctb_pct'),
+                      m.get('price'),
+                      m.get('market_cap'),
+                      z.get('comparable_dated_estimate_usd'),
+                      m.get('quote_utc'),
+                      z.get('count_date'),
+                      x['result'],
+                      z.get('pending_since_count'),
+                      ';'.join(z.get('blockers',[]))
+                  ]
+
+              cols=[
+                  'Symbol',
+                  'Exchange',
+                  'Short available',
+                  'CTB %',
+                  'Price USD',
+                  'Provider cap USD',
+                  'Dated SEC estimate USD',
+                  'Quote UTC',
+                  'Count date',
+                  'Result',
+                  'Pending since count',
+                  'Blockers'
+              ]
+
+              def sorted_rows(xs):
+                  return sorted(
+                      xs,
+                      key=lambda x:(
+                          x['source']['available'],
+                          x['source']['symbol']
+                      )
+                  )
+
+              for name,items in [
+                  ('all-screening.csv',rows),
+                  ('dual-estimate-review.csv',aligned),
+                  ('provider-only-review.csv',only),
+                  ('threshold-conflicts.csv',conflict),
+                  ('unresolved-market.csv',unresolved),
+                  ('verified-matches.csv',[])
+              ]:
+                  with (out/name).open(
+                      'w',
+                      newline='',
+                      encoding='utf-8-sig'
+                  ) as f:
+
+                      wr=csv.writer(f)
+                      wr.writerow(cols)
+
+                      wr.writerows(
+                          table_row(x)
+                          for x in sorted_rows(items)
+                      )
+
+              with open(
+                  os.environ['GITHUB_STEP_SUMMARY'],
+                  'a',
+                  encoding='utf-8'
+              ) as f:
+
+                  f.write(
+                      '## Abu Hisham V26 — Historical checkpoint review\n\n'
+                  )
+
+                  f.write(
+                      f"IBKR snapshot: `{s['ibkr_snapshot']}` (not refreshed).\n\n"
+                  )
+
+                  f.write(
+                      f"Dual estimate: **{len(aligned)}** | "
+                      f"Provider only: **{len(only)}** | "
+                      f"Conflicts: **{len(conflict)}** | "
+                      "Verified: **0**\n\n"
+                  )
+
+                  f.write(
+                      'These are preliminary historical candidates, '
+                      'not live quotes or trading signals.\n\n'
+                  )
+
+                  f.write(
+                      '| Symbol | Short available | CTB % | Price USD | '
+                      'Provider cap USD | Dated SEC estimate USD |\n'
+                  )
+
+                  f.write(
+                      '|---|---:|---:|---:|---:|---:|\n'
+                  )
+
+                  for x in sorted_rows(aligned):
+                      row=table_row(x)
+
+                      vals=[
+                          row[j]
+                          for j in (0,2,3,4,5,6)
+                      ]
+
+                      f.write(
+                          '| '+
+                          ' | '.join(
+                              '—' if v is None else str(v)
+                              for v in vals
+                          )+
+                          ' |\n'
+                      )
+
+                  f.write(
+                      f'\nNew documents read: **{read}**. '
+                      f'Eligible unattempted: **{summary["eligible_unattempted_after"]}**.\n'
+                  )
+
+              print(
+                  json.dumps(
+                      summary,
+                      indent=2,
+                      allow_nan=False
+                  ),
+                  flush=True
+              )
+
+              print(
+                  'READ-ONLY OPERATIONAL SCANNER REPORT COMPLETE',
+                  flush=True
+              )
+
+          if __name__=='__main__':
+              main()
+          PY
+
+      - name: Save operational report
+        uses: actions/upload-artifact@v6
+        with:
+          name: operational-scanner-v221026
+          path: operational-report/
+          if-no-files-found: error
