@@ -1,0 +1,1456 @@
+name: Abu Hisham V2.2.10.22 Smart Capital Events and Share Basis Intelligence
+
+on:
+  workflow_dispatch:
+    inputs:
+      checkpoint_run_id:
+        description: "V2.2.10.21 run ID (blank = latest successful)"
+        type: string
+        default: "51629701956"
+      maximum_sec_symbols:
+        description: "Maximum SEC candidates (1-100)"
+        type: string
+        default: "100"
+      maximum_primary_documents:
+        description: "Maximum additional documents per symbol (1-8)"
+        type: string
+        default: "3"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-intelligence-v221022
+  cancel-in-progress: false
+
+jobs:
+  capital-intelligence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+      RUN_ID: ${{ inputs.checkpoint_run_id }}
+      MAX_SEC: ${{ inputs.maximum_sec_symbols }}
+      MAX_DOCS: ${{ inputs.maximum_primary_documents }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install yfinance==1.9.0 pandas-market-calendars lxml==6.1.1 PyYAML==6.0.3
+
+      - name: Recover and classify capital evidence
+        run: |
+          python3 - <<'PY'
+          import csv, json, os, re, subprocess, types
+          from collections import Counter
+          from datetime import date, datetime, timedelta
+          from decimal import Decimal
+          from pathlib import Path
+          import yaml
+
+          VERSION = 'MARKET-SHORT-CAPITAL-INTELLIGENCE-V2.2.10.22'
+          PRIOR = 'capital-recovery-v221021'
+          STATE = 'capital-intelligence-v221022'
+          WF = 'market-short-capital-recovery-v221021.yml'
+
+          path = Path('.github/workflows') / WF
+          w = yaml.safe_load(path.read_text())
+
+          step = next(
+              s for s in w['jobs']['capital-recovery']['steps']
+              if s.get('name') == 'Recover pending quotes and audit capital evidence'
+          )
+
+          script = step['run']
+
+          assert script.startswith("python3 - <<'PY'\n")
+          assert script.rstrip().endswith('\nPY')
+
+          v21 = types.ModuleType('v21')
+
+          exec(
+              compile(
+                  script.split('\n',1)[1].rsplit('\nPY',1)[0],
+                  str(path),
+                  'exec'
+              ),
+              v21.__dict__
+          )
+
+          assert v21.VERSION == 'MARKET-SHORT-CAPITAL-RECOVERY-V2.2.10.21'
+
+          core = v21.core
+
+          assert core.LIMIT == 5_000_000
+          assert core.MAX_SHORT == 10_000
+
+          MONTH = r'(?:January|February|March|April|May|June|July|August|September|October|November|December)'
+
+          DATE = rf'\b(?:{MONTH}\s+\d{{1,2}},?\s+20\d{{2}}|20\d{{2}}-\d{{2}}-\d{{2}})\b'
+
+          NUM = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?'
+
+          SPLIT = r'\b(?:reverse[\s-]+(?:stock[\s-]+)?split|share consolidation)\b'
+
+          RATIO = r'\b(\d{1,6})\s*(?:-\s*for\s*-|\s+for\s+|:)\s*(\d{1,6})\b'
+
+          ADS = r'\b(?:ADSs?|American depositary shares?|ADRs?|American depositary receipts?)\b'
+
+          ADS_RATIO = rf'\beach\s+{ADS}\s+(?:now\s+)?represent(?:s|ed|ing)?\s+({NUM})\s+(?:ordinary|common)\s+shares?\b'
+
+          ISSUE = rf'\b(?:issued(?:\s+and\s+sold)?|sold)\s+({NUM})\s+(?:new\s+)?(?:(?:ordinary|common)\s+)?(?:shares|shares of common stock)\b'
+
+          COUNT = rf'\b({NUM})\s+(?:shares\s+of\s+(?:its\s+)?common stock|(?:ordinary|common)\s+shares)\s+(?:were\s+|are\s+|was\s+|is\s+)?outstanding\b'
+
+          FUTURE = r'\b(?:will|would|may|might|propos(?:e|ed|al)|intend(?:s|ed)?|expect(?:s|ed)?|subject to|if approved|not|never|could|plans? to|upon|pending)\b'
+
+          DONE = r'\b(?:effected|completed|implemented|became effective|was effective|has taken effect|were consolidated)\b'
+
+
+          def dates(txt):
+              out = set()
+
+              for s in re.findall(DATE,txt,re.I):
+                  d = core.day(s)
+
+                  if d is None:
+                      try:
+                          d = datetime.strptime(
+                              s.replace(',',''),
+                              '%B %d %Y'
+                          ).date()
+
+                      except ValueError:
+                          continue
+
+                  out.add(d)
+
+              return sorted(out)
+
+
+          def integer(s):
+              n = Decimal(s.replace(',',''))
+
+              return (
+                  int(n)
+                  if n == n.to_integral_value()
+                  and 0<n<=10**16
+                  else None
+              )
+
+
+          def relation(d,base,q):
+
+              if d is None:
+                  return 'DATE_UNRESOLVED'
+
+              if d>=q:
+                  return 'ON_QUOTE_DAY_OR_LATER'
+
+              if base is None:
+                  return 'BEFORE_QUOTE_NO_BASE'
+
+              if d<=base:
+                  return 'ON_OR_BEFORE_COUNT'
+
+              return 'AFTER_COUNT_BEFORE_QUOTE'
+
+
+          def extract(txt,doc,base,q,origin):
+
+              out=[]
+
+              sentences = re.split(
+                  r'(?<=[.!?])\s+(?=[A-Z0-9])',
+                  txt
+              )
+
+              for sentence in sentences:
+
+                  if not sentence or len(sentence)>1600:
+                      continue
+
+                  ds=dates(sentence)
+
+                  d=(
+                      ds[0]
+                      if len(ds)==1
+                      and re.search(
+                          r'\b(?:on|as of|effective)\s+'+DATE,
+                          sentence,
+                          re.I
+                      )
+                      else None
+                  )
+
+                  future=bool(
+                      re.search(FUTURE,sentence,re.I)
+                  )
+
+                  done=bool(
+                      re.search(DONE,sentence,re.I)
+                  )
+
+                  def add(kind,language,anchor,**fields):
+
+                      out.append(dict(
+                          kind=kind,
+                          language=language,
+                          date_candidate=str(d) if d else None,
+                          date_relation=relation(d,base,q),
+                          origin=origin,
+                          accession=doc['accession'],
+                          filed=doc['filed'],
+                          form=doc['form'],
+                          url=doc.get('url'),
+                          sha256=doc.get('sha256'),
+                          excerpt=sentence[
+                              max(0,anchor-170):anchor+450
+                          ],
+                          **fields
+                      ))
+
+                  sm=re.search(SPLIT,sentence,re.I)
+
+                  if sm:
+
+                      ratios={
+                          (int(m.group(1)),int(m.group(2)))
+                          for m in re.finditer(
+                              RATIO,sentence,re.I
+                          )
+                          if max(
+                              0,
+                              sm.start()-m.end(),
+                              m.start()-sm.end()
+                          )<=35
+                      }
+
+                      ratio=(
+                          next(iter(ratios))
+                          if len(ratios)==1
+                          else None
+                      )
+
+                      language=(
+                          'PROPOSED_OR_CONDITIONAL_LANGUAGE'
+                          if future
+                          else 'EXECUTION_LANGUAGE'
+                          if done
+                          else 'MENTION_ONLY'
+                      )
+
+                      add(
+                          'REVERSE_SPLIT',
+                          language,
+                          sm.start(),
+                          ratio=list(ratio) if ratio else None
+                      )
+
+                  for m in re.finditer(ISSUE,sentence,re.I):
+
+                      n=integer(m.group(1))
+
+                      if n:
+                          add(
+                              'ISSUANCE',
+                              'PROPOSED_OR_CONDITIONAL_LANGUAGE'
+                              if future
+                              else 'ISSUED_LANGUAGE',
+                              m.start(),
+                              quantity=n
+                          )
+
+                  for m in re.finditer(ADS_RATIO,sentence,re.I):
+
+                      n=integer(m.group(1))
+
+                      if n:
+                          add(
+                              'ADS_BASIS',
+                              'PROPOSED_OR_CONDITIONAL_LANGUAGE'
+                              if future
+                              else 'REPRESENTATION_LANGUAGE',
+                              m.start(),
+                              ordinary_per_ads=n
+                          )
+
+                  for m in re.finditer(COUNT,sentence,re.I):
+
+                      n=integer(m.group(1))
+
+                      if (
+                          n and d and not future
+                          and re.search(
+                              r'\bas of\b',
+                              sentence,
+                              re.I
+                          )
+                      ):
+                          add(
+                              'OUTSTANDING_COUNT',
+                              'DATED_COUNT_LANGUAGE',
+                              m.start(),
+                              quantity=n
+                          )
+
+                  if len(out)>=100:
+                      break
+
+              return out[:100]
+
+
+          def valid_filing(f):
+
+              return (
+                  isinstance(f,dict)
+                  and bool(core.day(f.get('filed')))
+                  and bool(
+                      re.fullmatch(
+                          core.ACC,
+                          str(f.get('accession'))
+                      )
+                  )
+                  and bool(
+                      re.fullmatch(
+                          core.DOC,
+                          str(f.get('doc')),
+                          re.I
+                      )
+                  )
+              )
+
+
+          def fetch_doc(c,f,base,q):
+
+              r=dict(f,origin='V22_PRIMARY')
+
+              assert valid_filing(f)
+
+              url=(
+                  f"https://www.sec.gov/Archives/edgar/data/"
+                  f"{int(c)}/{f['accession'].replace('-','')}/{f['doc']}"
+              )
+
+              raw,st=core.fetch(url,8_000_000)
+
+              r.update(
+                  url=url,
+                  status=st,
+                  events=[],
+                  inline_counts=[]
+              )
+
+              if raw is None:
+                  return r
+
+              r['sha256']=core.sha(raw)
+
+              try:
+
+                  root=core.html.fromstring(
+                      raw,
+                      parser=core.html.HTMLParser(
+                          no_network=True
+                      )
+                  )
+
+                  r['inline_counts']=v21.inline_counts(
+                      root,c
+                  )
+
+                  for e in root.xpath('//script|//style'):
+
+                      if e.getparent() is not None:
+                          e.drop_tree()
+
+                  txt=' '.join(
+                      ' '.join(root.itertext()).split()
+                  )
+
+                  r['status']=(
+                      'TEXT_REVIEW_OK'
+                      if txt
+                      else 'EMPTY_TEXT_REVIEW'
+                  )
+
+                  r['hints']=[
+                      k for k,p in core.PATTERNS.items()
+                      if re.search(p,txt,re.I)
+                  ]
+
+                  r['events']=extract(
+                      txt,r,base,q,'V22_PRIMARY'
+                  )
+
+              except (
+                  ValueError,
+                  core.html.etree.LxmlError
+              ):
+                  r['status']='TEXT_PARSE_REVIEW'
+
+              return r
+
+
+          def priority(f,no_base):
+
+              form=str(f.get('form',''))
+
+              if no_base and form in core.PERIODIC:
+                  return 0
+
+              if form.startswith(('8-K','6-K')):
+                  return 1
+
+              if form.startswith((
+                  '424B','S-1','S-3','F-1','F-3','POS AM'
+              )):
+                  return 2
+
+              if form in core.PERIODIC:
+                  return 3
+
+              return 4
+
+
+          def plan(x,max_docs):
+
+              r,m=x['capital_review'],x['market']
+
+              q=core.day(m.get('quote_date'))
+              base=core.day(r.get('count_date'))
+              c=core.cik(r.get('cik'))
+
+              if not c or not q:
+                  return (
+                      [],
+                      0,
+                      len(
+                          r.get(
+                              'unreviewed_primary_filings',
+                              []
+                          )
+                      )
+                  )
+
+              low=base or q-timedelta(days=180)
+
+              pending={
+                  f['accession']:f
+                  for f in r.get(
+                      'unreviewed_primary_filings',[]
+                  )
+                  if valid_filing(f)
+              }
+
+              old={
+                  f['accession']:f
+                  for f in r.get('documents',[])
+                  if valid_filing(f)
+              }
+
+              eligible=lambda f: (
+                  low<=core.day(f['filed'])<=q
+              )
+
+              new=sorted(
+                  (
+                      f for f in pending.values()
+                      if eligible(f)
+                  ),
+                  key=lambda f:(
+                      priority(f,base is None),
+                      -core.day(f['filed']).toordinal(),
+                      f['accession']
+                  )
+              )
+
+              repeat=sorted(
+                  (
+                      f for f in old.values()
+                      if eligible(f)
+                      and f['accession'] not in pending
+                      and (
+                          f.get('hints')
+                          or base is None
+                      )
+                  ),
+                  key=lambda f:(
+                      priority(f,base is None),
+                      -core.day(f['filed']).toordinal(),
+                      f['accession']
+                  )
+              )
+
+              chosen=new[:max_docs]
+
+              if repeat and max_docs>=2:
+
+                  chosen=new[:max_docs-1]+repeat[:1]
+
+                  if len(chosen)<max_docs:
+
+                      ids={
+                          f['accession'] for f in chosen
+                      }
+
+                      chosen += [
+                          f for f in repeat+new
+                          if f['accession'] not in ids
+                      ][:max_docs-len(chosen)]
+
+              elif len(chosen)<max_docs:
+
+                  chosen+=repeat[
+                      :max_docs-len(chosen)
+                  ]
+
+              return (
+                  chosen,
+                  len(new),
+                  len(
+                      r.get(
+                          'unreviewed_primary_filings',[]
+                      )
+                  )-len(new)
+              )
+
+
+          def bridge(x,events,additional_hints=()):
+
+              r,m=x['capital_review'],x['market']
+
+              base=core.day(r.get('count_date'))
+              q=core.day(m.get('quote_date'))
+              n=r.get('shares')
+              p=core.positive(m.get('price'))
+
+              if (
+                  not base
+                  or not q
+                  or type(n) is not int
+                  or n<=0
+                  or not p
+                  or len(r.get('listing_pairs',[]))!=1
+                  or {'ADS','CLASS'} & (
+                      set(
+                          r.get(
+                              'capital_event_language',
+                              []
+                          )
+                      )
+                      | set(additional_hints)
+                  )
+                  or any(
+                      e['kind']=='ADS_BASIS'
+                      for e in events
+                  )
+              ):
+                  return None
+
+              candidates=[
+                  e for e in events
+                  if e['kind']=='REVERSE_SPLIT'
+                  and e['language']=='EXECUTION_LANGUAGE'
+                  and e['date_relation'] not in (
+                      'ON_OR_BEFORE_COUNT',
+                      'ON_QUOTE_DAY_OR_LATER'
+                  )
+              ]
+
+              keys={
+                  (
+                      e['date_candidate'],
+                      tuple(e.get('ratio') or [])
+                  )
+                  for e in candidates
+              }
+
+              if len(keys)!=1:
+                  return None
+
+              d,ratio=next(iter(keys))
+
+              if (
+                  not d
+                  or len(ratio)!=2
+                  or ratio[0]!=1
+                  or ratio[1]<=1
+              ):
+                  return None
+
+              if not any(
+                  e['origin']=='V22_PRIMARY'
+                  and e['date_relation']=='AFTER_COUNT_BEFORE_QUOTE'
+                  and core.day(e['date_candidate'])
+                  <=core.day(e['filed'])<q
+                  for e in candidates
+              ):
+                  return None
+
+              if any(
+                  e['kind']=='ISSUANCE'
+                  and e['date_relation'] not in (
+                      'ON_OR_BEFORE_COUNT',
+                      'ON_QUOTE_DAY_OR_LATER'
+                  )
+                  for e in events
+              ):
+                  return None
+
+              adjusted=Decimal(n)/Decimal(ratio[1])
+
+              cap=adjusted*Decimal(str(p))
+
+              return dict(
+                  status='HYPOTHETICAL_SPLIT_ONLY_NOT_VERIFIED',
+                  ratio=f'1:{ratio[1]}',
+                  date_candidate=d,
+                  hypothetical_shares=str(adjusted),
+                  hypothetical_cap_usd=float(cap)
+              )
+
+
+          def review(x,new,planned,pending,excluded):
+
+              r,m=x['capital_review'],x['market']
+
+              q=core.day(m.get('quote_date'))
+              base=core.day(r.get('count_date'))
+
+              old=r.get('documents',[])
+
+              events=[]
+
+              if q:
+
+                  for d in old:
+
+                      if (
+                          d.get('status')!='TEXT_REVIEW_OK'
+                          or not valid_filing(d)
+                      ):
+                          continue
+
+                      for excerpts in d.get(
+                          'evidence_excerpts',{}
+                      ).values():
+
+                          for t in excerpts:
+
+                              events.extend(
+                                  extract(
+                                      t,d,base,q,
+                                      'V21_EXCERPT'
+                                  )
+                              )
+
+              for d in new:
+                  events.extend(d.get('events',[]))
+
+              unique={}
+
+              for e in events:
+
+                  key=(
+                      e['accession'],
+                      e['kind'],
+                      e['language'],
+                      e['date_candidate'],
+                      tuple(e.get('ratio') or []),
+                      e.get('quantity'),
+                      e.get('ordinary_per_ads'),
+                      e['excerpt']
+                  )
+
+                  if (
+                      key not in unique
+                      or e['origin']=='V22_PRIMARY'
+                  ):
+                      unique[key]=e
+
+              events=list(unique.values())
+
+              good=[
+                  d for d in new
+                  if d.get('status')=='TEXT_REVIEW_OK'
+              ]
+
+              covered={
+                  d['accession'] for d in good
+              }
+
+              pending_ids={
+                  f['accession']
+                  for f in r.get(
+                      'unreviewed_primary_filings',[]
+                  )
+                  if valid_filing(f)
+              }
+
+              recovered=len(covered & pending_ids)
+
+              inline,ist=(
+                  v21.select_inline(old+good,q)
+                  if q
+                  else ([], 'NO_QUOTE_DATE')
+              )
+
+              inline_hint=None
+
+              if (
+                  ist=='OK'
+                  and r.get('status')=='NO_SEC_DATED_COUNT'
+                  and len(r.get('listing_pairs',[]))==1
+              ):
+
+                  p=core.positive(m.get('price'))
+
+                  if p:
+
+                      inline_hint=dict(
+                          status='DATED_INLINE_COUNT_CANDIDATE_ONLY',
+                          shares=inline[0]['shares'],
+                          date=inline[0]['as_of'],
+                          raw_count_times_price=(
+                              inline[0]['shares']*p
+                          )
+                      )
+
+              hyp=bridge(
+                  x,
+                  events,
+                  {
+                      h for d in good
+                      for h in d.get('hints',[])
+                  }
+              )
+
+              if not core.cik(r.get('cik')) or not q:
+
+                  status='IDENTITY_OR_QUOTE_REVIEW'
+
+              elif hyp:
+
+                  status='SPLIT_HYPOTHESIS_REVIEW'
+
+              elif inline_hint:
+
+                  status='INLINE_COUNT_CANDIDATE_REVIEW'
+
+              elif any(
+                  e['kind']=='ADS_BASIS'
+                  for e in events
+              ):
+
+                  status='ADS_RATIO_EVIDENCE_REVIEW'
+
+              elif any(
+                  e['kind']=='REVERSE_SPLIT'
+                  and e['language']=='EXECUTION_LANGUAGE'
+                  for e in events
+              ):
+
+                  status='SPLIT_EXECUTION_LANGUAGE_REVIEW'
+
+              elif any(
+                  e['kind']=='ISSUANCE'
+                  and e['language']=='ISSUED_LANGUAGE'
+                  for e in events
+              ):
+
+                  status='ISSUANCE_LANGUAGE_REVIEW'
+
+              elif events:
+
+                  status='CAPITAL_LANGUAGE_REVIEW'
+
+              else:
+
+                  status='NO_QUANTITATIVE_EVIDENCE_RECOVERED'
+
+              return dict(
+                  status=status,
+                  events=events,
+                  new_documents=new,
+                  planned_documents=planned,
+                  new_documents_read=len(good),
+                  prior_pending_in_window=pending,
+                  prior_pending_outside_window=excluded,
+                  pending_in_window_after=max(
+                      0,pending-recovered
+                  ),
+                  prior_pending_recovered=recovered,
+                  inline_count_status=ist,
+                  inline_count_evidence=inline,
+                  inline_count_candidate=inline_hint,
+                  split_hypothesis=hyp,
+                  event_history_verified=False,
+                  exhibits_reviewed=False,
+                  final_verified=False
+              )
+
+
+          def tests():
+
+              v21.tests()
+
+              d=dict(
+                  accession='0000000001-26-000001',
+                  filed='2026-12-22',
+                  form='8-K'
+              )
+
+              b,q=date(2026,12,1),date(2026,12,24)
+
+              e=extract(
+                  'On December 15, 2026, the company effected a 1-for-20 reverse stock split.',
+                  d,b,q,'V22_PRIMARY'
+              )
+
+              assert e[0]['ratio']==[1,20]
+
+              assert (
+                  e[0]['language']=='EXECUTION_LANGUAGE'
+              )
+
+              assert (
+                  e[0]['date_relation']
+                  =='AFTER_COUNT_BEFORE_QUOTE'
+              )
+
+              x=dict(
+                  capital_review=dict(
+                      count_date=str(b),
+                      shares=20_000_000,
+                      listing_pairs=[['TEST','NASDAQ']]
+                  ),
+                  market=dict(
+                      price=2,
+                      quote_date=str(q)
+                  )
+              )
+
+              assert (
+                  bridge(x,e)['hypothetical_cap_usd']
+                  ==2_000_000
+              )
+
+              f=extract(
+                  'On December 15, 2026, the company will implement a 1-for-20 reverse split.',
+                  d,b,q,'V22_PRIMARY'
+              )
+
+              assert (
+                  f[0]['language']
+                  =='PROPOSED_OR_CONDITIONAL_LANGUAGE'
+              )
+
+              assert bridge(x,f) is None
+
+              same=extract(
+                  'On December 24, 2026, the company effected a 1-for-20 reverse split.',
+                  d,b,q,'V22_PRIMARY'
+              )
+
+              assert bridge(x,same) is None
+
+              ads=extract(
+                  'Each ADS represents 100 ordinary shares.',
+                  d,b,q,'V22_PRIMARY'
+              )
+
+              assert ads[0]['ordinary_per_ads']==100
+
+              iss=extract(
+                  'On December 18, 2026, the company issued 200,000 ordinary shares.',
+                  d,b,q,'V22_PRIMARY'
+              )
+
+              assert iss[0]['quantity']==200000
+
+              assert bridge(x,e+iss) is None
+
+              cnt=extract(
+                  'As of December 19, 2026, 123,456 ordinary shares were outstanding.',
+                  d,b,q,'V22_PRIMARY'
+              )
+
+              assert cnt[0]['quantity']==123456
+
+              assert bridge(
+                  x,
+                  [dict(e[0],origin='V21_EXCERPT')]
+              ) is None
+
+              print(
+                  'CAPITAL INTELLIGENCE SELF TESTS PASSED',
+                  flush=True
+              )
+
+
+          def gh(*args):
+
+              return subprocess.check_output(
+                  [
+                      'gh',
+                      *args,
+                      '--repo',
+                      os.environ['GITHUB_REPOSITORY']
+                  ],
+                  text=True
+              )
+
+
+          def main():
+
+              tests()
+
+              rid=os.environ['RUN_ID'].strip()
+
+              if not rid:
+
+                  runs=json.loads(gh(
+                      'run','list',
+                      '--workflow',WF,
+                      '--branch','main',
+                      '--status','completed',
+                      '--limit','100',
+                      '--json','databaseId,conclusion'
+                  ))
+
+                  rid=next(
+                      (
+                          str(z['databaseId'])
+                          for z in runs
+                          if z['conclusion']=='success'
+                      ),
+                      ''
+                  )
+
+              assert rid.isdigit()
+
+              gh(
+                  'run','download',rid,
+                  '--name',PRIOR,
+                  '--dir','input'
+              )
+
+              files=list(
+                  Path('input').rglob(PRIOR+'.json')
+              )
+
+              assert len(files)==1
+
+              raw=files[0].read_bytes()
+
+              obj=json.loads(raw)
+
+              s=obj['summary']
+              rows=obj['rows']
+
+              assert s['version']==v21.VERSION
+
+              assert s['scanner_memory_modified'] is False
+
+              assert s['final_verified_matches']==0
+
+              assert (
+                  s['market_cap_limit_usd']==core.LIMIT
+              )
+
+              assert (
+                  s['max_short_inclusive']==core.MAX_SHORT
+              )
+
+              assert (
+                  len(rows)
+                  ==s['queue_symbols']
+                  ==len({
+                      x['source']['symbol']
+                      for x in rows
+                  })
+              )
+
+              assert dict(Counter(
+                  x['status'] for x in rows
+              ))==s['screening_outcomes']
+
+              assert dict(Counter(
+                  x['status']
+                  for x in obj['low_row_ledger']
+              ))==s['identity_outcomes_v20']
+
+              for x in rows:
+
+                  a=x['source']
+
+                  assert a['currency']=='USD'
+
+                  assert type(a['available']) is int
+
+                  assert (
+                      0<=a['available']<=core.MAX_SHORT
+                  )
+
+                  assert a['exchange'] in (
+                      'NASDAQ','NYSE','NYSE AMERICAN'
+                  )
+
+                  assert re.fullmatch(
+                      r'[A-Z0-9]{1,15}',
+                      a['symbol']
+                  )
+
+              matches=[
+                  x for x in rows
+                  if x['status']==core.MATCH
+              ]
+
+              assert len(matches)==s['provider_matches']
+
+              assert set(
+                  s['provider_match_symbols']
+              )=={
+                  x['source']['symbol']
+                  for x in matches
+              }
+
+              max_docs=int(os.environ['MAX_DOCS'])
+
+              max_sec=int(os.environ['MAX_SEC'])
+
+              assert 1<=max_docs<=8
+
+              assert 1<=max_sec<=100
+
+              matches.sort(
+                  key=lambda x:(
+                      not x['capital_review'].get(
+                          'threshold_disagreement',
+                          False
+                      ),
+                      x['source']['available'],
+                      x['source']['symbol']
+                  )
+              )
+
+              plans=[]
+
+              data={}
+
+              for x in matches[:max_sec]:
+
+                  sym=x['source']['symbol']
+
+                  selected,pending,excluded=plan(
+                      x,max_docs
+                  )
+
+                  plans.append((
+                      x,selected,pending,excluded
+                  ))
+
+                  data[sym]=[]
+
+              for i in range(max_docs):
+
+                  for x,selected,_,_ in plans:
+
+                      if core.sec_stopped or core.sec_budget:
+                          break
+
+                      if i>=len(selected):
+                          continue
+
+                      r=x['capital_review']
+                      m=x['market']
+                      sym=x['source']['symbol']
+
+                      d=fetch_doc(
+                          core.cik(r['cik']),
+                          selected[i],
+                          core.day(r.get('count_date')),
+                          core.day(m['quote_date'])
+                      )
+
+                      data[sym].append(d)
+
+                      print(
+                          'DOCUMENT',
+                          sym,
+                          d['accession'],
+                          d['status'],
+                          flush=True
+                      )
+
+                  if core.sec_stopped or core.sec_budget:
+                      break
+
+              for x in rows:
+
+                  x['capital_intelligence']=dict(
+                      status='NOT_TARGETED',
+                      events=[],
+                      final_verified=False
+                  )
+
+              for x,selected,pending,excluded in plans:
+
+                  sym=x['source']['symbol']
+
+                  v=review(
+                      x,
+                      data[sym],
+                      len(selected),
+                      pending,
+                      excluded
+                  )
+
+                  x['capital_intelligence']=v
+
+                  print(
+                      'INTELLIGENCE',
+                      sym,
+                      v['status'],
+                      len(v['events']),
+                      v['pending_in_window_after'],
+                      flush=True
+                  )
+
+              reviews=[
+                  x['capital_intelligence']
+                  for x in matches
+              ]
+
+              aligned=[
+                  x for x in matches
+                  if x['capital_review'].get(
+                      'estimate'
+                  ) is not None
+                  and x['capital_review']['estimate']
+                  <core.LIMIT
+              ]
+
+              disagree=[
+                  x for x in matches
+                  if x['capital_review'].get(
+                      'threshold_disagreement'
+                  ) is True
+              ]
+
+              assert (
+                  len(aligned)
+                  ==s['both_below_limit_estimate']
+              )
+
+              assert (
+                  len(disagree)
+                  ==s['threshold_disagreements']
+              )
+
+              summary=dict(
+                  version=VERSION,
+
+                  scope='FROZEN_V21_CAPITAL_EVIDENCE_REVIEW',
+
+                  prior_run_id=rid,
+
+                  input_sha256=core.sha(raw),
+
+                  v21_workflow_sha256=core.sha(
+                      path.read_bytes()
+                  ),
+
+                  completed_utc=core.now().isoformat(),
+
+                  ibkr_snapshot=s['ibkr_snapshot'],
+
+                  ibkr_sha256=s['ibkr_sha256'],
+
+                  ibkr_snapshot_refreshed=False,
+
+                  ibkr_timezone_verified=False,
+
+                  quote_times_may_differ_from_ibkr_snapshot=True,
+
+                  queue_symbols=len(rows),
+
+                  provider_matches=len(matches),
+
+                  provider_match_symbols=s[
+                      'provider_match_symbols'
+                  ],
+
+                  unresolved_market_review=s[
+                      'unresolved_market_review'
+                  ],
+
+                  screening_outcomes=s[
+                      'screening_outcomes'
+                  ],
+
+                  both_below_limit_estimate=len(aligned),
+
+                  both_below_symbols=s[
+                      'both_below_symbols'
+                  ],
+
+                  threshold_disagreements=len(disagree),
+
+                  threshold_disagreement_symbols=s[
+                      'threshold_disagreement_symbols'
+                  ],
+
+                  intelligence_targets=len(plans),
+
+                  intelligence_outcomes=dict(Counter(
+                      v['status'] for v in reviews
+                  )),
+
+                  evidence_candidates=sum(
+                      len(v.get('events',[]))
+                      for v in reviews
+                  ),
+
+                  event_kinds=dict(Counter(
+                      e['kind']
+                      for v in reviews
+                      for e in v.get('events',[])
+                  )),
+
+                  split_hypothesis_symbols=[
+                      x['source']['symbol']
+                      for x in matches
+                      if x['capital_intelligence'].get(
+                          'split_hypothesis'
+                      )
+                  ],
+
+                  inline_count_candidate_symbols=[
+                      x['source']['symbol']
+                      for x in matches
+                      if x['capital_intelligence'].get(
+                          'inline_count_candidate'
+                      )
+                  ],
+
+                  new_documents_read=sum(
+                      v.get('new_documents_read',0)
+                      for v in reviews
+                  ),
+
+                  prior_unreviewed_primary_filings=s[
+                      'unreviewed_primary_filings'
+                  ],
+
+                  prior_pending_recovered=sum(
+                      v.get('prior_pending_recovered',0)
+                      for v in reviews
+                  ),
+
+                  pending_in_targeted_window=sum(
+                      v.get('pending_in_window_after',0)
+                      for v in reviews
+                  ),
+
+                  excluded_from_targeted_window=sum(
+                      v.get('prior_pending_outside_window',0)
+                      for v in reviews
+                  ),
+
+                  sec_requests=core.sec_requests,
+
+                  sec_downloaded_bytes=core.sec_bytes,
+
+                  sec_access_stopped=core.sec_stopped,
+
+                  sec_budget_reached=core.sec_budget,
+
+                  max_short_inclusive=core.MAX_SHORT,
+
+                  market_cap_limit_usd=core.LIMIT,
+
+                  complete_market_scan=False,
+
+                  complete_event_history_verified=False,
+
+                  market_cap_independently_verified=False,
+
+                  final_verified_matches=0,
+
+                  scanner_memory_modified=False
+              )
+
+              out=Path('intelligence-report')
+
+              out.mkdir(exist_ok=True)
+
+              obj['prior_summary_v21']=s
+
+              obj['summary']=summary
+
+              (
+                  out/(STATE+'.json')
+              ).write_text(
+                  json.dumps(
+                      obj,
+                      indent=2,
+                      allow_nan=False
+                  ),
+                  encoding='utf-8'
+              )
+
+              (
+                  out/'summary.json'
+              ).write_text(
+                  json.dumps(
+                      summary,
+                      indent=2,
+                      allow_nan=False
+                  ),
+                  encoding='utf-8'
+              )
+
+              with (
+                  out/'capital-intelligence.csv'
+              ).open(
+                  'w',
+                  newline='',
+                  encoding='utf-8'
+              ) as f:
+
+                  wr=csv.writer(f)
+
+                  wr.writerow([
+                      'Symbol',
+                      'Short available',
+                      'CTB %',
+                      'Provider cap USD',
+                      'SEC estimate USD',
+                      'Prior review',
+                      'Intelligence status',
+                      'Evidence candidates',
+                      'Hypothetical cap USD'
+                  ])
+
+                  for x in matches:
+
+                      a=x['source']
+                      m=x['market']
+                      r=x['capital_review']
+                      v=x['capital_intelligence']
+
+                      wr.writerow([
+                          a['symbol'],
+                          a['available'],
+                          a.get('ctb_pct'),
+                          m.get('market_cap'),
+                          r.get('estimate'),
+                          r['status'],
+                          v['status'],
+                          len(v['events']),
+                          (
+                              v.get('split_hypothesis')
+                              or {}
+                          ).get('hypothetical_cap_usd')
+                      ])
+
+              with (
+                  out/'event-evidence.csv'
+              ).open(
+                  'w',
+                  newline='',
+                  encoding='utf-8'
+              ) as f:
+
+                  cols=[
+                      'kind',
+                      'language',
+                      'date_candidate',
+                      'date_relation',
+                      'ratio',
+                      'quantity',
+                      'ordinary_per_ads',
+                      'origin',
+                      'filed',
+                      'form',
+                      'accession',
+                      'url',
+                      'sha256',
+                      'excerpt'
+                  ]
+
+                  wr=csv.writer(f)
+
+                  wr.writerow(['symbol']+cols)
+
+                  for x in matches:
+
+                      for e in x[
+                          'capital_intelligence'
+                      ]['events']:
+
+                          wr.writerow(
+                              [x['source']['symbol']]
+                              +[e.get(k) for k in cols]
+                          )
+
+              with open(
+                  os.environ['GITHUB_STEP_SUMMARY'],
+                  'a',
+                  encoding='utf-8'
+              ) as f:
+
+                  f.write(
+                      '## Capital evidence intelligence — frozen V21, not final verification\n\n'
+                  )
+
+                  f.write(
+                      'Hypotheses do not replace provider or SEC market-cap estimates.\n\n'
+                  )
+
+                  f.write(
+                      '\n```json\n'
+                      +json.dumps(
+                          summary,
+                          indent=2,
+                          allow_nan=False
+                      )
+                      +'\n```\n'
+                  )
+
+              print(
+                  json.dumps(
+                      summary,
+                      indent=2,
+                      allow_nan=False
+                  ),
+                  flush=True
+              )
+
+              print(
+                  'READ-ONLY CAPITAL INTELLIGENCE REPORT COMPLETE',
+                  flush=True
+              )
+
+
+          if __name__=='__main__':
+              main()
+          PY
+
+      - name: Save capital intelligence report
+        uses: actions/upload-artifact@v4
+        with:
+          name: capital-intelligence-v221022
+          path: intelligence-report/
+          if-no-files-found: error
