@@ -1,0 +1,318 @@
+name: Abu Hisham V2.2.10.33 Smart Live Batch Resume
+
+on:
+  workflow_dispatch:
+    inputs:
+      checkpoint_run_id:
+        description: "Successful V32 or V33 checkpoint run ID"
+        type: string
+        required: true
+        default: "51884231418"
+      checkpoint_version:
+        description: "Version of the checkpoint run"
+        type: choice
+        options:
+          - V32
+          - V33
+        default: V32
+      maximum_symbols:
+        description: "Maximum new market requests per batch"
+        type: choice
+        options:
+          - "30"
+          - "60"
+          - "120"
+          - "300"
+          - "500"
+        default: "60"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-smart-live-batch-v221033
+  cancel-in-progress: false
+
+jobs:
+  smart-live-batch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CHECKPOINT_RUN_ID: ${{ inputs.checkpoint_run_id }}
+      CHECKPOINT_VERSION: ${{ inputs.checkpoint_version }}
+      MAX_SYMBOLS: ${{ inputs.maximum_symbols }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install market dependencies
+        run: python -m pip install yfinance==1.9.0 pandas-market-calendars lxml==6.1.1 PyYAML==6.0.3
+      - name: Resume market scan with fresh IBKR data
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, subprocess, time, types
+          from collections import Counter
+          from datetime import datetime
+          from pathlib import Path
+          import yaml
+
+          VERSION='MARKET-SHORT-SMART-LIVE-BATCH-RESUME-V2.2.10.33'
+          V32='MARKET-SHORT-LIVE-MARKET-REFRESH-V2.2.10.32'
+          ARTIFACT='smart-live-batch-v221033'
+          V32_ARTIFACT='live-market-refresh-v221032'
+          BASE=Path('.github/workflows/market-short-live-market-refresh-v221032.yml')
+          LIMIT=5000000
+          MAX_SHORT=10000
+          PENDING='PENDING_MARKET_SCAN'
+          CANDIDATE='LATEST_AVAILABLE_PROVIDER_MATCH_REVIEW'
+          CTB_MISSING='LATEST_AVAILABLE_PROVIDER_MATCH_CTB_MISSING_REVIEW'
+
+          def require(ok,msg):
+              if not ok: raise RuntimeError(msg)
+
+          def load_base(path):
+              raw=path.read_bytes()
+              wf=yaml.safe_load(raw)
+              run=next(s['run'] for s in wf['jobs']['live-market-refresh']['steps']
+                       if s.get('name')=='Refresh borrowing file and current market review queue')
+              require(run.startswith("python3 - <<'PY'\n") and run.rstrip().endswith('\nPY'),'Unexpected V32 workflow format')
+              b=types.ModuleType('v32_reused')
+              exec(compile(run.split('\n',1)[1].rstrip().rsplit('\nPY',1)[0],str(path),'exec'),b.__dict__)
+              require(b.VERSION==V32 and b.LIMIT==LIMIT and b.MAX_SHORT==MAX_SHORT,'Wrong V32 engine version')
+              return b,hashlib.sha256(raw).hexdigest()
+
+          def fetch_checkpoint(rid,kind):
+              require(re.fullmatch(r'[0-9]+',rid) is not None and kind in ('V32','V33'),'Invalid checkpoint input')
+              name=V32_ARTIFACT if kind=='V32' else ARTIFACT
+              repo=os.environ['GITHUB_REPOSITORY']
+              r=json.loads(subprocess.check_output(
+                  ['gh','run','view',rid,'--repo',repo,'--json','headBranch,conclusion'],text=True))
+              require(r['headBranch']=='main' and r['conclusion']=='success','Checkpoint must be successful on main')
+              subprocess.run(['gh','run','download',rid,'--repo',repo,'--name',name,'--dir','v33-checkpoint'],check=True)
+              files=list(Path('v33-checkpoint').rglob(name+'.json'))
+              require(len(files)==1,'Missing/ambiguous checkpoint JSON')
+              raw=files[0].read_bytes()
+              obj=json.loads(raw)
+              require(obj['summary']['version']==(V32 if kind=='V32' else VERSION),'Checkpoint version mismatch')
+              return obj,raw
+
+          def identity(a):
+              return tuple(a.get(k) for k in ('symbol','exchange','currency','figi','conid','isin'))
+
+          def valid_identity_key(a):
+              return bool(a.get('symbol') and a.get('exchange') and a.get('figi') and a.get('conid')
+                          and a.get('currency')=='USD')
+
+          def validate_checkpoint(old,prior_raw):
+              s=old['summary']
+              require(s['version'] in (V32,VERSION) and s['v31_artifact_sha256']==hashlib.sha256(prior_raw).hexdigest(),
+                      'Checkpoint or V31 source hash mismatch')
+              require(s['max_short_inclusive']==MAX_SHORT and s['market_cap_limit_usd']==LIMIT
+                      and s['market_cap_limit_exclusive'] is True and s['final_verified_matches']==0
+                      and s['scanner_memory_modified'] is False and s['market_cap_independently_verified'] is False,
+                      'Unexpected checkpoint rules')
+              rows=old['current_rows']
+              require(len(rows)==s['current_queue_symbols']==len({identity(r['source']) for r in rows}),
+                      'Checkpoint queue mismatch')
+              require(dict(Counter(r['status'] for r in rows))==s['screening_outcomes'],'Checkpoint status count mismatch')
+              for r in rows:
+                  a=r['source']
+                  require(valid_identity_key(a) and type(a['available']) is int and 0<=a['available']<=MAX_SHORT
+                          and r['verified'] is False,'Invalid checkpoint identity')
+              return {identity(r['source']):r for r in rows}
+
+          def quote_reuse(b,core,a,old,at,calendars):
+              if not old or identity(a)!=identity(old['source']):
+                  return None
+              m=old['market']
+              if (old['status'] not in (CANDIDATE,CTB_MISSING,core.ABOVE)
+                      or m.get('identity_match') is not True or m.get('quote_fresh') is not True):
+                  return None
+              try:
+                  q=datetime.fromisoformat(m['quote_utc'])
+                  if q.tzinfo is None: return None
+                  info=dict(symbol=a['symbol'],currency=m['currency'],quoteType=m['quote_type'],
+                            exchange=m['exchange'],regularMarketTime=q.timestamp(),
+                            regularMarketPrice=m['price'],marketCap=m['market_cap'],
+                            sharesOutstanding=m.get('provider_shares'))
+                  new=b.screen(core,a,info,at,calendars)
+                  if new['status'] not in (CANDIDATE,CTB_MISSING,core.ABOVE):
+                      return None
+                  new['retrieved_at']=m.get('retrieved_at')
+                  new['reuse_validated_at']=at.isoformat()
+                  return new
+              except (KeyError,ValueError,TypeError,OverflowError,OSError):
+                  return None
+
+          def build(b,core,prior,prior_raw,old,old_raw,rid,budget,usd,aliases,meta,calendars,now,provider,delay=lambda:None):
+              hist,priority=b.validate_prior(prior)
+              checkpoint=validate_checkpoint(old,prior_raw)
+              queue,low,unknown,groups=b.identify(core,usd,aliases)
+              ordered=b.ordered_queue(queue,hist,priority,budget)
+              dates_ok=bool(meta['ibkr_snapshot_date_ok'] and meta['listing_directory_date_ok'])
+              rows=[];reused=0
+
+              # Always use newly downloaded IBKR rows, never prior borrow counts or fees.
+              for a in ordered:
+                  previous=checkpoint.get(identity(a))
+                  old_status=previous['status'] if previous else None
+                  row=dict(source=a,market={},status=PENDING,verified=False,
+                           historical_symbol_exchange_match=(a['symbol'] in hist and a['exchange']==hist[a['symbol']]['exchange']),
+                           prior_identity_link_verified=False,quote_origin='NOT_REQUESTED',
+                           prior_checkpoint_status=old_status)
+                  if dates_ok:
+                      m=quote_reuse(b,core,a,previous,now(),calendars)
+                      if m:
+                          row.update(market=m,status=m['status'],quote_origin='REUSED_FRESH_QUOTE')
+                          reused+=1
+                  else:
+                      row['status']='SOURCE_DATE_REVIEW'
+                  rows.append(row)
+
+              # Complete unattempted names before retries for earlier incomplete responses.
+              pending=[r for r in rows if r['status']==PENDING]
+              pending.sort(key=lambda r:(r['prior_checkpoint_status'] not in (None,PENDING,'SOURCE_DATE_REVIEW'),))
+              stopped=False;failures=0;attempted=0
+              start=time.monotonic()
+
+              # A source-level stop in the checkpoint is carried forward by default.
+              blocked=old['summary'].get('provider_access_stopped') is True
+              if dates_ok and not blocked:
+                  for r in pending[:budget]:
+                      if stopped or time.monotonic()-start>1200: break
+                      a=r['source'];delay();attempted+=1
+                      try:
+                          info=provider(a['symbol'])
+                          if not isinstance(info,dict) or not info:
+                              failures+=1
+                              m=dict(status='MISSING_CAP_OR_PRICE',error_type='EMPTY_PROVIDER_RESPONSE',retrieved_at=now().isoformat())
+                          else:
+                              m=b.screen(core,a,info,now(),calendars)
+                              failures=0
+                      except Exception as e:
+                          failures+=1
+                          stopped=bool(re.search(r'429|403|rate.?limit|too many requests|forbidden',type(e).__name__+' '+str(e),re.I))
+                          m=dict(status='PROVIDER_ERROR_REVIEW',error_type=type(e).__name__,retrieved_at=now().isoformat())
+                      stopped=stopped or failures>=3
+                      r.update(market=m,status=m['status'],quote_origin='NEW_PROVIDER_REQUEST')
+                      print('V33',a['symbol'],a['available'],a['ctb_pct'],m.get('market_cap'),r['status'],flush=True)
+
+              # Revalidate every successful quote at report time.
+              finished=now()
+              expired=0
+              for r in rows:
+                  if r['status'] not in (CANDIDATE,CTB_MISSING,core.ABOVE): continue
+                  if quote_reuse(b,core,r['source'],r,finished,calendars) is None:
+                      r['market']['quote_fresh']=False
+                      r['status']='QUOTE_FRESHNESS_REVIEW'
+                      expired+=1
+
+              matches=[r for r in rows if r['status'] in (CANDIDATE,CTB_MISSING)]
+              remaining=[r for r in rows if r['status'] in (PENDING,'SOURCE_DATE_REVIEW')]
+              unresolved=[r for r in rows if r['status'] not in (CANDIDATE,CTB_MISSING,core.ABOVE,PENDING,'SOURCE_DATE_REVIEW')]
+              tr=b.transitions(core,hist,rows,usd,aliases,groups,dates_ok)
+
+              require(len(rows)==len(queue)==len({identity(r['source']) for r in rows}),'Current queue identity mismatch')
+
+              s=dict(meta,version=VERSION,checkpoint_run_id=rid,checkpoint_version=old['summary']['version'],
+                     checkpoint_sha256=core.sha(old_raw),source_v31_run_id=old['summary']['source_v31_run_id'],
+                     v31_artifact_sha256=core.sha(prior_raw),completed_utc=finished.isoformat(),
+                     max_short_inclusive=MAX_SHORT,market_cap_limit_usd=LIMIT,market_cap_limit_exclusive=True,
+                     market_provider='Yahoo Finance via yfinance',
+                     short_provider='IBKR published US stock availability file (not exchange-wide)',
+                     source_dates_ok=dates_ok,ibkr_downloaded_this_run=True,ibkr_snapshot_equals_checkpoint=meta['ibkr_sha256']==old['summary']['ibkr_sha256'],
+                     quote_times_may_differ_from_ibkr_snapshot=True,quotes_requested_this_run=attempted>0,
+                     historical_reference_candidates=len(hist),historical_priority_candidates=len(priority),
+                     unknown_availability_rows=len(unknown),low_short_rows=len(low),
+                     identity_outcomes=dict(Counter(a['status'] for a in low)),current_queue_symbols=len(rows),
+                     maximum_symbols=budget,market_attempted=attempted,quotes_reused=reused,quotes_expired_at_report=expired,
+                     provider_access_stopped=stopped or blocked,prior_provider_stop_carried_forward=blocked,
+                     screening_outcomes=dict(Counter(r['status'] for r in rows)),
+                     current_provider_review_matches=len(matches),current_provider_review_symbols=[r['source']['symbol'] for r in matches],
+                     remaining_unattempted=len(remaining),unresolved_quote_review=len(unresolved),
+                     matches_with_missing_ctb=sum(r['status']==CTB_MISSING for r in matches),
+                     queue_first_pass_complete=dates_ok and not remaining,
+                     scanner_memory_modified=False,complete_market_scan=False,complete_event_history_verified=False,
+                     market_cap_independently_verified=False,final_verified_matches=0)
+
+              return dict(summary=s,current_rows=rows,current_provider_review=matches,remaining_queue=remaining,
+                          unresolved_quote_review=unresolved,low_short_identity_ledger=low,
+                          unknown_availability_rows=unknown,historical_transitions=tr)
+
+          def write_report(b,report,out):
+              # Reuse the V32 report schema with a new artifact name, not its memory.
+              b.ARTIFACT=ARTIFACT
+              summary_path=os.environ.pop("GITHUB_STEP_SUMMARY",None)
+              try:
+                  b.write_report(report,out)
+              finally:
+                  if summary_path is not None: os.environ["GITHUB_STEP_SUMMARY"]=summary_path
+
+              review=[dict(symbol=r['source']['symbol'],exchange=r['source']['exchange'],
+                           short_available=r['source']['available'],ctb_pct=r['source']['ctb_pct'],
+                           market_cap=r['market'].get('market_cap'),quote_utc=r['market'].get('quote_utc'),
+                           quote_origin=r['quote_origin'],prior_checkpoint_status=r['prior_checkpoint_status'],
+                           status=r['status'],verified=False) for r in report['current_rows']]
+
+              fields=['symbol','exchange','short_available','ctb_pct','market_cap','quote_utc',
+                      'quote_origin','prior_checkpoint_status','status','verified']
+
+              b.csv_write(out/'batch-ledger.csv',fields,review)
+              b.csv_write(out/'unresolved-quote-review.csv',fields,[r for r in review if r['status'] not in
+                          (CANDIDATE,CTB_MISSING,'PROVIDER_CAP_AT_OR_ABOVE_LIMIT',PENDING,'SOURCE_DATE_REVIEW')])
+
+              if os.environ.get('GITHUB_STEP_SUMMARY'):
+                  with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
+                      s=report['summary'];f.write('\n## V33 Smart batch and resume\n\n')
+                      for k in ('ibkr_snapshot','source_dates_ok','current_queue_symbols','market_attempted','current_provider_review_matches','quotes_reused','quotes_expired_at_report','remaining_unattempted','unresolved_quote_review','ibkr_snapshot_equals_checkpoint','provider_access_stopped','prior_provider_stop_carried_forward','final_verified_matches'):
+                          f.write(f'- {k}: {s[k]}\n')
+                      f.write('\nAll borrow rows are from the newly downloaded file. Only identity- and freshness-checked quotes may be reused.\n')
+
+          def main():
+              import yfinance as yf
+              import pandas_market_calendars as pmc
+              b,engine_hash=load_base(BASE)
+              core,core_hash=b.load_core(b.BASE)
+              core.tests()
+
+              rid=os.environ['CHECKPOINT_RUN_ID'].strip()
+              kind=os.environ['CHECKPOINT_VERSION'].strip()
+              budget=int(os.environ['MAX_SYMBOLS'])
+              require(1<=budget<=500,'Invalid batch size')
+
+              old,old_raw=fetch_checkpoint(rid,kind)
+              prior,prior_raw=b.load_prior(str(old['summary']['source_v31_run_id']))
+              validate_checkpoint(old,prior_raw)
+
+              acquired=core.now()
+              today,last,calendars=b.make_calendars(core,pmc,acquired)
+              usd,aliases,meta=b.acquire_sources(core,today,last)
+              meta['last_opened_session']=str(last)
+              meta['market_session_state']='REGULAR_SESSION_OPEN' if any(o<=acquired<c for o,c in calendars['NYSE']) else 'REGULAR_SESSION_CLOSED'
+
+              report=build(b,core,prior,prior_raw,old,old_raw,rid,budget,usd,aliases,meta,calendars,core.now,
+                           lambda s:yf.Ticker(s).get_info(),lambda:time.sleep(2))
+
+              report['summary']['v32_engine_sha256']=engine_hash
+              report['summary']['v20_engine_sha256']=core_hash
+
+              write_report(b,report,Path('smart-live-batch-report'))
+
+              print(json.dumps(report['summary'],indent=2,allow_nan=False),flush=True)
+              print('V33 SMART LIVE BATCH REPORT COMPLETE',flush=True)
+
+          if __name__=='__main__':
+              main()
+          PY
+
+      - name: Save V33 smart batch report
+        uses: actions/upload-artifact@v6
+        with:
+          name: smart-live-batch-v221033
+          path: smart-live-batch-report/
+          if-no-files-found: error
