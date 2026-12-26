@@ -1,0 +1,370 @@
+name: Abu Hisham Short Dashboard
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Abu Hisham V2.2.10.35 Final Operational Scanner"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+  pages: read
+
+concurrency:
+  group: abu-hisham-short-dashboard
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Read latest successful scanner report
+        run: |
+          python3 - <<'PY'
+          import json,csv,math,re,os,subprocess
+          from pathlib import Path
+          WORKFLOW='market-short-final-operational-v221035.yml'
+          ARTIFACT='abu-hisham-short-final-v221035'
+          def prepare(raw,out):
+              d=json.loads(raw);s=d['summary']
+              assert s['version']=='MARKET-SHORT-FINAL-OPERATIONAL-V2.2.10.35'
+              assert len(d['candidates'])==s['provider_candidates'] and len(d['unresolved_market'])==s['unresolved_market']
+              assert s['provider_candidates']+s['above_limit']+s['unresolved_market']==s['market_queue']
+              assert s['final_verified_matches']==0
+              fields=['symbol','exchange','short_available','ctb_pct','price_usd','provider_cap_usd','sec_estimate_usd','quote_date','market_status','sec_status','tier','verified']
+              def row(r):
+                  assert re.fullmatch(r'[A-Z0-9]{1,15}',r['symbol']) and r['verified'] is False
+                  assert type(r['short_available']) is int and 0<=r['short_available']<=10000
+                  return {k:r.get(k) for k in fields}
+              candidates=[row(r) for r in d['candidates']]
+              unresolved=[row(r) for r in d['unresolved_market']]
+              for r in candidates:
+                  assert r['exchange'] in ('NASDAQ','NYSE','NYSE AMERICAN') and 0<r['provider_cap_usd']<5000000
+              keys=['completed_utc','market_queue','provider_candidates','unresolved_market','final_verified_matches','pending_market','market_outcomes','candidate_tiers','source_dates_ok','source_dates_ok_at_report','last_opened_session','ibkr_snapshot']
+              data=dict(summary={k:s[k] for k in keys},candidates=candidates,unresolved=unresolved)
+              out.mkdir(exist_ok=True)
+              (out/'report.json').write_text(json.dumps(data,allow_nan=False),encoding='utf-8')
+              with (out/'short-candidates.csv').open('w',encoding='utf-8-sig',newline='') as f:
+                  w=csv.DictWriter(f,fields);w.writeheader();w.writerows(candidates)
+          def main():
+              repo=os.environ['GITHUB_REPOSITORY']
+              runs=json.loads(subprocess.check_output(['gh','run','list','--repo',repo,'--workflow',WORKFLOW,'--branch','main','--status','success','--limit','1','--json','databaseId,conclusion,headBranch'],text=True))
+              assert len(runs)==1 and runs[0]['conclusion']=='success' and runs[0]['headBranch']=='main'
+              rid=str(runs[0]['databaseId'])
+              subprocess.run(['gh','run','download',rid,'--repo',repo,'--name',ARTIFACT,'--dir','scanner-source'],check=True)
+              files=list(Path('scanner-source').rglob(ARTIFACT+'.json'))
+              assert len(files)==1
+              prepare(files[0].read_bytes(),Path('site'))
+              print('Published report from V35 run '+rid)
+          if __name__=='__main__':main()
+          PY
+          cat > site/index.html <<'HTML'
+          <!doctype html>
+          <html lang="ar" dir="rtl">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <meta name="theme-color" content="#0c1424">
+          <meta name="apple-mobile-web-app-capable" content="yes">
+          <title>Abu Hisham | Short Scanner</title>
+          <style>
+          :root{color-scheme:dark;--bg:#0c1424;--panel:#142139;--line:#2c3d58;--ink:#edf5ff;--muted:#a9bacf;--green:#48d9a4;--warn:#f0cc72;--red:#ff9b9b}
+          *{box-sizing:border-box}
+          body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,sans-serif}
+          main{max-width:1100px;margin:auto;padding:22px 16px 48px}
+          header{display:flex;align-items:center;justify-content:space-between;gap:10px}
+          h1{font-size:24px;margin:0;line-height:1.25}
+          h2{font-size:18px;margin:0 0 12px}
+          p{margin:6px 0}
+          .muted{color:var(--muted);font-size:13px}
+          .brand{color:var(--green);font-weight:800;font-size:12px;letter-spacing:1px}
+          button,select,input,a.download{font:inherit;color:var(--ink);background:#1b2c46;border:1px solid var(--line);border-radius:10px;min-height:44px;padding:9px 12px}
+          button,a.download{cursor:pointer;text-decoration:none}
+          button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid var(--green);outline-offset:2px}
+          .notice{background:#202a38;border:1px solid #5a503c;border-radius:12px;padding:12px;color:var(--warn);margin:20px 0}
+          .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:16px 0}
+          .metric,.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px}
+          .metric strong{display:block;font-size:27px;font-variant-numeric:tabular-nums}
+          .metric span{font-size:12px;color:var(--muted)}
+          .metric.primary strong{color:var(--green)}
+          .panel{margin-top:16px}
+          .toolbar{display:grid;grid-template-columns:2fr 1fr 1fr;gap:8px;margin-bottom:12px}
+          .toolbar input{min-width:0;width:100%}
+          select{width:100%;min-width:0}
+          .scroll{overflow:auto;border:1px solid var(--line);border-radius:10px}
+          table{border-collapse:collapse;width:100%;min-width:760px;text-align:right;font-variant-numeric:tabular-nums}
+          th,td{padding:12px 9px;border-bottom:1px solid var(--line);white-space:nowrap}
+          th{color:var(--muted);font-size:12px;background:#182840}
+          td:first-child{font-weight:800;color:var(--green)}
+          .num{direction:ltr;text-align:right}
+          .tier{font-size:12px;white-space:normal;min-width:145px}
+          .tier.agree{color:var(--green)}
+          .tier.review{color:var(--warn)}
+          .tier.conflict{color:var(--red)}
+          .footer{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:12px}
+          .hidden{display:none}
+          a{color:var(--green)}
+          #error{color:var(--red)}
+          @media(max-width:620px){
+          main{padding:17px 12px 34px}
+          h1{font-size:21px}
+          .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+          .metric strong{font-size:24px}
+          .toolbar{grid-template-columns:1fr 1fr}
+          .toolbar input{grid-column:1/-1}
+          .panel{padding:12px}
+          header button{font-size:13px}
+          }
+          </style>
+          </head>
+          <body>
+          <main>
+          <header>
+          <div>
+          <div class="brand" dir="ltr">ABU HISHAM</div>
+          <h1>سكانر الشورت</h1>
+          <p class="muted">V35 · السوق الأمريكي</p>
+          </div>
+          <button id="refresh" type="button">تحديث التقرير</button>
+          </header>
+
+          <div class="notice" id="notice">جاري تحميل آخر تقرير منشور…</div>
+          <p id="error" role="alert"></p>
+
+          <div class="stats">
+          <div class="metric">
+          <span>قائمة الفحص</span>
+          <strong id="queue">—</strong>
+          </div>
+          <div class="metric primary">
+          <span>مطابقة مبدئيًا</span>
+          <strong id="matches">—</strong>
+          </div>
+          <div class="metric">
+          <span>بيانات سوق غير محسومة</span>
+          <strong id="unresolved">—</strong>
+          </div>
+          <div class="metric">
+          <span>مؤكدة ماليًا</span>
+          <strong id="verified">—</strong>
+          </div>
+          </div>
+
+          <section class="panel">
+          <h2>نتائج السكانر</h2>
+
+          <div class="toolbar">
+          <input id="search" placeholder="ابحث برمز السهم" aria-label="البحث برمز السهم" dir="ltr" autocomplete="off">
+
+          <select id="filter" aria-label="تصنيف النتائج">
+          <option value="all">كل المرشحين</option>
+          <option value="agree">تقارب رقمي</option>
+          <option value="conflict">تعارض مالي</option>
+          <option value="review">أدلة ناقصة</option>
+          <option value="unresolved">سوق غير محسوم</option>
+          </select>
+
+          <select id="sort" aria-label="ترتيب النتائج">
+          <option value="short">أقل شورت</option>
+          <option value="ctb">أعلى CTB</option>
+          <option value="cap">أقل ماركت كاب</option>
+          </select>
+          </div>
+
+          <p class="muted" id="count" aria-live="polite"></p>
+
+          <div class="scroll">
+          <table>
+          <thead>
+          <tr>
+          <th>السهم</th>
+          <th>الشورت المتاح</th>
+          <th>CTB %</th>
+          <th>السعر $</th>
+          <th>Market Cap $</th>
+          <th>تقدير SEC $</th>
+          <th>الحالة</th>
+          </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+          </table>
+          </div>
+
+          <div class="footer">
+          <span class="muted">مرّر الجدول أفقيًا لعرض جميع الأعمدة.</span>
+          <a class="download" href="short-candidates.csv" download>تحميل CSV</a>
+          </div>
+          </section>
+
+          <section class="panel">
+          <h2>مصدر وتوقيت البيانات</h2>
+          <p class="muted" id="dates">—</p>
+          <p class="muted">IBKR: الإتاحة لدى الوسيط وليست السوق بأكمله. Yahoo Finance: القيمة السوقية المقدرة. SEC: عدد الأسهم المؤرخ والإفصاحات.</p>
+          <p class="muted">التقرير للفرز والمراجعة وليس بيانات لحظية أو توصية تداول. تحديث الصفحة يجلب آخر تقرير منشور ولا يبدأ عملية فحص جديدة.</p>
+          </section>
+
+          </main>
+
+          <script>
+          const el=id=>document.getElementById(id);
+          let data=null;
+
+          const labels={
+           DATED_SEC_EVIDENCE_ALIGNED_REVIEW:['تقارب أدلة مؤرخة','agree'],
+           NUMERICAL_AGREEMENT_EVENT_REVIEW:['تقارب رقمي · أحداث معلقة','agree'],
+           CAPITAL_CONFLICT_REVIEW:['تعارض مالي','conflict'],
+           INSUFFICIENT_EVIDENCE_REVIEW:['أدلة ناقصة','review'],
+           QUOTE_FRESHNESS_REVIEW:['سعر غير صالح زمنيًا','review'],
+           MISSING_CAP_OR_PRICE:['سعر أو ماركت كاب ناقص','review'],
+           MARKET_IDENTITY_REVIEW:['هوية السهم تحت المراجعة','review'],
+           PENDING_MARKET_SCAN:['بانتظار الفحص','review'],
+           SOURCE_DATE_REVIEW:['تاريخ المصدر غير صالح','review'],
+           PROVIDER_ERROR_REVIEW:['خطأ مزود السوق','review']
+          };
+
+          const f=(n,d=0)=>Number.isFinite(n)?n.toLocaleString('en-US',{maximumFractionDigits:d,minimumFractionDigits:0}):'—';
+
+          function render(){
+           if(!data)return;
+
+           const filter=el('filter').value;
+           const query=el('search').value.trim().toUpperCase();
+
+           let rows=filter==='unresolved'?data.unresolved:data.candidates;
+
+           rows=rows.filter(r=>r.symbol.includes(query)&&(filter==='all'||filter==='unresolved'||(labels[r.tier]||['','review'])[1]===filter));
+
+           const key=el('sort').value==='ctb'?'ctb_pct':el('sort').value==='cap'?'provider_cap_usd':'short_available';
+
+           const descending=key==='ctb_pct';
+
+           rows=[...rows].sort((a,b)=>{
+           const x=a[key],y=b[key];
+           if(!Number.isFinite(x)&&!Number.isFinite(y))return a.symbol.localeCompare(b.symbol);
+           if(!Number.isFinite(x))return 1;
+           if(!Number.isFinite(y))return -1;
+           return (descending?y-x:x-y)||a.symbol.localeCompare(b.symbol);
+           });
+
+           el('rows').replaceChildren();
+           el('count').textContent=rows.length+' نتيجة';
+
+           for(const r of rows){
+           const tr=document.createElement('tr');
+           const label=labels[r.tier||r.market_status]||['مراجعة','review'];
+
+           const values=[
+           r.symbol,
+           f(r.short_available),
+           f(r.ctb_pct,2),
+           f(r.price_usd,4),
+           f(r.provider_cap_usd),
+           f(r.sec_estimate_usd),
+           label[0]
+           ];
+
+           values.forEach((v,i)=>{
+           const td=document.createElement('td');
+           td.textContent=v;
+           if(i<6)td.className='num';
+           else td.className='tier '+label[1];
+           tr.append(td);
+           });
+
+           el('rows').append(tr);
+           }
+
+           if(!rows.length){
+           const tr=document.createElement('tr');
+           const td=document.createElement('td');
+           td.colSpan=7;
+           td.textContent='لا توجد نتائج مطابقة للفلتر.';
+           tr.append(td);
+           el('rows').append(tr);
+           }
+          }
+
+          async function load(){
+           el('refresh').disabled=true;
+           el('error').textContent='';
+
+           try{
+           const response=await fetch('report.json',{cache:'no-store'});
+           if(!response.ok)throw Error('report unavailable');
+
+           data=await response.json();
+           const s=data.summary;
+
+           el('queue').textContent=f(s.market_queue);
+           el('matches').textContent=f(s.provider_candidates);
+           el('unresolved').textContent=f(s.unresolved_market);
+           el('verified').textContent=f(s.final_verified_matches);
+
+           const date=new Date(s.completed_utc);
+           const ageHours=(Date.now()-date.getTime())/3600000;
+           const sourceOK=s.source_dates_ok===true&&s.source_dates_ok_at_report===true;
+
+           el('notice').textContent=
+           (sourceOK?'آخر تقرير منشور — ليس لحظيًا':'تنبيه: صلاحية تاريخ المصادر غير مؤكدة')
+           +(s.pending_market>0?' · فحص غير مكتمل':'')
+           +(ageHours>36?' · مضى أكثر من 36 ساعة على التقرير':'');
+
+           el('dates').textContent=
+           'آخر تقرير: '
+           +date.toLocaleString('ar-SA',{timeZone:'Asia/Riyadh',calendar:'gregory'})
+           +' بتوقيت السعودية | جلسة الأسعار: '
+           +s.last_opened_session
+           +' | لقطة الشورت: '
+           +s.ibkr_snapshot
+           +' (توقيت المصدر غير مؤكد).';
+
+           render();
+
+           }catch(e){
+           el('error').textContent='تعذر تحميل التقرير الآن. أعد المحاولة لاحقًا.';
+           if(!data)el('notice').textContent='لا توجد بيانات منشورة متاحة.';
+           }finally{
+           el('refresh').disabled=false;
+           }
+          }
+
+          el('refresh').addEventListener('click',load);
+
+          for(const id of ['search','filter','sort']){
+           el(id).addEventListener(id==='search'?'input':'change',render);
+          }
+
+          load();
+          setInterval(load,300000);
+          </script>
+          </body>
+          </html>
+          HTML
+
+      - name: Upload dashboard
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy dashboard
+        id: deployment
+        uses: actions/deploy-pages@v4
