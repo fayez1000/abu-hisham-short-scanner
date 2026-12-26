@@ -1,0 +1,1736 @@
+name: Abu Hisham V2.2.10.29 Capital Evidence Reconciliation Intelligence
+
+on:
+  workflow_dispatch:
+    inputs:
+      v28_run_id:
+        description: "V28 successful run ID (blank = latest successful V28 on main)"
+        type: string
+        required: false
+        default: ""
+      resume_v29_run_id:
+        description: "Optional successful V29 run ID to continue its document ledger"
+        type: string
+        required: false
+        default: ""
+      maximum_documents:
+        description: "SEC request budget; 0 = offline only"
+        type: choice
+        options:
+          - "0"
+          - "5"
+          - "12"
+          - "20"
+          - "30"
+        default: "12"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-evidence-reconciliation-v221029
+  cancel-in-progress: false
+
+jobs:
+  capital-evidence-reconciliation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+      V28_RUN_ID: ${{ inputs.v28_run_id }}
+      RESUME_RUN_ID: ${{ inputs.resume_v29_run_id }}
+      MAX_DOCS: ${{ inputs.maximum_documents }}
+
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install lxml==6.1.1
+
+      - name: Reconcile historical capital evidence and resume document review
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, json, os, re, subprocess, time
+          from collections import Counter
+          from datetime import date, datetime, timezone
+          from decimal import Decimal, InvalidOperation
+          from pathlib import Path
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError
+          from lxml import html
+
+          LIMIT = Decimal(5000000)
+          MAX_SHORT = 10000
+
+          ACC = r'[0-9]{10}-[0-9]{2}-[0-9]{6}'
+          DOC = r'[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:htm|html)'
+          SHA = r'[0-9a-f]{64}'
+
+          PATTERNS = {
+              'SPLIT': r'\b(?:reverse[\s-]+(?:stock[\s-]+)?split|stock split|share consolidation)\b',
+              'ISSUANCE': r'\b(?:issu(?:ed|ance|ances|able)\b[^.;]{0,70}\b(?:shares?|common stock)|registered direct offering|at-the-market offering|conversion of (?:notes?|preferred stock)|exercise of warrants)\b',
+              'ADS': r'\b(?:American depositary (?:shares?|receipts?)|ADS ratio|ADR ratio)\b',
+              'CLASS': r'\b(?:class [a-z] (?:common|ordinary) shares?|class [a-z] common stock|multiple classes of (?:stock|shares)|dual-class)\b',
+          }
+
+          CONDITIONAL = r'\b(?:may|might|would|could|will|if|proposed|subject to|authorized|not|expected|intends? to)\b'
+
+          EXECUTION = r'\b(?:effected|completed|implemented|became effective|issued and sold|were issued|has taken effect)\b'
+
+          ADS_RATIO = r'\b(?:each|one)\s+(?:ADS|ADR|American depositary share)\s+represent(?:s|ed|ing)?\s+([0-9][0-9,]*)\s+(?:ordinary|common)\s+shares?\b'
+
+          DATE_RE = r'\b(?:20\d{2}-\d{2}-\d{2}|(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},?\s+20\d{2})\b'
+
+          def require(ok, why):
+              if not ok:
+                  raise RuntimeError(why)
+
+          def sha(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def day(v):
+              try:
+                  return date.fromisoformat(str(v))
+              except (ValueError, TypeError):
+                  return None
+
+          def number(v):
+              try:
+                  d = Decimal(str(v))
+                  return d if d.is_finite() and 0 < d <= Decimal('1e20') else None
+              except (InvalidOperation, ValueError, TypeError):
+                  return None
+
+          def pct(a, b):
+              return float(abs(a-b)/b*100) if a is not None and b is not None else None
+
+          def cik(v):
+              s = str(v)
+              return s.zfill(10) if re.fullmatch(r'[0-9]{1,10}', s) and int(s)>0 else None
+
+          def url_for(c, f):
+              if not c or not re.fullmatch(ACC, str(f.get('accession'))) or not re.fullmatch(DOC, str(f.get('doc')), re.I):
+                  return None
+
+              return f"https://www.sec.gov/Archives/edgar/data/{int(c)}/{f['accession'].replace('-','')}/{f['doc']}"
+
+          def dates_in(txt):
+              ds=set()
+
+              for v in re.findall(DATE_RE,txt,re.I):
+                  d=day(v)
+
+                  if not d:
+                      try:
+                          d=datetime.strptime(
+                              v.replace(',',''),
+                              '%B %d %Y'
+                          ).date()
+                      except ValueError:
+                          continue
+
+                  ds.add(d)
+
+              return sorted(ds)
+
+          def context(kind, excerpt, base, quote, filed):
+              # Classification is evidence triage only.
+              # Never proof of an executed event.
+
+              ds=dates_in(excerpt)
+              d=ds[0] if len(ds)==1 and ds[0]<=filed else None
+
+              relation=(
+                  'DATE_UNRESOLVED' if not d
+                  else 'ON_QUOTE_DAY_OR_LATER' if d>=quote
+                  else 'BEFORE_QUOTE_NO_COUNT' if not base
+                  else 'ON_OR_BEFORE_COUNT' if d<=base
+                  else 'AFTER_COUNT_BEFORE_QUOTE'
+              )
+
+              if kind=='CLASS':
+                  label='CLASS_REFERENCE_ONLY_REVIEW'
+
+              elif kind=='ADS':
+                  label=(
+                      'ADS_RATIO_LANGUAGE_REVIEW'
+                      if re.search(ADS_RATIO,excerpt,re.I)
+                      else 'ADS_REFERENCE_ONLY_REVIEW'
+                  )
+
+              elif re.search(CONDITIONAL,excerpt,re.I):
+                  label='CONDITIONAL_OR_AUTHORIZATION_LANGUAGE'
+
+              elif re.search(EXECUTION,excerpt,re.I):
+                  label='EXECUTION_LANGUAGE_REVIEW'
+
+              else:
+                  label='UNRESOLVED_EVENT_LANGUAGE'
+
+              return dict(
+                  kind=kind,
+                  context_label=label,
+                  date_candidate=str(d) if d else None,
+                  date_relation=relation,
+                  excerpt=excerpt[:500],
+                  execution_verified=False
+              )
+
+          def snippets(txt, base, quote, filed):
+              out=[]
+
+              for kind,p in PATTERNS.items():
+                  hits=list(re.finditer(p,txt,re.I))
+
+                  picks=sorted(
+                      set(range(min(3,len(hits))))
+                      | set(range(max(0,len(hits)-3),len(hits)))
+                      | ({len(hits)//2} if hits else set())
+                  )
+
+                  for i in picks:
+                      m=hits[i]
+
+                      e=txt[
+                          max(0,m.start()-180):
+                          min(len(txt),m.end()+180)
+                      ]
+
+                      out.append(
+                          dict(
+                              context(kind,e,base,quote,filed),
+                              occurrences_in_full_text=len(hits)
+                          )
+                      )
+
+              return out
+
+          def local(e):
+              return str(e.tag).lower().rsplit('}',1)[-1].rsplit(':',1)[-1]
+
+          def nodes(root,name):
+              return [
+                  e for e in root.iter()
+                  if isinstance(e.tag,str) and local(e)==name
+              ]
+
+          def inline_counts(root,c,filed,q):
+              # Only nondimensional issuer-specific
+              # DEI outstanding-share facts.
+
+              contexts={}
+              units={}
+
+              for e in nodes(root,'context'):
+                  contexts.setdefault(e.get('id'),[]).append(e)
+
+              for e in nodes(root,'unit'):
+                  units.setdefault(e.get('id'),[]).append(e)
+
+              out=[]
+
+              for e in nodes(root,'nonfraction'):
+
+                  if e.get('name','').lower()!='dei:entitycommonstocksharesoutstanding':
+                      continue
+
+                  cx=contexts.get(e.get('contextref'),[])
+                  un=units.get(e.get('unitref'),[])
+
+                  if len(cx)!=1 or len(un)!=1:
+                      continue
+
+                  ctx=cx[0]
+                  ids=nodes(ctx,'identifier')
+                  ds=nodes(ctx,'instant')
+                  ms=nodes(un[0],'measure')
+
+                  if (
+                      len(ids)!=1
+                      or cik(ids[0].text_content().strip())!=c
+                      or len(ds)!=1
+                      or len(ms)!=1
+                      or ms[0].text_content().strip().lower()!='xbrli:shares'
+                      or any(
+                          local(z) in {
+                              'segment','scenario','explicitmember',
+                              'typedmember','startdate','enddate'
+                          }
+                          for z in ctx.iter()
+                      )
+                      or nodes(un[0],'divide')
+                      or e.get('sign') not in (None,'','+')
+                      or e.get('xsi:nil','').lower() in ('true','1')
+                      or nodes(e,'exclude')
+                      or e.get('continuedat')
+                  ):
+                      continue
+
+                  d=day(ds[0].text_content().strip())
+                  raw=e.text_content().strip()
+
+                  fmt=e.get('format','').lower().rsplit(':',1)[-1]
+
+                  if fmt not in (
+                      '',
+                      'numdotdecimal',
+                      'num-dot-decimal',
+                      'numcommadot'
+                  ) or (not fmt and ',' in raw):
+                      continue
+
+                  if (
+                      not d
+                      or not d<=filed<q
+                      or not re.fullmatch(
+                          r'(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?',
+                          raw
+                      )
+                  ):
+                      continue
+
+                  try:
+                      scale=int(e.get('scale','0'))
+
+                      if not -6<=scale<=9:
+                          continue
+
+                      n=Decimal(raw.replace(',',''))*Decimal(10)**scale
+
+                      if (
+                          n!=n.to_integral_value()
+                          or not 0<n<=10**16
+                      ):
+                          continue
+
+                  except (ValueError,InvalidOperation):
+                      continue
+
+                  out.append(
+                      dict(
+                          shares=int(n),
+                          as_of=str(d),
+                          context=e.get('contextref'),
+                          scale=scale
+                      )
+                  )
+
+              return out
+
+          class NoRedirect(HTTPRedirectHandler):
+
+              def redirect_request(self,*args,**kwargs):
+                  return None
+
+          class SecReader:
+
+              def __init__(self,contact,maximum):
+
+                  self.contact=contact
+                  self.maximum=maximum
+                  self.requests=0
+                  self.bytes=0
+                  self.stopped=False
+                  self.stop_reason=None
+                  self.opener=build_opener(NoRedirect())
+                  self.started=time.monotonic()
+
+              def fetch(self,url):
+
+                  if self.stopped:
+                      return None,'SEC_ACCESS_STOPPED'
+
+                  size=min(
+                      16_000_000,
+                      96_000_000-self.bytes
+                  )
+
+                  if (
+                      self.requests>=self.maximum
+                      or size<=1
+                      or time.monotonic()-self.started>600
+                  ):
+
+                      self.stopped=True
+                      self.stop_reason='LOCAL_BUDGET'
+
+                      return None,'LOCAL_BUDGET'
+
+                  time.sleep(1.0)
+                  self.requests+=1
+
+                  try:
+
+                      with self.opener.open(
+                          Request(
+                              url,
+                              headers={
+                                  'User-Agent':
+                                      'AbuHishamShortScanner '+self.contact,
+                                  'Accept-Encoding':'identity'
+                              }
+                          ),
+                          timeout=25
+                      ) as response:
+
+                          raw=response.read(size+1)
+
+                      self.bytes+=len(raw)
+
+                      if not 0<len(raw)<=size:
+
+                          return None,'SIZE_OR_EMPTY_REVIEW'
+
+                      return raw,'OK'
+
+                  except HTTPError as e:
+
+                      if e.code in (401,403,429,503):
+
+                          self.stopped=True
+                          self.stop_reason='HTTP_'+str(e.code)
+
+                      return None,'HTTP_'+str(e.code)
+
+                  except (OSError,TimeoutError):
+
+                      self.stopped=True
+                      self.stop_reason='SEC_REQUEST_ERROR'
+
+                      return None,'SEC_REQUEST_ERROR'
+
+          def new_count_review(audit, docs):
+
+              evidence=[]
+
+              for d in docs:
+
+                  if d['status']!='TEXT_REVIEW_OK':
+                      continue
+
+                  for e in d['inline_count_candidates']:
+
+                      evidence.append(
+                          dict(
+                              e,
+                              accession=d['accession'],
+                              filed=d['filed'],
+                              url=d['url'],
+                              sha256=d['sha256']
+                          )
+                      )
+
+              base=day(audit['count_date'])
+
+              latest=max(
+                  (day(e['as_of']) for e in evidence),
+                  default=None
+              )
+
+              fresh=[
+                  e for e in evidence
+                  if day(e['as_of'])==latest
+              ]
+
+              values={
+                  e['shares'] for e in fresh
+              }
+
+              prior=number(audit['sec_dated_shares'])
+
+              if latest is None:
+
+                  status='NO_NEW_INLINE_COUNT'
+
+              elif base and latest<base:
+
+                  status='OLDER_COUNT_NOT_USED'
+
+              elif len(values)!=1:
+
+                  status='NEW_COUNT_CONFLICT_REVIEW'
+
+              elif (
+                  base
+                  and latest==base
+                  and prior!=Decimal(next(iter(values)))
+              ):
+
+                  status='SAME_DATE_COUNT_CONFLICT_REVIEW'
+
+              elif base and latest==base:
+
+                  status='SAME_DATE_COUNT_SUPPORT_REVIEW'
+
+              else:
+
+                  status='NEWER_INLINE_COUNT_CANDIDATE_REVIEW'
+
+              return dict(
+                  status=status,
+
+                  latest_candidate_date=(
+                      str(latest) if latest else None
+                  ),
+
+                  latest_candidate_shares=(
+                      next(iter(values))
+                      if len(values)==1
+                      else None
+                  ),
+
+                  evidence=evidence,
+
+                  applied_to_prior_market_cap=False
+              )
+
+          def tests():
+
+              q=day('2026-12-24')
+              b=day('2026-11-23')
+              f=day('2026-12-16')
+
+              assert number(0) is None
+              assert number('NaN') is None
+              assert number(5000000)==LIMIT
+
+              assert pct(
+                  Decimal(12),
+                  Decimal(10)
+              )==20
+
+              assert url_for(
+                  '0000000001',
+                  dict(
+                      accession='0000000001-26-000001',
+                      doc='../x.htm'
+                  )
+              ) is None
+
+              assert context(
+                  'CLASS',
+                  'Class A ordinary shares',
+                  b,q,f
+              )['context_label']=='CLASS_REFERENCE_ONLY_REVIEW'
+
+              assert context(
+                  'SPLIT',
+                  'May effect a reverse stock split',
+                  b,q,f
+              )['context_label']=='CONDITIONAL_OR_AUTHORIZATION_LANGUAGE'
+
+              e=context(
+                  'SPLIT',
+                  'The Company effected a reverse stock split on July 24, 2026.',
+                  b,q,f
+              )
+
+              assert e['date_relation']=='ON_OR_BEFORE_COUNT'
+              assert not e['execution_verified']
+
+              xml=(
+                  '<html><body>'
+                  '<xbrli:context id="c">'
+                  '<xbrli:entity>'
+                  '<xbrli:identifier>1</xbrli:identifier>'
+                  '</xbrli:entity>'
+                  '<xbrli:period>'
+                  '<xbrli:instant>2026-11-23</xbrli:instant>'
+                  '</xbrli:period>'
+                  '</xbrli:context>'
+                  '<xbrli:unit id="u">'
+                  '<xbrli:measure>xbrli:shares</xbrli:measure>'
+                  '</xbrli:unit>'
+                  '<ix:nonfraction '
+                  'name="dei:EntityCommonStockSharesOutstanding" '
+                  'contextref="c" unitref="u">'
+                  '123456'
+                  '</ix:nonfraction>'
+                  '</body></html>'
+              )
+
+              root=html.fromstring(xml)
+
+              assert inline_counts(
+                  root,
+                  '0000000001',
+                  f,q
+              )[0]['shares']==123456
+
+              assert inline_counts(
+                  root,
+                  '0000000002',
+                  f,q
+              )==[]
+
+              assert inline_counts(
+                  root,
+                  '0000000001',
+                  q,q
+              )==[]
+
+              assert inline_counts(
+                  html.fromstring(
+                      xml.replace(
+                          '<xbrli:entity>',
+                          '<xbrli:entity><xbrli:segment/>'
+                      )
+                  ),
+                  '0000000001',
+                  f,q
+              )==[]
+
+              print(
+                  'BASE CAPITAL VERIFICATION SELF TESTS PASSED',
+                  flush=True
+              )
+
+          V28_VERSION = 'MARKET-SHORT-CAPITAL-VERIFICATION-INTELLIGENCE-V2.2.10.28'
+
+          VERSION = 'MARKET-SHORT-CAPITAL-EVIDENCE-RECONCILIATION-V2.2.10.29'
+
+          SOURCE_ARTIFACT = 'capital-verification-v221028'
+
+          ARTIFACT = 'capital-evidence-reconciliation-v221029'
+
+          V28_WORKFLOW = 'market-short-capital-verification-v221028.yml'
+
+          EXCHANGES = {'NASDAQ','NYSE','NYSE AMERICAN'}
+
+          TERMINAL = {
+              'TEXT_REVIEW_OK',
+              'HASH_CHANGED_CONTEXT_REVIEW'
+          }
+
+          RATIO = re.compile(
+              r'\b[0-9][0-9,]*\s*(?:-\s*for\s*-|\bfor\b|:\s*)\s*[0-9][0-9,]*\b',
+              re.I
+          )
+
+          def key(d):
+              return (d['symbol'],d['accession'])
+
+          def validate_source(obj):
+              s,rows,plan = obj['summary'],obj['rows'],obj['document_plan']
+
+              require(
+                  s['version']==V28_VERSION,
+                  'Wrong source version'
+              )
+
+              require(
+                  s['historical_only'] is True
+                  and s['quotes_refreshed'] is False
+                  and s['ibkr_refreshed'] is False
+                  and s['scanner_memory_modified'] is False
+                  and s['final_verified_matches']==0,
+                  'Unexpected source safety flags'
+              )
+
+              require(
+                  s['max_short_inclusive']==MAX_SHORT
+                  and s['market_cap_limit_usd']==int(LIMIT)
+                  and s['market_cap_limit_exclusive'] is True,
+                  'Source filters changed'
+              )
+
+              require(
+                  len(rows)==s['source_provider_candidates']
+                  ==len({r['symbol'] for r in rows}),
+                  'Candidate count mismatch'
+              )
+
+              require(
+                  dict(Counter(r['review_tier'] for r in rows))
+                  ==s['review_tiers'],
+                  'Tier counts mismatch'
+              )
+
+              by_symbol={r['symbol']:r for r in rows}
+
+              for r in rows:
+
+                  require(
+                      re.fullmatch(
+                          r'[A-Z0-9]{1,15}',r['symbol']
+                      ) is not None
+                      and r['exchange'] in EXCHANGES
+                      and type(r['short_available']) is int
+                      and 0<=r['short_available']<=MAX_SHORT
+                      and r['verified'] is False
+                      and all(
+                          r['verification_gates'].get(k) is False
+                          for k in (
+                              'current_market_refreshed',
+                              'event_history_independently_verified',
+                              'independent_cap_verification'
+                          )
+                      ),
+                      'Invalid candidate or verification gate'
+                  )
+
+              require(
+                  len(plan)==s['planned_context_documents']
+                  ==len({key(d) for d in plan}),
+                  'Document plan count mismatch'
+              )
+
+              tasks={key(d):d for d in plan}
+
+              for d in plan:
+
+                  require(
+                      d['symbol'] in by_symbol
+                      and cik(d['cik'])==d['cik']
+                      and url_for(d['cik'],d)==d['url']
+                      and day(d['filed'])
+                      and day(by_symbol[d['symbol']]['quote_date'])
+                      and day(d['filed'])<day(
+                          by_symbol[d['symbol']]['quote_date']
+                      )
+                      and (
+                          d['old_sha256'] is None
+                          or re.fullmatch(SHA,str(d['old_sha256']))
+                      ),
+                      'Invalid SEC document identity, date or URL'
+                  )
+
+              prior={}
+
+              for r in rows:
+
+                  for d in r['targeted_documents']:
+
+                      k=key(d)
+
+                      require(
+                          k in tasks
+                          and k not in prior
+                          and k[0]==r['symbol']
+                          and all(
+                              d.get(f)==v
+                              for f,v in tasks[k].items()
+                          ),
+                          'Unexpected V28 document result'
+                      )
+
+                      prior[k]=d
+
+              require(
+                  dict(Counter(
+                      d['status'] for d in prior.values()
+                  ))==s['document_outcomes'],
+                  'V28 document outcome mismatch'
+              )
+
+              return by_symbol,tasks,prior
+
+          def normal(s):
+              return ' '.join(str(s).split()).casefold()
+
+          def examine29(task,audit,reader,prior):
+
+              out=dict(
+                  task,
+                  status='NOT_READ',
+                  contexts=[],
+                  inline_count_candidates=[],
+                  integrity_verified=False,
+                  execution_verified=False,
+                  prior_v28_sha256=prior.get('sha256') if prior else None,
+                  old_excerpt_count=0,
+                  old_excerpt_matches=0,
+                  applied_to_market_cap=False
+              )
+
+              raw,status=reader.fetch(task['url'])
+              out['status']=status
+
+              if raw is None:
+                  return out
+
+              out['sha256']=sha(raw)
+
+              old=task['old_sha256']
+              prev=out['prior_v28_sha256']
+
+              out['matches_original_sha256']=(
+                  out['sha256']==old if old else None
+              )
+
+              out['matches_v28_sha256']=(
+                  out['sha256']==prev if prev else None
+              )
+
+              changed=bool(old and out['sha256']!=old)
+
+              try:
+
+                  root=html.fromstring(
+                      raw,
+                      parser=html.HTMLParser(no_network=True)
+                  )
+
+                  title=' '.join(
+                      root.xpath('//title//text()')
+                  ).casefold()
+
+                  if any(
+                      x in title for x in (
+                          'access denied',
+                          'request rate threshold',
+                          'undeclared automated tool',
+                          'page not found'
+                      )
+                  ):
+
+                      out['status']='SEC_BLOCK_PAGE_REVIEW'
+                      reader.stopped=True
+                      reader.stop_reason='SEC_BLOCK_PAGE'
+
+                      return out
+
+                  q=day(audit['quote_date'])
+                  f=day(task['filed'])
+                  b=day(audit['count_date'])
+
+                  out['inline_count_candidates']=inline_counts(
+                      root,task['cik'],f,q
+                  )
+
+                  for e in root.xpath('//script|//style'):
+
+                      if e.getparent() is not None:
+                          e.drop_tree()
+
+                  txt=' '.join(
+                      ' '.join(root.itertext()).split()
+                  )
+
+                  if not txt:
+
+                      out['status']='EMPTY_TEXT_REVIEW'
+
+                      return out
+
+                  norm=normal(txt)
+
+                  out['normalized_text_sha256']=sha(
+                      norm.encode()
+                  )
+
+                  excerpts={
+                      normal(e['excerpt'])
+                      for e in audit['saved_context']
+                      if e.get('accession')==task['accession']
+                      and e.get('excerpt')
+                      and e.get('sha256')==old
+                      and len(normal(e['excerpt']))>=30
+                  }
+
+                  out['old_excerpt_count']=len(excerpts)
+
+                  out['old_excerpt_matches']=sum(
+                      e in norm for e in excerpts
+                  )
+
+                  out['contexts']=snippets(
+                      txt,b,q,f
+                  )
+
+                  for e in out['contexts']:
+
+                      e['date_candidates']=[
+                          str(x)
+                          for x in dates_in(e['excerpt'])
+                      ]
+
+                      e['ratio_candidates']=(
+                          list(dict.fromkeys(
+                              m.group(0)
+                              for m in RATIO.finditer(e['excerpt'])
+                          ))
+                          if e['kind']=='SPLIT'
+                          else []
+                      )
+
+                      e['ads_ratio_candidates']=(
+                          list(dict.fromkeys(
+                              re.findall(
+                                  ADS_RATIO,e['excerpt'],re.I
+                              )
+                          ))
+                          if e['kind']=='ADS'
+                          else []
+                      )
+
+                      e['execution_verified']=False
+
+                  # Matching snippets or repeated changed
+                  # hashes do not prove full equivalence.
+
+                  out['status']=(
+                      'HASH_CHANGED_CONTEXT_REVIEW'
+                      if changed
+                      else 'TEXT_REVIEW_OK'
+                  )
+
+                  out['integrity_verified']=bool(
+                      old and out['sha256']==old
+                  )
+
+              except (
+                  ValueError,
+                  ArithmeticError,
+                  html.etree.LxmlError
+              ):
+
+                  out.update(
+                      status='TEXT_PARSE_REVIEW',
+                      contexts=[],
+                      inline_count_candidates=[]
+                  )
+
+              return out
+
+          def validated_resume(resume,source_digest,tasks,prior):
+
+              if resume is None:
+                  return {}
+
+              s=resume['summary']
+
+              require(
+                  s['version']==VERSION
+                  and s['v28_artifact_sha256']==source_digest
+                  and s['final_verified_matches']==0
+                  and s['historical_only'] is True
+                  and s['scanner_memory_modified'] is False,
+                  'Resume source/flags mismatch'
+              )
+
+              ledger={}
+
+              for d in resume['v29_documents']:
+
+                  k=key(d)
+
+                  require(
+                      k in tasks
+                      and k not in ledger
+                      and all(
+                          d.get(f)==v
+                          for f,v in tasks[k].items()
+                      )
+                      and prior.get(k,{}).get('status')
+                          !='TEXT_REVIEW_OK'
+                      and d.get('execution_verified') is False
+                      and d.get('applied_to_market_cap') is False,
+                      'Invalid resume document'
+                  )
+
+                  ledger[k]=d
+
+              require(
+                  len(ledger)==s['v29_documents_attempted_total'],
+                  'Resume count mismatch'
+              )
+
+              return ledger
+
+          def build29(
+              obj,raw,rid,maximum,reader,
+              resume=None,resume_id=None
+          ):
+
+              by_symbol,tasks,prior=validate_source(obj)
+
+              digest=sha(raw)
+
+              require(
+                  maximum==0
+                  or (
+                      obj['summary']['sec_access_stopped'] is False
+                      and (
+                          resume is None
+                          or resume['summary']['sec_access_stopped'] is False
+                      )
+                  ),
+                  'Previous SEC access stopped: offline only; investigate before new requests'
+              )
+
+              ledger=validated_resume(
+                  resume,digest,tasks,prior
+              )
+
+              def eligible(k):
+
+                  return (
+                      k not in ledger
+                      and prior.get(k,{}).get('status')
+                          !='TEXT_REVIEW_OK'
+                  )
+
+              def rank(k):
+
+                  d=tasks[k]
+                  r=by_symbol[k[0]]
+
+                  return (
+                      0
+                      if prior.get(k,{}).get('status')
+                          =='SOURCE_HASH_CHANGED_REVIEW'
+                      else 1,
+
+                      {
+                          'CLOSE_NUMERICAL_AGREEMENT_REVIEW':0,
+                          'THRESHOLD_CONFLICT_REVIEW':1,
+                          'BELOW_LIMIT_WITH_DISCREPANCY_REVIEW':2
+                      }.get(r['review_tier'],3),
+
+                      d['priority'],
+
+                      -day(d['filed']).toordinal(),
+
+                      k
+                  )
+
+              pending=sorted(
+                  (k for k in tasks if eligible(k)),
+                  key=rank
+              )
+
+              batch=[]
+
+              for k in pending:
+
+                  if reader.requests>=maximum or reader.stopped:
+                      break
+
+                  d=examine29(
+                      tasks[k],
+                      by_symbol[k[0]],
+                      reader,
+                      prior.get(k)
+                  )
+
+                  if d['status'] in (
+                      'LOCAL_BUDGET',
+                      'SEC_ACCESS_STOPPED'
+                  ):
+                      break
+
+                  ledger[k]=d
+                  batch.append(k)
+
+                  print(
+                      'V29 SEC',
+                      k[0],
+                      k[1],
+                      d['status'],
+                      flush=True
+                  )
+
+              rows=[]
+
+              for r in obj['rows']:
+
+                  symbol=r['symbol']
+
+                  old_docs=[
+                      d for k,d in prior.items()
+                      if k[0]==symbol
+                  ]
+
+                  new_docs=[
+                      d for k,d in ledger.items()
+                      if k[0]==symbol
+                  ]
+
+                  usable=[
+                      d for d in old_docs+new_docs
+                      if d['status']=='TEXT_REVIEW_OK'
+                  ]
+
+                  quarantined=[
+                      d for d in new_docs
+                      if d['status']=='HASH_CHANGED_CONTEXT_REVIEW'
+                  ]
+
+                  rr=dict(r)
+
+                  rr['v29_documents']=new_docs
+
+                  rr['v29_new_count_review']=new_count_review(
+                      r,usable
+                  )
+
+                  rr['v29_quarantined_count_candidates']=sum(
+                      len(d['inline_count_candidates'])
+                      for d in quarantined
+                  )
+
+                  rr['v29_unattempted_documents']=sum(
+                      eligible(k)
+                      for k in tasks
+                      if k[0]==symbol
+                  )
+
+                  rr['v29_event_history_verified']=False
+
+                  rows.append(rr)
+
+              all_docs=list(ledger.values())
+
+              completed={
+                  k for k,d in prior.items()
+                  if d['status']=='TEXT_REVIEW_OK'
+              } | {
+                  k for k,d in ledger.items()
+                  if d['status'] in TERMINAL
+              }
+
+              failed={
+                  k for k,d in ledger.items()
+                  if d['status'] not in TERMINAL
+              }
+
+              left=[
+                  tasks[k] for k in tasks
+                  if eligible(k)
+              ]
+
+              require(
+                  len(completed)+len(failed)+len(left)==len(tasks),
+                  'Coverage ledger mismatch'
+              )
+
+              s=dict(
+                  version=VERSION,
+
+                  v28_run_id=rid,
+
+                  resume_run_id=resume_id,
+
+                  v28_artifact_sha256=digest,
+
+                  source_run_id=obj['summary']['source_run_id'],
+
+                  frozen_market_sha256=obj['summary']['frozen_market_sha256'],
+
+                  completed_utc=datetime.now(
+                      timezone.utc
+                  ).isoformat(),
+
+                  ibkr_snapshot=obj['summary']['ibkr_snapshot'],
+
+                  last_opened_session=obj['summary']['last_opened_session'],
+
+                  historical_only=True,
+
+                  ibkr_refreshed=False,
+
+                  quotes_refreshed=False,
+
+                  scanner_memory_modified=False,
+
+                  max_short_inclusive=MAX_SHORT,
+
+                  market_cap_limit_usd=int(LIMIT),
+
+                  market_cap_limit_exclusive=True,
+
+                  source_provider_candidates=len(rows),
+
+                  review_tiers=obj['summary']['review_tiers'],
+
+                  planned_context_documents=len(tasks),
+
+                  v28_successful_text_reviews=sum(
+                      d['status']=='TEXT_REVIEW_OK'
+                      for d in prior.values()
+                  ),
+
+                  v28_changed_hashes=sum(
+                      d['status']=='SOURCE_HASH_CHANGED_REVIEW'
+                      for d in prior.values()
+                  ),
+
+                  v29_documents_attempted_total=len(ledger),
+
+                  v29_batch_attempted=len(batch),
+
+                  v29_document_outcomes=dict(
+                      Counter(d['status'] for d in all_docs)
+                  ),
+
+                  reviewed_or_quarantined_documents=len(completed),
+
+                  failed_documents=len(failed),
+
+                  remaining_unattempted_documents=len(left),
+
+                  changed_hash_repeat_stable=sum(
+                      d['status']=='HASH_CHANGED_CONTEXT_REVIEW'
+                      and d['matches_v28_sha256'] is True
+                      for d in all_docs
+                  ),
+
+                  changed_hash_excerpt_matches=sum(
+                      d['status']=='HASH_CHANGED_CONTEXT_REVIEW'
+                      and d['old_excerpt_matches']>0
+                      for d in all_docs
+                  ),
+
+                  newer_count_candidate_symbols=[
+                      r['symbol'] for r in rows
+                      if r['v29_new_count_review']['status']
+                          =='NEWER_INLINE_COUNT_CANDIDATE_REVIEW'
+                  ],
+
+                  request_limit=maximum,
+
+                  sec_requests=reader.requests,
+
+                  sec_downloaded_bytes=reader.bytes,
+
+                  sec_access_stopped=(
+                      reader.stopped
+                      or obj['summary']['sec_access_stopped']
+                      or bool(
+                          resume
+                          and resume['summary']['sec_access_stopped']
+                      )
+                  ),
+
+                  sec_stop_reason=(
+                      reader.stop_reason
+                      or (
+                          resume['summary']['sec_stop_reason']
+                          if resume else None
+                      )
+                      or obj['summary']['sec_stop_reason']
+                  ),
+
+                  complete_market_scan=False,
+
+                  complete_event_history_verified=False,
+
+                  market_cap_independently_verified=False,
+
+                  final_verified_matches=0
+              )
+
+              return dict(
+                  summary=s,
+                  rows=rows,
+                  v29_documents=all_docs,
+                  remaining_plan=left
+              )
+
+          def csv_write(path,fields,rows):
+
+              def cell(v):
+
+                  if v is None:
+                      return ''
+
+                  if isinstance(v,(dict,list)):
+
+                      v=json.dumps(
+                          v,
+                          ensure_ascii=False,
+                          separators=(',',':')
+                      )
+
+                  if isinstance(v,str) and v[:1] in (
+                      '=','+','-','@','\t','\r'
+                  ):
+                      return "'"+v
+
+                  return v
+
+              with path.open(
+                  'w',
+                  encoding='utf-8-sig',
+                  newline=''
+              ) as f:
+
+                  w=csv.DictWriter(
+                      f,
+                      fieldnames=fields
+                  )
+
+                  w.writeheader()
+
+                  for r in rows:
+
+                      w.writerow({
+                          k:cell(r.get(k))
+                          for k in fields
+                      })
+
+          def write29(report,out):
+
+              out.mkdir(
+                  parents=True,
+                  exist_ok=True
+              )
+
+              for n,v in (
+                  (ARTIFACT+'.json',report),
+                  ('summary.json',report['summary'])
+              ):
+
+                  (out/n).write_text(
+                      json.dumps(
+                          v,
+                          indent=2,
+                          ensure_ascii=False,
+                          allow_nan=False
+                      ),
+                      encoding='utf-8'
+                  )
+
+              rows=report['rows']
+
+              fields=[
+                  'symbol',
+                  'exchange',
+                  'short_available',
+                  'ctb_pct',
+                  'quote_date',
+                  'provider_cap_usd',
+                  'sec_comparable_cap_usd',
+                  'count_date',
+                  'review_tier',
+                  'alerts',
+                  'blockers',
+                  'verified',
+                  'v29_unattempted_documents',
+                  'v29_quarantined_count_candidates',
+                  'v29_new_count_review'
+              ]
+
+              csv_write(
+                  out/'capital-review.csv',
+                  fields,
+                  rows
+              )
+
+              csv_write(
+                  out/'close-agreement-review.csv',
+                  fields,
+                  [
+                      r for r in rows
+                      if r['review_tier']
+                          =='CLOSE_NUMERICAL_AGREEMENT_REVIEW'
+                  ]
+              )
+
+              csv_write(
+                  out/'verified-matches.csv',
+                  fields,
+                  []
+              )
+
+              docs=report['v29_documents']
+
+              csv_write(
+                  out/'document-ledger.csv',
+                  [
+                      'symbol',
+                      'form',
+                      'filed',
+                      'accession',
+                      'url',
+                      'reason',
+                      'status',
+                      'old_sha256',
+                      'prior_v28_sha256',
+                      'sha256',
+                      'matches_original_sha256',
+                      'matches_v28_sha256',
+                      'normalized_text_sha256',
+                      'old_excerpt_count',
+                      'old_excerpt_matches',
+                      'integrity_verified',
+                      'inline_count_candidates'
+                  ],
+                  docs
+              )
+
+              csv_write(
+                  out/'remaining-plan.csv',
+                  [
+                      'symbol',
+                      'form',
+                      'filed',
+                      'accession',
+                      'reason',
+                      'priority',
+                      'url'
+                  ],
+                  report['remaining_plan']
+              )
+
+              evidence=[
+                  dict(
+                      e,
+                      symbol=d['symbol'],
+                      accession=d['accession'],
+                      url=d['url'],
+                      document_status=d['status']
+                  )
+
+                  for d in docs
+                  for e in d['contexts']
+              ]
+
+              csv_write(
+                  out/'event-evidence-review.csv',
+                  [
+                      'symbol',
+                      'accession',
+                      'url',
+                      'document_status',
+                      'kind',
+                      'context_label',
+                      'date_candidate',
+                      'date_relation',
+                      'date_candidates',
+                      'ratio_candidates',
+                      'ads_ratio_candidates',
+                      'excerpt',
+                      'execution_verified'
+                  ],
+                  evidence
+              )
+
+              s=report['summary']
+
+              summary=os.environ.get(
+                  'GITHUB_STEP_SUMMARY'
+              )
+
+              if summary:
+
+                  with open(
+                      summary,
+                      'a',
+                      encoding='utf-8'
+                  ) as f:
+
+                      f.write(
+                          '## V2.2.10.29 — Historical capital evidence review\n\n'
+                      )
+
+                      for k in (
+                          'source_provider_candidates',
+                          'planned_context_documents',
+                          'v29_batch_attempted',
+                          'reviewed_or_quarantined_documents',
+                          'failed_documents',
+                          'remaining_unattempted_documents',
+                          'changed_hash_repeat_stable',
+                          'final_verified_matches'
+                      ):
+
+                          f.write(
+                              f'- {k}: {s[k]}\n'
+                          )
+
+                      f.write(
+                          '\nNo current-market refresh or confirmed matches. Changed documents remain quarantined.\n'
+                      )
+
+          def get_run(rid,artifact,label):
+
+              require(
+                  re.fullmatch(r'[0-9]+',rid) is not None,
+                  'Invalid run ID'
+              )
+
+              repo=os.environ['GITHUB_REPOSITORY']
+
+              run=json.loads(
+                  subprocess.check_output(
+                      [
+                          'gh',
+                          'run',
+                          'view',
+                          rid,
+                          '--repo',
+                          repo,
+                          '--json',
+                          'conclusion,headBranch'
+                      ],
+                      text=True
+                  )
+              )
+
+              require(
+                  run['conclusion']=='success'
+                  and run['headBranch']=='main',
+                  'Checkpoint must be successful on main'
+              )
+
+              dest=Path(label)
+
+              subprocess.run(
+                  [
+                      'gh',
+                      'run',
+                      'download',
+                      rid,
+                      '--repo',
+                      repo,
+                      '--name',
+                      artifact,
+                      '--dir',
+                      str(dest)
+                  ],
+                  check=True
+              )
+
+              files=list(
+                  dest.rglob(artifact+'.json')
+              )
+
+              require(
+                  len(files)==1,
+                  'Missing/ambiguous checkpoint JSON'
+              )
+
+              raw=files[0].read_bytes()
+
+              return json.loads(raw),raw
+
+          def tests29():
+
+              class MockReader:
+
+                  def __init__(self):
+
+                      self.stopped=False
+                      self.stop_reason=None
+
+                  def fetch(self,url):
+
+                      return (
+                          b'<html><body>The Company effected a 1-for-40 reverse stock split on July 24, 2026.</body></html>',
+                          'OK'
+                      )
+
+              task=dict(
+                  symbol='TEST',
+                  cik='0000000001',
+                  accession='0000000001-26-000001',
+                  doc='test.htm',
+                  filed='2026-12-16',
+                  form='8-K',
+                  url='https://www.sec.gov/Archives/edgar/data/1/000000000126000001/test.htm',
+                  reason='TEST',
+                  priority=2,
+                  old_sha256='a'*64
+              )
+
+              audit=dict(
+                  quote_date='2026-12-24',
+                  count_date='2026-11-23',
+                  saved_context=[]
+              )
+
+              changed=examine29(
+                  task,
+                  audit,
+                  MockReader(),
+                  {}
+              )
+
+              assert changed['status']=='HASH_CHANGED_CONTEXT_REVIEW'
+
+              assert not changed['execution_verified']
+
+              assert not changed['applied_to_market_cap']
+
+              assert any(
+                  c['ratio_candidates']
+                  for c in changed['contexts']
+              )
+
+              task['old_sha256']=changed['sha256']
+
+              matching=examine29(
+                  task,
+                  audit,
+                  MockReader(),
+                  {}
+              )
+
+              assert matching['status']=='TEXT_REVIEW_OK'
+
+              assert matching['integrity_verified']
+
+              print(
+                  'V29 HASH QUARANTINE SELF TESTS PASSED',
+                  flush=True
+              )
+
+          def main29():
+
+              tests()
+              tests29()
+
+              maximum=int(
+                  os.environ['MAX_DOCS']
+              )
+
+              require(
+                  0<=maximum<=30,
+                  'Invalid request limit'
+              )
+
+              contact=os.environ.get(
+                  'SEC_CONTACT_EMAIL',
+                  ''
+              ).strip()
+
+              require(
+                  maximum==0
+                  or re.fullmatch(
+                      r'[^\s@]+@[^\s@]+\.[^\s@]+',
+                      contact
+                  ),
+                  'SEC_CONTACT_EMAIL missing'
+              )
+
+              rid=os.environ.get(
+                  'V28_RUN_ID',
+                  ''
+              ).strip()
+
+              resume_id=os.environ.get(
+                  'RESUME_RUN_ID',
+                  ''
+              ).strip()
+
+              resume=None
+
+              if resume_id:
+
+                  resume,_=get_run(
+                      resume_id,
+                      ARTIFACT,
+                      'v29-resume'
+                  )
+
+                  require(
+                      resume['summary']['version']==VERSION,
+                      'Wrong resume version'
+                  )
+
+                  inherited=str(
+                      resume['summary']['v28_run_id']
+                  )
+
+                  require(
+                      not rid or rid==inherited,
+                      'Resume belongs to another V28 run'
+                  )
+
+                  rid=inherited
+
+              if not rid:
+
+                  runs=json.loads(
+                      subprocess.check_output(
+                          [
+                              'gh',
+                              'run',
+                              'list',
+                              '--repo',
+                              os.environ['GITHUB_REPOSITORY'],
+                              '--workflow',
+                              V28_WORKFLOW,
+                              '--branch',
+                              'main',
+                              '--status',
+                              'success',
+                              '--limit',
+                              '1',
+                              '--json',
+                              'databaseId'
+                          ],
+                          text=True
+                      )
+                  )
+
+                  require(
+                      len(runs)==1,
+                      'No successful V28 run found'
+                  )
+
+                  rid=str(
+                      runs[0]['databaseId']
+                  )
+
+              print(
+                  'V28 SOURCE RUN',
+                  rid,
+                  'V29 RESUME',
+                  resume_id or 'none',
+                  flush=True
+              )
+
+              obj,raw=get_run(
+                  rid,
+                  SOURCE_ARTIFACT,
+                  'v29-input'
+              )
+
+              report=build29(
+                  obj,
+                  raw,
+                  rid,
+                  maximum,
+                  SecReader(contact,maximum),
+                  resume,
+                  resume_id or None
+              )
+
+              write29(
+                  report,
+                  Path('capital-evidence-report')
+              )
+
+              print(
+                  json.dumps(
+                      report['summary'],
+                      indent=2,
+                      allow_nan=False
+                  ),
+                  flush=True
+              )
+
+              print(
+                  'V29 CAPITAL EVIDENCE REVIEW COMPLETE',
+                  flush=True
+              )
+
+          if __name__=='__main__':
+              main29()
+
+          PY
+
+      - name: Save V29 capital evidence report
+        uses: actions/upload-artifact@v6
+        with:
+          name: capital-evidence-reconciliation-v221029
+          path: capital-evidence-report/
+          if-no-files-found: error
