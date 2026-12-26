@@ -1,0 +1,640 @@
+name: Abu Hisham V2.2.10.35 Final Operational Scanner
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 23 * * 1-5'
+    - cron: '17 2 * * 2-6'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-final-operational-v221035
+  cancel-in-progress: false
+
+jobs:
+  final-scanner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install yfinance==1.9.0 pandas-market-calendars lxml==6.1.1 PyYAML==6.0.3
+
+      - name: Run final operational scanner
+        run: |
+          python3 - <<'PY'
+          import os, re, json, time, yaml, types, subprocess
+          from collections import Counter
+          from datetime import datetime, timedelta
+          from pathlib import Path
+
+          VERSION='MARKET-SHORT-FINAL-OPERATIONAL-V2.2.10.35'
+          ARTIFACT='abu-hisham-short-final-v221035'
+          WORKFLOW='market-short-final-operational-v221035.yml'
+          BASE=Path('.github/workflows/market-short-capital-crosscheck-v221034.yml')
+          PENDING='PENDING_MARKET_SCAN'
+          SOURCE_REVIEW='SOURCE_DATE_REVIEW'
+          LIMIT=5000000
+          MAX_SHORT=10000
+
+          def require(ok,msg):
+              if not ok:
+                  raise RuntimeError(msg)
+
+          def load_engine():
+              import hashlib
+              raw=BASE.read_bytes()
+              wf=yaml.safe_load(raw)
+              run=next(s['run'] for s in wf['jobs']['capital-crosscheck']['steps'] if s.get('name')=='Crosscheck SEC capital evidence')
+              require(run.startswith("python3 - <<'PY'\n") and run.rstrip().endswith('\nPY'),'Unexpected V34 layout')
+              v=types.ModuleType('v34')
+              exec(compile(run.split('\n',1)[1].rstrip().rsplit('\nPY',1)[0],str(BASE),'exec'),v.__dict__)
+              require(v.VERSION.endswith('2.2.10.34') and v.LIMIT==LIMIT,'Wrong V34 version')
+              return v,hashlib.sha256(raw).hexdigest()
+
+          def identity(a):
+              return tuple(a.get(k) for k in ('symbol','exchange','currency','figi','conid','isin'))
+
+          def validate_checkpoint(old):
+              s=old['summary']
+              rows=old['market_rows']
+              require(s['version']==VERSION and s['max_short_inclusive']==MAX_SHORT
+                      and s['market_cap_limit_usd']==LIMIT and s['market_cap_limit_exclusive'] is True
+                      and s['final_verified_matches']==0,'Invalid checkpoint')
+
+              require(len(rows)==s['market_queue']==len({identity(r['source']) for r in rows})
+                      and dict(Counter(r['status'] for r in rows))==s['market_outcomes'],'Checkpoint ledger mismatch')
+
+              for r in rows:
+                  a=r['source']
+                  require(a['currency']=='USD' and type(a['available']) is int and 0<=a['available']<=MAX_SHORT
+                          and a.get('figi') and a.get('conid') and r['verified'] is False,'Checkpoint identity mismatch')
+
+              return {identity(r['source']):r for r in rows}
+
+          def previous(core):
+              repo=os.environ['GITHUB_REPOSITORY']
+
+              try:
+                  runs=json.loads(subprocess.check_output(
+                      ['gh','run','list','--repo',repo,'--workflow',WORKFLOW,
+                       '--branch','main','--status','success','--limit','5',
+                       '--json','databaseId,headBranch,conclusion'],text=True))
+
+                  ids=[str(r['databaseId']) for r in runs if r['headBranch']=='main'
+                       and r['conclusion']=='success'
+                       and str(r['databaseId'])!=os.environ['GITHUB_RUN_ID']]
+
+                  if not ids:
+                      return None,None,'FIRST_RUN',None
+
+                  rid=ids[0]
+
+                  subprocess.run(['gh','run','download',rid,'--repo',repo,
+                                  '--name',ARTIFACT,'--dir','v35-checkpoint'],check=True)
+
+                  files=list(Path('v35-checkpoint').rglob(ARTIFACT+'.json'))
+
+                  require(len(files)==1,'Missing or duplicate checkpoint')
+
+                  raw=files[0].read_bytes()
+                  obj=json.loads(raw)
+
+                  validate_checkpoint(obj)
+
+                  return obj,rid,'VALID_CHECKPOINT',core.sha(raw)
+
+              except (OSError,subprocess.CalledProcessError,ValueError,KeyError,TypeError,RuntimeError):
+
+                  return None,None,'CHECKPOINT_UNAVAILABLE_REVIEW',None
+
+          def blocked(old,field,session,at):
+
+              if not old:
+                  return False,None
+
+              s=old['summary']
+              value=s.get(field)
+
+              if not value:
+                  return False,None
+
+              try:
+                  t=datetime.fromisoformat(value)
+
+                  if t.tzinfo is None:
+                      return True,value
+
+                  return (s.get('last_opened_session')==session or at-t<timedelta(hours=24)),value
+
+              except (ValueError,TypeError):
+                  return True,value
+
+          def market_scan(v33,b,core,usd,aliases,meta,cal,now,provider,old,checkpoint_status,delay):
+
+              queue,low,unknown,_=b.identify(core,usd,aliases)
+
+              prior=validate_checkpoint(old) if old else {}
+
+              dates=bool(meta['ibkr_snapshot_date_ok'] and meta['listing_directory_date_ok'])
+
+              session=meta['last_opened_session']
+
+              hold,stop_at=blocked(old,'market_stop_at',session,now())
+
+              hold=hold or checkpoint_status=='CHECKPOINT_UNAVAILABLE_REVIEW'
+
+              rows=[]
+
+              for a in sorted(queue,key=lambda x:(x['available'],x['symbol'])):
+
+                  prev=prior.get(identity(a))
+
+                  m=v33.quote_reuse(b,core,a,prev,now(),cal) if dates else None
+
+                  rows.append(dict(
+                      source=a,
+                      market=m or {},
+                      status=m['status'] if m else PENDING if dates else SOURCE_REVIEW,
+                      quote_origin='REUSED_FRESH_QUOTE' if m else 'NOT_REQUESTED',
+                      prior_status=prev['status'] if prev else None,
+                      verified=False
+                  ))
+
+              pending=[r for r in rows if r['status']==PENDING]
+
+              pending.sort(key=lambda r:r['prior_status'] not in (None,PENDING,SOURCE_REVIEW))
+
+              attempted=0
+              failures=0
+              start=time.monotonic()
+
+              if dates and not hold:
+
+                  stop_at=None
+
+                  for r in pending[:500]:
+
+                      if time.monotonic()-start>1200:
+                          break
+
+                      a=r['source']
+
+                      delay()
+                      attempted+=1
+
+                      try:
+
+                          info=provider(a['symbol'])
+
+                          if not isinstance(info,dict) or not info:
+
+                              failures+=1
+
+                              m=dict(
+                                  status='MISSING_CAP_OR_PRICE',
+                                  retrieved_at=now().isoformat()
+                              )
+
+                          else:
+
+                              failures=0
+
+                              m=b.screen(core,a,info,now(),cal)
+
+                      except Exception as e:
+
+                          failures+=1
+
+                          if re.search(r'429|403|rate.?limit|too many requests|forbidden',
+                                       type(e).__name__+' '+str(e),re.I):
+
+                              stop_at=now().isoformat()
+
+                          m=dict(
+                              status='PROVIDER_ERROR_REVIEW',
+                              error_type=type(e).__name__,
+                              retrieved_at=now().isoformat()
+                          )
+
+                      r.update(
+                          market=m,
+                          status=m['status'],
+                          quote_origin='NEW_PROVIDER_REQUEST'
+                      )
+
+                      print('MARKET',a['symbol'],a['available'],
+                            a['ctb_pct'],r['status'],flush=True)
+
+                      if failures>=3:
+                          stop_at=now().isoformat()
+
+                      if stop_at:
+                          break
+
+              return rows,low,unknown,attempted,hold,stop_at
+
+          def revalidate(v33,b,core,rows,cal,at,dates_ok):
+
+              for r in rows:
+
+                  if r['status'] not in (v33.CANDIDATE,v33.CTB_MISSING,core.ABOVE):
+                      continue
+
+                  if not dates_ok or v33.quote_reuse(b,core,r['source'],r,at,cal) is None:
+
+                      r['market']['quote_fresh']=False
+
+                      r['status']=SOURCE_REVIEW if not dates_ok else 'QUOTE_FRESHNESS_REVIEW'
+
+          def tier(v34,r):
+
+              st=r.get('status')
+
+              if st=='SEC_THRESHOLD_CONFLICT_HOLD' or st=='SEC_CAP_OR_SHARE_DISCREPANCY_REVIEW':
+                  return 'CAPITAL_CONFLICT_REVIEW'
+
+              if st==v34.ALIGNED:
+                  return 'DATED_SEC_EVIDENCE_ALIGNED_REVIEW'
+
+              if st in ('CAPITAL_EVENT_REVIEW','CAPITAL_OR_SHARE_BASIS_LANGUAGE_REVIEW'):
+                  return 'NUMERICAL_AGREEMENT_EVENT_REVIEW'
+
+              return 'INSUFFICIENT_EVIDENCE_REVIEW'
+
+          def sec_scan(v34,core,ix,candidates,old,checkpoint_status,session,now):
+
+              hold,stop_at=blocked(old,'sec_stop_at',session,now())
+
+              hold=hold or checkpoint_status=='CHECKPOINT_UNAVAILABLE_REVIEW'
+
+              core.started=time.monotonic()
+
+              mapping={}
+              status='NOT_REQUIRED'
+              digest=None
+
+              if candidates and not hold:
+
+                  stop_at=None
+
+                  mapping,status,digest=v34.directory(core)
+
+              elif hold:
+
+                  status='PREVIOUS_ACCESS_STOP_OR_CHECKPOINT_REVIEW'
+
+              audits={}
+
+              for r in candidates:
+
+                  a=r['source']
+
+                  if status!='OK' or core.sec_stopped or core.sec_budget:
+
+                      result=dict(
+                          symbol=a['symbol'],
+                          status='SEC_PENDING_REVIEW',
+                          verified=False
+                      )
+
+                  else:
+
+                      result=v34.audit(
+                          core,ix,r,mapping,{},
+                          now().astimezone(core.NY).date()
+                      )
+
+                  audits[a['symbol']]=result
+
+                  print('SEC',a['symbol'],result['status'],flush=True)
+
+              if core.sec_stopped:
+                  stop_at=now().isoformat()
+
+              return audits,status,digest,hold,stop_at
+
+          def report(v33,v34,b,core,meta,rows,low,unknown,attempted,market_hold,market_stop,sec,sec_status,sec_hash,sec_hold,sec_stop,checkpoint_id,checkpoint_status,checkpoint_hash,now):
+
+              candidates=[]
+              unresolved=[]
+              above=0
+
+              for r in rows:
+
+                  a,m=r['source'],r['market']
+
+                  d=dict(
+                      symbol=a['symbol'],
+                      exchange=a['exchange'],
+                      short_available=a['available'],
+                      ctb_pct=a['ctb_pct'],
+                      price_usd=m.get('price'),
+                      provider_cap_usd=m.get('market_cap'),
+                      quote_date=m.get('quote_date'),
+                      quote_utc=m.get('quote_utc'),
+                      quote_origin=r['quote_origin'],
+                      market_status=r['status'],
+                      verified=False
+                  )
+
+                  if r['status'] in (v33.CANDIDATE,v33.CTB_MISSING):
+
+                      x=sec.get(a['symbol'],dict(status='SEC_PENDING_REVIEW'))
+
+                      d.update(
+                          sec_estimate_usd=x.get('sec_estimate_usd'),
+                          sec_count_date=x.get('count_date'),
+                          sec_count_age_days=x.get('count_age_days'),
+                          sec_status=x['status'],
+                          tier=tier(v34,x)
+                      )
+
+                      candidates.append(d)
+
+                  elif r['status']==core.ABOVE:
+
+                      above+=1
+
+                  else:
+
+                      unresolved.append(d)
+
+              ranks={
+                  'DATED_SEC_EVIDENCE_ALIGNED_REVIEW':0,
+                  'NUMERICAL_AGREEMENT_EVENT_REVIEW':1,
+                  'INSUFFICIENT_EVIDENCE_REVIEW':2,
+                  'CAPITAL_CONFLICT_REVIEW':3
+              }
+
+              candidates.sort(key=lambda x:(
+                  x['short_available'],
+                  x['symbol']
+              ))
+
+              by_tier=sorted(candidates,key=lambda x:(
+                  ranks[x['tier']],
+                  x['short_available'],
+                  x['symbol']
+              ))
+
+              s=dict(
+                  meta,
+                  version=VERSION,
+                  completed_utc=now().isoformat(),
+                  checkpoint_run_id=checkpoint_id,
+                  checkpoint_status=checkpoint_status,
+                  checkpoint_sha256=checkpoint_hash,
+                  max_short_inclusive=MAX_SHORT,
+                  market_cap_limit_usd=LIMIT,
+                  market_cap_limit_exclusive=True,
+                  market_queue=len(rows),
+                  market_requests=attempted,
+                  quotes_reused=sum(r['quote_origin']=='REUSED_FRESH_QUOTE' for r in rows),
+                  market_outcomes=dict(Counter(r['status'] for r in rows)),
+                  above_limit=above,
+                  pending_market=sum(r['status'] in (PENDING,SOURCE_REVIEW) for r in rows),
+                  unresolved_market=len(unresolved),
+                  provider_candidates=len(candidates),
+                  candidate_tiers=dict(Counter(r['tier'] for r in candidates)),
+                  low_short_rows=len(low),
+                  identity_outcomes=dict(Counter(r['status'] for r in low)),
+                  unknown_availability=len(unknown),
+                  market_access_held=market_hold,
+                  market_stop_at=market_stop,
+                  sec_directory_status=sec_status,
+                  sec_directory_sha256=sec_hash,
+                  sec_access_held=sec_hold,
+                  sec_stop_at=sec_stop,
+                  sec_requests=core.sec_requests,
+                  sec_budget_reached=core.sec_budget,
+                  market_queue_resolved=not unresolved,
+                  final_verified_matches=0,
+                  market_cap_independently_verified=False,
+                  complete_event_history_verified=False,
+                  short_provider='IBKR (not exchange-wide)',
+                  quote_provider='Yahoo Finance via yfinance',
+                  capital_source='SEC EDGAR dated disclosures'
+              )
+
+              require(
+                  len(candidates)+len(unresolved)+above==len(rows),
+                  'Market classification mismatch'
+              )
+
+              return dict(
+                  summary=s,
+                  market_rows=rows,
+                  candidates=candidates,
+                  candidates_by_tier=by_tier,
+                  unresolved_market=unresolved,
+                  sec_audits=sec,
+                  low_short_identity_ledger=low,
+                  unknown_availability_rows=unknown,
+                  verified_matches=[]
+              )
+
+          def main():
+
+              import yfinance as yf
+              import pandas_market_calendars as pmc
+
+              v34,h34=load_engine()
+
+              v33,h33=v34.engine(
+                  v34.V33,
+                  'smart-live-batch',
+                  'Resume market scan with fresh IBKR data',
+                  'v33'
+              )
+
+              b,h32=v33.load_base(v33.BASE)
+
+              core,h20=b.load_core(b.BASE)
+
+              ix,h28=v34.engine(
+                  v34.V28,
+                  'capital-verification',
+                  'Analyze historical capital evidence and targeted SEC documents',
+                  'v28'
+              )
+
+              core.tests()
+
+              require(os.environ.get('GITHUB_REF')=='refs/heads/main','Run on main only')
+
+              require(re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',core.CONTACT),
+                      'SEC_CONTACT_EMAIL missing')
+
+              old,rid,checkpoint_status,checkpoint_hash=previous(core)
+
+              acquired=core.now()
+
+              today,last,cal=b.make_calendars(core,pmc,acquired)
+
+              usd,aliases,meta=b.acquire_sources(core,today,last)
+
+              meta['last_opened_session']=str(last)
+
+              meta['market_session_state']='REGULAR_SESSION_OPEN' if any(
+                  o<=acquired<c for o,c in cal['NYSE']
+              ) else 'REGULAR_SESSION_CLOSED'
+
+              meta['source_dates_ok']=bool(
+                  meta['ibkr_snapshot_date_ok'] and meta['listing_directory_date_ok']
+              )
+
+              rows,low,unknown,attempted,mhold,mstop=market_scan(
+                  v33,b,core,usd,aliases,meta,cal,core.now,
+                  lambda s:yf.Ticker(s).get_info(),
+                  old,checkpoint_status,lambda:time.sleep(2)
+              )
+
+              revalidate(v33,b,core,rows,cal,core.now(),meta['source_dates_ok'])
+
+              candidates=[r for r in rows if r['status'] in (
+                  v33.CANDIDATE,v33.CTB_MISSING
+              )]
+
+              sec,st,h,shold,sstop=sec_scan(
+                  v34,core,ix,candidates,old,checkpoint_status,str(last),core.now
+              )
+
+              finished=core.now()
+
+              end_today,end_last,_=b.make_calendars(core,pmc,finished)
+
+              dates=bool(
+                  meta['source_dates_ok']
+                  and b.date_ok(core.stamp(meta['ibkr_snapshot']).date(),end_today,end_last)
+                  and all(
+                      b.date_ok(datetime.fromisoformat(x['created']).date(),end_today,end_last)
+                      for x in meta['directory_sources']
+                  )
+              )
+
+              meta['source_dates_ok_at_report']=dates
+
+              revalidate(v33,b,core,rows,cal,finished,dates)
+
+              obj=report(
+                  v33,v34,b,core,meta,rows,low,unknown,
+                  attempted,mhold,mstop,sec,st,h,shold,sstop,
+                  rid,checkpoint_status,checkpoint_hash,core.now
+              )
+
+              obj['summary']['engine_hashes']=dict(
+                  v34=h34,v33=h33,v32=h32,v20=h20,v28=h28
+              )
+
+              out=Path('short-final-report')
+
+              out.mkdir(exist_ok=True)
+
+              for name,data in (
+                  (ARTIFACT+'.json',obj),
+                  ('summary.json',obj['summary'])
+              ):
+
+                  (out/name).write_text(
+                      json.dumps(data,indent=2,allow_nan=False),
+                      encoding='utf-8'
+                  )
+
+              fields=[
+                  'symbol','exchange','short_available','ctb_pct',
+                  'price_usd','provider_cap_usd','sec_estimate_usd',
+                  'sec_count_date','sec_count_age_days',
+                  'quote_date','quote_utc','market_status',
+                  'sec_status','tier','verified'
+              ]
+
+              for name,items in (
+                  ('short-candidates.csv',obj['candidates']),
+                  ('candidates-by-confidence.csv',obj['candidates_by_tier']),
+                  ('unresolved-market.csv',obj['unresolved_market']),
+                  ('verified-matches.csv',[])
+              ):
+
+                  b.csv_write(out/name,fields,items)
+
+              b.csv_write(
+                  out/'identity-review.csv',
+                  ['symbol','currency','exchange','available','ctb_pct',
+                   'figi','conid','isin','status'],
+                  low
+              )
+
+              s=obj['summary']
+
+              lines=[
+                  '# Abu Hisham Short Scanner V35',
+                  '',
+                  f"IBKR snapshot: {s['ibkr_snapshot']} (timezone unverified)",
+                  f"Quote session: {s['last_opened_session']}",
+                  f"Eligible queue: {len(rows)} | Provider matches: {len(obj['candidates'])} | Unresolved: {len(obj['unresolved_market'])}",
+                  f"Checkpoint: {checkpoint_status}",
+                  f"Capital tiers: {s['candidate_tiers']}",
+                  '',
+                  'Dated estimates and broker availability are not independently verified live market values.',
+                  '',
+                  '| Symbol | Available | CTB % | Provider cap USD | SEC estimate USD | Review tier |',
+                  '|---|---:|---:|---:|---:|---|'
+              ]
+
+              for r in obj['candidates']:
+
+                  lines.append('| '+' | '.join(
+                      str(r.get(k)) if r.get(k) is not None else '—'
+                      for k in (
+                          'symbol','short_available','ctb_pct',
+                          'provider_cap_usd','sec_estimate_usd','tier'
+                      )
+                  )+' |')
+
+              if not obj['candidates']:
+
+                  lines.append('| — | — | — | — | — | No candidates in this report |')
+
+              lines.extend([
+                  '',
+                  'Review CSVs and summary.json for incomplete market, SEC and identity results.',
+                  'No final verified matches are asserted.'
+              ])
+
+              md='\n'.join(lines)+'\n'
+
+              (out/'report.md').write_text(md,encoding='utf-8')
+
+              if os.environ.get('GITHUB_STEP_SUMMARY'):
+
+                  with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
+
+                      f.write(md)
+
+              print(json.dumps(s,indent=2,allow_nan=False),flush=True)
+
+          if __name__=='__main__':
+              main()
+          PY
+
+      - name: Save final scanner reports
+        uses: actions/upload-artifact@v6
+        with:
+          name: abu-hisham-short-final-v221035
+          path: short-final-report/
+          if-no-files-found: error
+          retention-days: 30
