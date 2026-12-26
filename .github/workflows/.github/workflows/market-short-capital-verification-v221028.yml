@@ -1,0 +1,1704 @@
+
+name: Abu Hisham V2.2.10.28 Capital Verification Intelligence
+
+on:
+  workflow_dispatch:
+    inputs:
+      checkpoint_run_id:
+        description: "Successful V26/V27 resume run ID (operational artifact)"
+        type: string
+        default: "51864563383"
+      maximum_documents:
+        description: "Targeted SEC requests, 0 = offline artifact analysis (0-30)"
+        type: choice
+        options:
+          - "0"
+          - "5"
+          - "12"
+          - "20"
+          - "30"
+        default: "12"
+      focus_symbols:
+        description: "Optional comma-separated diagnostic priorities (up to 10)"
+        type: string
+        default: "RUBI,JAGX,PWCM,SMTK,DBGI"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-capital-verification-v221028
+  cancel-in-progress: false
+
+jobs:
+  capital-verification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+      RUN_ID: ${{ inputs.checkpoint_run_id }}
+      MAX_DOCS: ${{ inputs.maximum_documents }}
+      FOCUS: ${{ inputs.focus_symbols }}
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install lxml==6.1.1
+      - name: Analyze historical capital evidence and targeted SEC documents
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, json, os, re, subprocess, time
+          from collections import Counter
+          from datetime import date, datetime, timezone
+          from decimal import Decimal, InvalidOperation
+          from pathlib import Path
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError
+          from lxml import html
+
+          VERSION = 'MARKET-SHORT-CAPITAL-VERIFICATION-INTELLIGENCE-V2.2.10.28'
+          ARTIFACT = 'operational-scanner-v221026'
+          LIMIT = Decimal(5000000)
+          MAX_SHORT = 10000
+          EXCHANGES = {'NASDAQ', 'NYSE', 'NYSE AMERICAN'}
+          PERIODIC = {'10-K','10-Q','20-F','40-F','10-K/A','10-Q/A','20-F/A','40-F/A'}
+          ACC = r'[0-9]{10}-[0-9]{2}-[0-9]{6}'
+          DOC = r'[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:htm|html)'
+          SHA = r'[0-9a-f]{64}'
+          MATCH = 'PROVIDER_MATCH_REVIEW'
+
+          PATTERNS = {
+              'SPLIT': r'\b(?:reverse[\s-]+(?:stock[\s-]+)?split|stock split|share consolidation)\b',
+              'ISSUANCE': r'\b(?:issu(?:ed|ance|ances|able)\b[^.;]{0,70}\b(?:shares?|common stock)|registered direct offering|at-the-market offering|conversion of (?:notes?|preferred stock)|exercise of warrants)\b',
+              'ADS': r'\b(?:American depositary (?:shares?|receipts?)|ADS ratio|ADR ratio)\b',
+              'CLASS': r'\b(?:class [a-z] (?:common|ordinary) shares?|class [a-z] common stock|multiple classes of (?:stock|shares)|dual-class)\b',
+          }
+
+          CONDITIONAL = r'\b(?:may|might|would|could|will|if|proposed|subject to|authorized|not|expected|intends? to)\b'
+          EXECUTION = r'\b(?:effected|completed|implemented|became effective|issued and sold|were issued|has taken effect)\b'
+          ADS_RATIO = r'\b(?:each|one)\s+(?:ADS|ADR|American depositary share)\s+represent(?:s|ed|ing)?\s+([0-9][0-9,]*)\s+(?:ordinary|common)\s+shares?\b'
+          DATE_RE = r'\b(?:20\d{2}-\d{2}-\d{2}|(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},?\s+20\d{2})\b'
+
+          def require(ok, why):
+              if not ok:
+                  raise RuntimeError(why)
+
+          def sha(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def day(v):
+              try:
+                  return date.fromisoformat(str(v))
+              except (ValueError, TypeError):
+                  return None
+
+          def number(v):
+              try:
+                  d = Decimal(str(v))
+                  return d if d.is_finite() and 0 < d <= Decimal('1e20') else None
+              except (InvalidOperation, ValueError, TypeError):
+                  return None
+
+          def pct(a, b):
+              return float(abs(a-b)/b*100) if a is not None and b is not None else None
+
+          def cik(v):
+              s = str(v)
+              return s.zfill(10) if re.fullmatch(r'[0-9]{1,10}', s) and int(s)>0 else None
+
+          def url_for(c, f):
+              if not c or not re.fullmatch(ACC, str(f.get('accession'))) or not re.fullmatch(DOC, str(f.get('doc')), re.I):
+                  return None
+              return f"https://www.sec.gov/Archives/edgar/data/{int(c)}/{f['accession'].replace('-','')}/{f['doc']}"
+
+          def frozen_hash(rows):
+              return sha(json.dumps(
+                  [[x['source'],x['market'],x['status']] for x in rows],
+                  sort_keys=True,
+                  allow_nan=False
+              ).encode())
+
+          def validate(obj):
+              s, rows = obj['summary'], obj['rows']
+
+              require(
+                  s['version']=='MARKET-SHORT-OPERATIONAL-SCANNER-V2.2.10.26',
+                  'Expected V26 operational artifact'
+              )
+
+              require(
+                  s['scanner_memory_modified'] is False
+                  and s['final_verified_matches']==0,
+                  'Unexpected source checkpoint flags'
+              )
+
+              require(
+                  s['max_short_inclusive']==MAX_SHORT
+                  and s['market_cap_limit_usd']==int(LIMIT)
+                  and s['market_cap_limit_exclusive'] is True,
+                  'Source limits changed'
+              )
+
+              require(
+                  len(rows)==s['queue_symbols']==len({x['source']['symbol'] for x in rows}),
+                  'Queue count/identity mismatch'
+              )
+
+              require(
+                  dict(Counter(x['status'] for x in rows))==s['screening_outcomes'],
+                  'Screening counts mismatch'
+              )
+
+              require(
+                  dict(Counter(x['result'] for x in rows))==s['result_outcomes'],
+                  'Result counts mismatch'
+              )
+
+              require(
+                  dict(Counter(x['status'] for x in obj['low_row_ledger']))==s['identity_outcomes'],
+                  'Identity ledger mismatch'
+              )
+
+              require(
+                  len(obj['unknown_available_rows'])==s['unknown_available_rows'],
+                  'Unknown availability count mismatch'
+              )
+
+              require(
+                  frozen_hash(rows)==s['frozen_market_sha256'],
+                  'Frozen market data hash mismatch'
+              )
+
+              require(
+                  obj['original_summary_v25']['version']=='MARKET-SHORT-UNIFIED-LIVE-SCANNER-V2.2.10.25',
+                  'V25 origin mismatch'
+              )
+
+              for x in rows:
+                  a=x['source']
+
+                  require(
+                      a['currency']=='USD'
+                      and a['exchange'] in EXCHANGES
+                      and type(a['available']) is int
+                      and 0<=a['available']<=MAX_SHORT
+                      and re.fullmatch(r'[A-Z0-9]{1,15}',a['symbol']),
+                      'Invalid source row'
+                  )
+
+              matches=[x for x in rows if x['status']==MATCH]
+
+              require(
+                  len(matches)==s['provider_matches']
+                  and {x['source']['symbol'] for x in matches}==set(s['provider_match_symbols']),
+                  'Provider candidates mismatch'
+              )
+
+              return matches
+
+          def primary_history(x):
+              r=x['capital_review']
+              c=cik(r.get('cik'))
+
+              docs=(
+                  r.get('documents',[])
+                  +x['capital_intelligence'].get('new_documents',[])
+                  +x['event_reconciliation'].get('documents',[])
+                  +x['market_cap_reconciliation'].get('new_documents',[])
+              )
+
+              return [
+                  d for d in docs
+                  if d.get('role','PRIMARY')=='PRIMARY'
+                  and url_for(c,d)
+                  and day(d.get('filed'))
+                  and d.get('url')==url_for(c,d)
+              ]
+
+          def good_doc(d):
+              return (
+                  d.get('status')=='TEXT_REVIEW_OK'
+                  and bool(re.fullmatch(SHA,str(d.get('sha256'))))
+              )
+
+          def valid_identity(x):
+              a,m,r=x['source'],x['market'],x['capital_review']
+
+              return bool(
+                  cik(r.get('cik'))
+                  and r.get('submissions_status')=='OK'
+                  and [a['symbol'],a['exchange']] in r.get('listing_pairs',[])
+                  and m.get('identity_match') is True
+                  and m.get('quote_fresh') is True
+                  and m.get('currency')=='USD'
+                  and m.get('quote_type')=='EQUITY'
+                  and m.get('exchange')==a['exchange']
+                  and day(m.get('quote_date'))
+                  and number(m.get('price'))
+                  and number(m.get('market_cap'))
+              )
+
+          def dates_in(txt):
+              ds=set()
+
+              for v in re.findall(DATE_RE,txt,re.I):
+                  d=day(v)
+
+                  if not d:
+                      try:
+                          d=datetime.strptime(
+                              v.replace(',',''),
+                              '%B %d %Y'
+                          ).date()
+                      except ValueError:
+                          continue
+
+                  ds.add(d)
+
+              return sorted(ds)
+
+          def context(kind, excerpt, base, quote, filed):
+              # Classification is evidence triage only.
+              # Never proof of an executed event.
+
+              ds=dates_in(excerpt)
+              d=ds[0] if len(ds)==1 and ds[0]<=filed else None
+
+              relation=(
+                  'DATE_UNRESOLVED' if not d
+                  else 'ON_QUOTE_DAY_OR_LATER' if d>=quote
+                  else 'BEFORE_QUOTE_NO_COUNT' if not base
+                  else 'ON_OR_BEFORE_COUNT' if d<=base
+                  else 'AFTER_COUNT_BEFORE_QUOTE'
+              )
+
+              if kind=='CLASS':
+                  label='CLASS_REFERENCE_ONLY_REVIEW'
+
+              elif kind=='ADS':
+                  label=(
+                      'ADS_RATIO_LANGUAGE_REVIEW'
+                      if re.search(ADS_RATIO,excerpt,re.I)
+                      else 'ADS_REFERENCE_ONLY_REVIEW'
+                  )
+
+              elif re.search(CONDITIONAL,excerpt,re.I):
+                  label='CONDITIONAL_OR_AUTHORIZATION_LANGUAGE'
+
+              elif re.search(EXECUTION,excerpt,re.I):
+                  label='EXECUTION_LANGUAGE_REVIEW'
+
+              else:
+                  label='UNRESOLVED_EVENT_LANGUAGE'
+
+              return dict(
+                  kind=kind,
+                  context_label=label,
+                  date_candidate=str(d) if d else None,
+                  date_relation=relation,
+                  excerpt=excerpt[:500],
+                  execution_verified=False
+              )
+
+          def snippets(txt, base, quote, filed):
+              out=[]
+
+              for kind,p in PATTERNS.items():
+                  hits=list(re.finditer(p,txt,re.I))
+
+                  picks=sorted(
+                      set(range(min(3,len(hits))))
+                      | set(range(max(0,len(hits)-3),len(hits)))
+                      | ({len(hits)//2} if hits else set())
+                  )
+
+                  for i in picks:
+                      m=hits[i]
+
+                      e=txt[
+                          max(0,m.start()-180):
+                          min(len(txt),m.end()+180)
+                      ]
+
+                      out.append(
+                          dict(
+                              context(kind,e,base,quote,filed),
+                              occurrences_in_full_text=len(hits)
+                          )
+                      )
+
+              return out
+
+          def local(e):
+              return str(e.tag).lower().rsplit('}',1)[-1].rsplit(':',1)[-1]
+
+          def nodes(root,name):
+              return [
+                  e for e in root.iter()
+                  if isinstance(e.tag,str) and local(e)==name
+              ]
+
+          def inline_counts(root,c,filed,q):
+              # Only nondimensional issuer-specific
+              # DEI outstanding-share facts.
+
+              contexts={}
+              units={}
+
+              for e in nodes(root,'context'):
+                  contexts.setdefault(e.get('id'),[]).append(e)
+
+              for e in nodes(root,'unit'):
+                  units.setdefault(e.get('id'),[]).append(e)
+
+              out=[]
+
+              for e in nodes(root,'nonfraction'):
+
+                  if e.get('name','').lower()!='dei:entitycommonstocksharesoutstanding':
+                      continue
+
+                  cx=contexts.get(e.get('contextref'),[])
+                  un=units.get(e.get('unitref'),[])
+
+                  if len(cx)!=1 or len(un)!=1:
+                      continue
+
+                  ctx=cx[0]
+                  ids=nodes(ctx,'identifier')
+                  ds=nodes(ctx,'instant')
+                  ms=nodes(un[0],'measure')
+
+                  if (
+                      len(ids)!=1
+                      or cik(ids[0].text_content().strip())!=c
+                      or len(ds)!=1
+                      or len(ms)!=1
+                      or ms[0].text_content().strip().lower()!='xbrli:shares'
+                      or any(
+                          local(z) in {
+                              'segment','scenario','explicitmember',
+                              'typedmember','startdate','enddate'
+                          }
+                          for z in ctx.iter()
+                      )
+                      or nodes(un[0],'divide')
+                      or e.get('sign') not in (None,'','+')
+                      or e.get('xsi:nil','').lower() in ('true','1')
+                      or nodes(e,'exclude')
+                      or e.get('continuedat')
+                  ):
+                      continue
+
+                  d=day(ds[0].text_content().strip())
+                  raw=e.text_content().strip()
+
+                  fmt=e.get('format','').lower().rsplit(':',1)[-1]
+
+                  if fmt not in (
+                      '',
+                      'numdotdecimal',
+                      'num-dot-decimal',
+                      'numcommadot'
+                  ) or (not fmt and ',' in raw):
+                      continue
+
+                  if (
+                      not d
+                      or not d<=filed<q
+                      or not re.fullmatch(
+                          r'(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?',
+                          raw
+                      )
+                  ):
+                      continue
+
+                  try:
+                      scale=int(e.get('scale','0'))
+
+                      if not -6<=scale<=9:
+                          continue
+
+                      n=Decimal(raw.replace(',',''))*Decimal(10)**scale
+
+                      if (
+                          n!=n.to_integral_value()
+                          or not 0<n<=10**16
+                      ):
+                          continue
+
+                  except (ValueError,InvalidOperation):
+                      continue
+
+                  out.append(
+                      dict(
+                          shares=int(n),
+                          as_of=str(d),
+                          context=e.get('contextref'),
+                          scale=scale
+                      )
+                  )
+
+              return out
+
+          def classify(x):
+
+              a=x['source']
+              m=x['market']
+              r=x['capital_review']
+              z=x['market_cap_reconciliation']
+
+              price,cap,ps,n,estimate=map(
+                  number,
+                  [
+                      m.get('price'),
+                      m.get('market_cap'),
+                      m.get('provider_shares'),
+                      z.get('shares'),
+                      z.get('comparable_dated_estimate_usd')
+                  ]
+              )
+
+              q=day(m.get('quote_date'))
+              base=day(z.get('count_date'))
+
+              age=(q-base).days if q and base else None
+
+              share_gap=pct(n,ps)
+              cap_gap=pct(estimate,cap)
+
+              implied=n*price if n and price else None
+
+              sources=set(z.get('count_sources',[]))
+
+              structured={
+                  'SEC_COMPANYFACTS',
+                  'PRIMARY_INLINE_XBRL'
+              }<=sources
+
+              accs={
+                  e['accession']
+                  for e in z.get('selected_evidence',[])
+                  if e.get('accession')
+              }
+
+              alerts=[]
+
+              if not valid_identity(x):
+                  alerts.append('IDENTITY_OR_QUOTE_REVIEW')
+
+              if age is None or age<0:
+                  alerts.append('COUNT_DATE_UNAVAILABLE')
+
+              elif age>90:
+                  alerts.append('COUNT_OLDER_THAN_90_DAYS')
+
+              if share_gap is None:
+                  alerts.append('SHARE_COMPARISON_UNAVAILABLE')
+
+              elif share_gap>5:
+                  alerts.append('SHARE_COUNT_GAP_GT_5_PERCENT')
+
+              elif share_gap>1:
+                  alerts.append('SHARE_COUNT_GAP_GT_1_PERCENT')
+
+              if cap_gap is not None and cap_gap>5:
+                  alerts.append('CAP_ESTIMATE_GAP_GT_5_PERCENT')
+
+              if cap and price and ps and pct(price*ps,cap)>1:
+                  alerts.append('PROVIDER_CAP_SHARE_PRICE_GAP_GT_1_PERCENT')
+
+              if (
+                  estimate is not None
+                  and cap is not None
+                  and (estimate<LIMIT)!=(cap<LIMIT)
+              ):
+                  alerts.append('THRESHOLD_CONFLICT')
+
+              if any(
+                  v is not None
+                  and Decimal('4750000')<=v<LIMIT
+                  for v in (estimate,cap)
+              ):
+                  alerts.append('WITHIN_5_PERCENT_OF_CAP_LIMIT')
+
+              if estimate is None:
+                  alerts.append('COMPARABLE_SEC_ESTIMATE_MISSING')
+
+              if not structured:
+                  alerts.append('STRUCTURED_CROSSCHECK_MISSING')
+
+              if len(accs)==1 and structured:
+                  alerts.append('BOTH_SEC_FORMATS_SAME_FILING_NOT_INDEPENDENT')
+
+              # Preserve all original blockers.
+              # Historical candidates are not promoted.
+
+              blockers=sorted(
+                  set(z.get('blockers',[]))
+                  | {
+                      'FROZEN_MARKET_DATA',
+                      'EVENT_HISTORY_NOT_INDEPENDENTLY_VERIFIED'
+                  }
+              )
+
+              gates=dict(
+                  identity_and_quote_at_source=valid_identity(x),
+
+                  short_limit_met=(
+                      type(a['available']) is int
+                      and 0<=a['available']<=MAX_SHORT
+                  ),
+
+                  both_dated_estimates_below_limit=bool(
+                      estimate is not None
+                      and cap is not None
+                      and estimate<LIMIT
+                      and cap<LIMIT
+                  ),
+
+                  count_current_at_source=bool(
+                      age is not None and 0<=age<=90
+                  ),
+
+                  share_basis_comparable=(
+                      'SHARE_CLASS_OR_ADS_BASIS' not in blockers
+                  ),
+
+                  source_crosscheck_present=structured,
+
+                  current_market_refreshed=False,
+
+                  event_history_independently_verified=False,
+
+                  independent_cap_verification=False
+              )
+
+              verified=all(gates.values()) and not blockers
+
+              if (
+                  estimate is not None
+                  and cap is not None
+                  and 0<estimate<LIMIT
+                  and 0<cap<LIMIT
+              ):
+
+                  if (
+                      age is not None
+                      and 0<=age<=90
+                      and structured
+                      and share_gap is not None
+                      and share_gap<=1
+                      and cap_gap<=1
+                      and valid_identity(x)
+                  ):
+                      tier='CLOSE_NUMERICAL_AGREEMENT_REVIEW'
+
+                  else:
+                      tier='BELOW_LIMIT_WITH_DISCREPANCY_REVIEW'
+
+              elif (
+                  estimate is not None
+                  and cap is not None
+                  and (estimate<LIMIT)!=(cap<LIMIT)
+              ):
+                  tier='THRESHOLD_CONFLICT_REVIEW'
+
+              else:
+                  tier='INSUFFICIENT_COMPARABLE_EVIDENCE_REVIEW'
+
+              cached=[]
+
+              if q:
+
+                  for d in primary_history(x):
+
+                      filed=day(d['filed'])
+
+                      if not good_doc(d) or filed>=q:
+                          continue
+
+                      for kind in d.get('hints',[]):
+
+                          if kind not in PATTERNS:
+                              continue
+
+                          ex=d.get(
+                              'evidence_excerpts',{}
+                          ).get(kind,[])
+
+                          for txt in ex[:3]:
+
+                              if isinstance(txt,str) and txt:
+
+                                  cached.append(
+                                      dict(
+                                          context(
+                                              kind,txt,base,q,filed
+                                          ),
+                                          accession=d['accession'],
+                                          filed=d['filed'],
+                                          url=d['url'],
+                                          sha256=d['sha256'],
+                                          source='SAVED_EXCERPT'
+                                      )
+                                  )
+
+                          if not ex:
+
+                              cached.append(
+                                  dict(
+                                      kind=kind,
+                                      context_label='KEYWORD_WITHOUT_EXCERPT_REVIEW',
+                                      accession=d['accession'],
+                                      filed=d['filed'],
+                                      url=d['url'],
+                                      sha256=d['sha256'],
+                                      source='SAVED_HINT',
+                                      execution_verified=False
+                                  )
+                              )
+
+              return dict(
+                  symbol=a['symbol'],
+                  exchange=a['exchange'],
+                  short_available=a['available'],
+                  ctb_pct=a.get('ctb_pct'),
+                  quote_date=m.get('quote_date'),
+                  price_usd=m.get('price'),
+                  provider_cap_usd=m.get('market_cap'),
+                  provider_shares=m.get('provider_shares'),
+                  sec_dated_shares=z.get('shares'),
+                  count_date=z.get('count_date'),
+                  count_age_days=age,
+
+                  sec_comparable_cap_usd=(
+                      str(estimate) if estimate else None
+                  ),
+
+                  sec_raw_count_times_price_usd=(
+                      str(implied) if implied else None
+                  ),
+
+                  share_gap_pct=share_gap,
+                  cap_gap_pct=cap_gap,
+                  count_sources=sorted(sources),
+                  count_accessions=sorted(accs),
+                  pending_since_count=z.get('pending_since_count'),
+                  prior_result=x['result'],
+                  review_tier=tier,
+                  alerts=alerts,
+                  blockers=blockers,
+                  saved_context=cached,
+                  verification_gates=gates,
+                  verified=verified
+              )
+
+          def plan(x, audit):
+
+              if not valid_identity(x):
+                  return []
+
+              r=x['capital_review']
+              c=cik(r.get('cik'))
+              q=day(x['market']['quote_date'])
+
+              base=day(audit['count_date'])
+              history=primary_history(x)
+
+              done={
+                  d['accession']
+                  for d in history
+                  if good_doc(d)
+              }
+
+              pool={}
+
+              def add(f,rank,reason,old_sha=None):
+
+                  d=day(f.get('filed'))
+                  url=url_for(c,f)
+
+                  if not d or d>=q or not url:
+                      return
+
+                  item=dict(
+                      symbol=audit['symbol'],
+                      cik=c,
+                      accession=f['accession'],
+                      doc=f['doc'],
+                      filed=f['filed'],
+                      form=f.get('form'),
+                      url=url,
+                      reason=reason,
+                      old_sha256=old_sha,
+                      priority=rank
+                  )
+
+                  k=(
+                      rank,
+                      -d.toordinal(),
+                      f['accession']
+                  )
+
+                  old=pool.get(f['accession'])
+
+                  if old is None or k<old[0]:
+                      pool[f['accession']]=(k,item)
+
+              needs_count=(
+                  audit['count_age_days'] is None
+                  or audit['count_age_days']>90
+                  or 'STRUCTURED_CROSSCHECK_MISSING' in audit['alerts']
+              )
+
+              for f in r.get('unreviewed_primary_filings',[]):
+
+                  if f.get('accession') in done:
+                      continue
+
+                  d=day(f.get('filed'))
+
+                  if not d:
+                      continue
+
+                  if needs_count and f.get('form') in PERIODIC:
+
+                      add(
+                          f,0,
+                          'RECOVER_RECENT_PERIODIC_COUNT'
+                      )
+
+                  elif not base or d>=base:
+
+                      add(
+                          f,3,
+                          'UNREVIEWED_AFTER_COUNT'
+                      )
+
+              for d in history:
+
+                  if not good_doc(d):
+
+                      if (
+                          needs_count
+                          and d.get('form') in PERIODIC
+                      ):
+
+                          add(
+                              d,0,
+                              'RETRY_PERIODIC_COUNT'
+                          )
+
+                      continue
+
+                  hints=set(d.get('hints',[]))
+
+                  if (
+                      hints & {'CLASS','ADS'}
+                      and not all(
+                          d.get(
+                              'evidence_excerpts',{}
+                          ).get(h)
+                          for h in hints&{'CLASS','ADS'}
+                      )
+                  ):
+
+                      add(
+                          d,1,
+                          'RECOVER_CLASS_ADS_CONTEXT',
+                          d['sha256']
+                      )
+
+                  elif (
+                      hints & {'SPLIT','ISSUANCE'}
+                      and (
+                          not base
+                          or day(d['filed'])>=base
+                      )
+                  ):
+
+                      add(
+                          d,2,
+                          'REVIEW_CAPITAL_EVENT_CONTEXT',
+                          d['sha256']
+                      )
+
+                  elif (
+                      needs_count
+                      and d.get('form') in PERIODIC
+                  ):
+
+                      add(
+                          d,4,
+                          'CROSSCHECK_PERIODIC_COUNT',
+                          d['sha256']
+                      )
+
+              return [
+                  v[1]
+                  for v in sorted(
+                      pool.values(),
+                      key=lambda v:v[0]
+                  )[:3]
+              ]
+
+          class NoRedirect(HTTPRedirectHandler):
+
+              def redirect_request(self,*args,**kwargs):
+                  return None
+
+          class SecReader:
+
+              def __init__(self,contact,maximum):
+
+                  self.contact=contact
+                  self.maximum=maximum
+                  self.requests=0
+                  self.bytes=0
+                  self.stopped=False
+                  self.stop_reason=None
+                  self.opener=build_opener(NoRedirect())
+                  self.started=time.monotonic()
+
+              def fetch(self,url):
+
+                  if self.stopped:
+                      return None,'SEC_ACCESS_STOPPED'
+
+                  size=min(
+                      16_000_000,
+                      96_000_000-self.bytes
+                  )
+
+                  if (
+                      self.requests>=self.maximum
+                      or size<=1
+                      or time.monotonic()-self.started>600
+                  ):
+
+                      self.stopped=True
+                      self.stop_reason='LOCAL_BUDGET'
+
+                      return None,'LOCAL_BUDGET'
+
+                  time.sleep(1.0)
+                  self.requests+=1
+
+                  try:
+
+                      with self.opener.open(
+                          Request(
+                              url,
+                              headers={
+                                  'User-Agent':
+                                      'AbuHishamShortScanner '+self.contact,
+                                  'Accept-Encoding':'identity'
+                              }
+                          ),
+                          timeout=25
+                      ) as response:
+
+                          raw=response.read(size+1)
+
+                      self.bytes+=len(raw)
+
+                      if not 0<len(raw)<=size:
+
+                          return None,'SIZE_OR_EMPTY_REVIEW'
+
+                      return raw,'OK'
+
+                  except HTTPError as e:
+
+                      if e.code in (401,403,429,503):
+
+                          self.stopped=True
+                          self.stop_reason='HTTP_'+str(e.code)
+
+                      return None,'HTTP_'+str(e.code)
+
+                  except (OSError,TimeoutError):
+
+                      self.stopped=True
+                      self.stop_reason='SEC_REQUEST_ERROR'
+
+                      return None,'SEC_REQUEST_ERROR'
+
+          def examine(task,audit,reader):
+
+              d=dict(
+                  task,
+                  status='NOT_READ',
+                  inline_count_candidates=[],
+                  contexts=[]
+              )
+
+              raw,status=reader.fetch(task['url'])
+
+              d['status']=status
+
+              if raw is None:
+                  return d
+
+              d['sha256']=sha(raw)
+
+              d['same_as_saved_sha256']=(
+                  d['sha256']==task['old_sha256']
+                  if task['old_sha256']
+                  else None
+              )
+
+              if d['same_as_saved_sha256'] is False:
+
+                  d['status']='SOURCE_HASH_CHANGED_REVIEW'
+                  return d
+
+              q=day(audit['quote_date'])
+              filed=day(task['filed'])
+              base=day(audit['count_date'])
+
+              try:
+
+                  root=html.fromstring(
+                      raw,
+                      parser=html.HTMLParser(no_network=True)
+                  )
+
+                  d['inline_count_candidates']=inline_counts(
+                      root,
+                      task['cik'],
+                      filed,
+                      q
+                  )
+
+                  for e in root.xpath('//script|//style'):
+
+                      if e.getparent() is not None:
+                          e.drop_tree()
+
+                  txt=' '.join(
+                      ' '.join(root.itertext()).split()
+                  )
+
+                  if not txt:
+
+                      d['status']='EMPTY_TEXT_REVIEW'
+                      return d
+
+                  d['contexts']=snippets(
+                      txt,base,q,filed
+                  )
+
+                  d['status']='TEXT_REVIEW_OK'
+
+              except (
+                  ValueError,
+                  ArithmeticError,
+                  html.etree.LxmlError
+              ):
+
+                  d['status']='TEXT_PARSE_REVIEW'
+                  d['inline_count_candidates']=[]
+                  d['contexts']=[]
+
+              return d
+
+          def new_count_review(audit, docs):
+
+              evidence=[]
+
+              for d in docs:
+
+                  if d['status']!='TEXT_REVIEW_OK':
+                      continue
+
+                  for e in d['inline_count_candidates']:
+
+                      evidence.append(
+                          dict(
+                              e,
+                              accession=d['accession'],
+                              filed=d['filed'],
+                              url=d['url'],
+                              sha256=d['sha256']
+                          )
+                      )
+
+              base=day(audit['count_date'])
+
+              latest=max(
+                  (day(e['as_of']) for e in evidence),
+                  default=None
+              )
+
+              fresh=[
+                  e for e in evidence
+                  if day(e['as_of'])==latest
+              ]
+
+              values={
+                  e['shares'] for e in fresh
+              }
+
+              prior=number(audit['sec_dated_shares'])
+
+              if latest is None:
+
+                  status='NO_NEW_INLINE_COUNT'
+
+              elif base and latest<base:
+
+                  status='OLDER_COUNT_NOT_USED'
+
+              elif len(values)!=1:
+
+                  status='NEW_COUNT_CONFLICT_REVIEW'
+
+              elif (
+                  base
+                  and latest==base
+                  and prior!=Decimal(next(iter(values)))
+              ):
+
+                  status='SAME_DATE_COUNT_CONFLICT_REVIEW'
+
+              elif base and latest==base:
+
+                  status='SAME_DATE_COUNT_SUPPORT_REVIEW'
+
+              else:
+
+                  status='NEWER_INLINE_COUNT_CANDIDATE_REVIEW'
+
+              return dict(
+                  status=status,
+
+                  latest_candidate_date=(
+                      str(latest) if latest else None
+                  ),
+
+                  latest_candidate_shares=(
+                      next(iter(values))
+                      if len(values)==1
+                      else None
+                  ),
+
+                  evidence=evidence,
+
+                  applied_to_prior_market_cap=False
+              )
+
+          def build(obj,raw,rid,maximum,focus,reader):
+
+              matches=validate(obj)
+
+              original_digest=frozen_hash(obj['rows'])
+
+              audits={
+                  x['source']['symbol']:classify(x)
+                  for x in matches
+              }
+
+              tasks={
+                  x['source']['symbol']:plan(
+                      x,
+                      audits[x['source']['symbol']]
+                  )
+                  for x in matches
+              }
+
+              order=sorted(
+                  audits,
+                  key=lambda s:(
+                      0 if s in focus else 1,
+                      focus.index(s) if s in focus else 0,
+                      tasks[s][0]['priority'] if tasks[s] else 99,
+                      -int(audits[s]['pending_since_count'] or 0),
+                      s
+                  )
+              )
+
+              planned=[
+                  tasks[s][i]
+                  for i in range(3)
+                  for s in order
+                  if i<len(tasks[s])
+              ]
+
+              results=[]
+
+              for task in planned:
+
+                  if (
+                      reader.requests>=maximum
+                      or reader.stopped
+                  ):
+                      break
+
+                  d=examine(
+                      task,
+                      audits[task['symbol']],
+                      reader
+                  )
+
+                  results.append(d)
+
+                  print(
+                      'V28 SEC',
+                      task['symbol'],
+                      task['reason'],
+                      task['accession'],
+                      d['status'],
+                      flush=True
+                  )
+
+              for symbol,a in audits.items():
+
+                  docs=[
+                      d for d in results
+                      if d['symbol']==symbol
+                  ]
+
+                  a['targeted_documents']=docs
+
+                  a['new_count_review']=new_count_review(
+                      a,docs
+                  )
+
+                  a['planned_documents']=tasks[symbol]
+
+              rows=sorted(
+                  audits.values(),
+                  key=lambda a:(
+                      a['short_available'],
+                      a['symbol']
+                  )
+              )
+
+              require(
+                  frozen_hash(obj['rows'])==original_digest,
+                  'Source market modified'
+              )
+
+              tiers=dict(
+                  Counter(
+                      a['review_tier'] for a in rows
+                  )
+              )
+
+              summary=dict(
+                  version=VERSION,
+
+                  source_run_id=rid,
+
+                  source_version=obj['summary']['version'],
+
+                  source_input_sha256=sha(raw),
+
+                  frozen_market_sha256=original_digest,
+
+                  completed_utc=datetime.now(
+                      timezone.utc
+                  ).isoformat(),
+
+                  ibkr_snapshot=obj['summary']['ibkr_snapshot'],
+
+                  last_opened_session=obj['summary']['last_opened_session'],
+
+                  historical_only=True,
+
+                  ibkr_refreshed=False,
+
+                  quotes_refreshed=False,
+
+                  scanner_memory_modified=False,
+
+                  max_short_inclusive=MAX_SHORT,
+
+                  market_cap_limit_usd=int(LIMIT),
+
+                  market_cap_limit_exclusive=True,
+
+                  source_queue_symbols=obj['summary']['queue_symbols'],
+
+                  source_provider_candidates=len(rows),
+
+                  source_unresolved_market=obj['summary']['unresolved_market_review'],
+
+                  source_dual_estimates=obj['summary']['dual_estimate_below_limit'],
+
+                  source_pending_primary=obj['summary']['pending_primary_after'],
+
+                  review_tiers=tiers,
+
+                  alerts=dict(
+                      Counter(
+                          b for a in rows
+                          for b in a['alerts']
+                      )
+                  ),
+
+                  planned_context_documents=len(planned),
+
+                  request_limit=maximum,
+
+                  sec_requests=reader.requests,
+
+                  sec_downloaded_bytes=reader.bytes,
+
+                  sec_access_stopped=reader.stopped,
+
+                  sec_stop_reason=reader.stop_reason,
+
+                  document_outcomes=dict(
+                      Counter(
+                          d['status']
+                          for d in results
+                      )
+                  ),
+
+                  newer_count_candidate_symbols=[
+                      a['symbol']
+                      for a in rows
+                      if a['new_count_review']['status']
+                      =='NEWER_INLINE_COUNT_CANDIDATE_REVIEW'
+                  ],
+
+                  complete_market_scan=False,
+
+                  complete_event_history_verified=False,
+
+                  market_cap_independently_verified=False,
+
+                  final_verified_matches=sum(
+                      a['verified'] for a in rows
+                  )
+              )
+
+              return dict(
+                  summary=summary,
+                  rows=rows,
+                  document_plan=planned
+              )
+
+          def write_report(report,out,step_summary=None):
+
+              out.mkdir(
+                  parents=True,
+                  exist_ok=True
+              )
+
+              s=report['summary']
+              rows=report['rows']
+
+              for name,val in [
+                  ('capital-verification-v221028.json',report),
+                  ('summary.json',s)
+              ]:
+
+                  (out/name).write_text(
+                      json.dumps(
+                          val,
+                          indent=2,
+                          ensure_ascii=False,
+                          allow_nan=False
+                      ),
+                      encoding='utf-8'
+                  )
+
+              cols=[
+                  'symbol',
+                  'exchange',
+                  'short_available',
+                  'ctb_pct',
+                  'quote_date',
+                  'price_usd',
+                  'provider_cap_usd',
+                  'provider_shares',
+                  'sec_dated_shares',
+                  'sec_comparable_cap_usd',
+                  'count_date',
+                  'count_age_days',
+                  'share_gap_pct',
+                  'cap_gap_pct',
+                  'pending_since_count',
+                  'prior_result',
+                  'review_tier',
+                  'alerts',
+                  'blockers',
+                  'verified'
+              ]
+
+              for name,items in [
+
+                  ('capital-review.csv',rows),
+
+                  (
+                      'close-agreement-review.csv',
+                      [
+                          a for a in rows
+                          if a['review_tier']
+                          =='CLOSE_NUMERICAL_AGREEMENT_REVIEW'
+                      ]
+                  ),
+
+                  (
+                      'discrepancy-review.csv',
+                      [
+                          a for a in rows
+                          if a['review_tier']
+                          !='CLOSE_NUMERICAL_AGREEMENT_REVIEW'
+                      ]
+                  ),
+
+                  (
+                      'verified-matches.csv',
+                      [
+                          a for a in rows
+                          if a['verified']
+                      ]
+                  )
+              ]:
+
+                  with (out/name).open(
+                      'w',
+                      newline='',
+                      encoding='utf-8-sig'
+                  ) as f:
+
+                      w=csv.writer(f)
+
+                      w.writerow(cols)
+
+                      w.writerows([
+                          [
+                              ';'.join(a[k])
+                              if isinstance(a[k],list)
+                              else a[k]
+                              for k in cols
+                          ]
+                          for a in items
+                      ])
+
+              with (out/'document-plan.csv').open(
+                  'w',
+                  newline='',
+                  encoding='utf-8-sig'
+              ) as f:
+
+                  cols2=[
+                      'symbol',
+                      'form',
+                      'filed',
+                      'accession',
+                      'reason',
+                      'priority',
+                      'url'
+                  ]
+
+                  w=csv.writer(f)
+                  w.writerow(cols2)
+
+                  w.writerows([
+                      [d[k] for k in cols2]
+                      for d in report['document_plan']
+                  ])
+
+              if step_summary:
+
+                  with open(
+                      step_summary,
+                      'a',
+                      encoding='utf-8'
+                  ) as f:
+
+                      f.write(
+                          '## Abu Hisham V28 Capital Verification Intelligence\n\n'
+                      )
+
+                      f.write(
+                          f"Historical source run: {s['source_run_id']} | "
+                          f"SEC requests: {s['sec_requests']} | "
+                          f"Verified: {s['final_verified_matches']}\n\n"
+                      )
+
+                      f.write(
+                          'No market refresh; no trading signals. '
+                          'Agreement is numerical, not independent verification.\n\n'
+                      )
+
+                      f.write(
+                          '| Symbol | Short | CTB % | Provider cap | '
+                          'SEC dated cap | Share gap % | Review |\n'
+                          '|---|---:|---:|---:|---:|---:|---|\n'
+                      )
+
+                      for a in rows:
+
+                          vals=[
+                              a[k]
+                              for k in (
+                                  'symbol',
+                                  'short_available',
+                                  'ctb_pct',
+                                  'provider_cap_usd',
+                                  'sec_comparable_cap_usd',
+                                  'share_gap_pct',
+                                  'review_tier'
+                              )
+                          ]
+
+                          vals[5]=(
+                              round(vals[5],3)
+                              if vals[5] is not None
+                              else None
+                          )
+
+                          f.write(
+                              '| '+' | '.join(
+                                  '—' if v is None else str(v)
+                                  for v in vals
+                              )+' |\n'
+                          )
+
+                      f.write(
+                          '\nTargeted document outcomes: '
+                          +str(s['document_outcomes'])
+                          +'\n'
+                      )
+
+          def tests():
+
+              q=day('2026-12-24')
+              b=day('2026-11-23')
+              f=day('2026-12-16')
+
+              assert number(0) is None
+              assert number('NaN') is None
+              assert number(5000000)==LIMIT
+
+              assert pct(
+                  Decimal(12),
+                  Decimal(10)
+              )==20
+
+              assert url_for(
+                  '0000000001',
+                  dict(
+                      accession='0000000001-26-000001',
+                      doc='../x.htm'
+                  )
+              ) is None
+
+              assert context(
+                  'CLASS',
+                  'Class A ordinary shares',
+                  b,q,f
+              )['context_label']=='CLASS_REFERENCE_ONLY_REVIEW'
+
+              assert context(
+                  'SPLIT',
+                  'May effect a reverse stock split',
+                  b,q,f
+              )['context_label']=='CONDITIONAL_OR_AUTHORIZATION_LANGUAGE'
+
+              e=context(
+                  'SPLIT',
+                  'The Company effected a reverse stock split on July 24, 2026.',
+                  b,q,f
+              )
+
+              assert e['date_relation']=='ON_OR_BEFORE_COUNT'
+              assert not e['execution_verified']
+
+              xml=(
+                  '<html><body>'
+                  '<xbrli:context id="c">'
+                  '<xbrli:entity>'
+                  '<xbrli:identifier>1</xbrli:identifier>'
+                  '</xbrli:entity>'
+                  '<xbrli:period>'
+                  '<xbrli:instant>2026-11-23</xbrli:instant>'
+                  '</xbrli:period>'
+                  '</xbrli:context>'
+                  '<xbrli:unit id="u">'
+                  '<xbrli:measure>xbrli:shares</xbrli:measure>'
+                  '</xbrli:unit>'
+                  '<ix:nonfraction '
+                  'name="dei:EntityCommonStockSharesOutstanding" '
+                  'contextref="c" unitref="u">'
+                  '123456'
+                  '</ix:nonfraction>'
+                  '</body></html>'
+              )
+
+              root=html.fromstring(xml)
+
+              assert inline_counts(
+                  root,
+                  '0000000001',
+                  f,q
+              )[0]['shares']==123456
+
+              assert inline_counts(
+                  root,
+                  '0000000002',
+                  f,q
+              )==[]
+
+              assert inline_counts(
+                  root,
+                  '0000000001',
+                  q,q
+              )==[]
+
+              assert inline_counts(
+                  html.fromstring(
+                      xml.replace(
+                          '<xbrli:entity>',
+                          '<xbrli:entity><xbrli:segment/>'
+                      )
+                  ),
+                  '0000000001',
+                  f,q
+              )==[]
+
+              print(
+                  'V28 CAPITAL VERIFICATION SELF TESTS PASSED',
+                  flush=True
+              )
+
+          def main():
+
+              tests()
+
+              rid=os.environ['RUN_ID'].strip()
+
+              maximum=int(os.environ['MAX_DOCS'])
+
+              focus=[
+                  s.strip().upper()
+                  for s in os.environ.get('FOCUS','').split(',')
+                  if s.strip()
+              ]
+
+              require(
+                  rid.isdigit()
+                  and 0<=maximum<=30
+                  and len(focus)<=10
+                  and len(set(focus))==len(focus)
+                  and all(
+                      re.fullmatch(r'[A-Z0-9]{1,15}',s)
+                      for s in focus
+                  ),
+                  'Invalid inputs'
+              )
+
+              contact=os.environ.get(
+                  'SEC_CONTACT_EMAIL',''
+              ).strip()
+
+              require(
+                  maximum==0
+                  or re.fullmatch(
+                      r'[^\s@]+@[^\s@]+\.[^\s@]+',
+                      contact
+                  ),
+                  'SEC_CONTACT_EMAIL missing'
+              )
+
+              repo=os.environ['GITHUB_REPOSITORY']
+
+              run=json.loads(
+                  subprocess.check_output(
+                      [
+                          'gh','run','view',rid,
+                          '--repo',repo,
+                          '--json','conclusion,headBranch'
+                      ],
+                      text=True
+                  )
+              )
+
+              require(
+                  run['conclusion']=='success'
+                  and run['headBranch']=='main',
+                  'Checkpoint must be successful on main'
+              )
+
+              subprocess.run(
+                  [
+                      'gh','run','download',rid,
+                      '--repo',repo,
+                      '--name',ARTIFACT,
+                      '--dir','v28-input'
+                  ],
+                  check=True
+              )
+
+              files=list(
+                  Path('v28-input').rglob(
+                      ARTIFACT+'.json'
+                  )
+              )
+
+              require(
+                  len(files)==1,
+                  'Missing/ambiguous checkpoint JSON'
+              )
+
+              raw=files[0].read_bytes()
+
+              obj=json.loads(raw)
+
+              s=obj['summary']
+
+              require(
+                  maximum==0
+                  or s.get('sec_access_stopped') is False,
+                  'Prior SEC access stopped: run offline or investigate access'
+              )
+
+              report=build(
+                  obj,
+                  raw,
+                  rid,
+                  maximum,
+                  focus,
+                  SecReader(contact,maximum)
+              )
+
+              write_report(
+                  report,
+                  Path('capital-verification-report'),
+                  os.environ['GITHUB_STEP_SUMMARY']
+              )
+
+              print(
+                  json.dumps(
+                      report['summary'],
+                      indent=2,
+                      allow_nan=False
+                  ),
+                  flush=True
+              )
+
+              print(
+                  'V28 CAPITAL VERIFICATION REPORT COMPLETE',
+                  flush=True
+              )
+
+          if __name__=='__main__':
+              main()
+          PY
+
+      - name: Save V28 capital verification report
+        uses: actions/upload-artifact@v6
+        with:
+          name: capital-verification-v221028
+          path: capital-verification-report/
+          if-no-files-found: error
