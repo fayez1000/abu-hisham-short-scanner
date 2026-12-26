@@ -1,0 +1,1445 @@
+name: Abu Hisham V2.2.10.31 Unified Capital Evidence Intelligence
+
+on:
+  workflow_dispatch:
+    inputs:
+      v30_run_id:
+        description: "Successful V30 source integrity run ID"
+        type: string
+        required: true
+        default: "51881855249"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-unified-capital-evidence-v221031
+  cancel-in-progress: false
+
+jobs:
+  unified-capital-evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ inputs.v30_run_id }}
+
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Integrate frozen capital evidence and build historical review queue
+        run: |
+          python3 - <<'PY'
+          import csv
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+
+          from collections import Counter
+          from datetime import date, datetime, timezone
+          from decimal import Decimal, InvalidOperation
+          from pathlib import Path
+
+          VERSION='MARKET-SHORT-UNIFIED-CAPITAL-EVIDENCE-V2.2.10.31'
+
+          ARTIFACT='unified-capital-evidence-v221031'
+
+          V30='MARKET-SHORT-SOURCE-INTEGRITY-CAPITAL-EVIDENCE-V2.2.10.30'
+
+          V29='MARKET-SHORT-CAPITAL-EVIDENCE-RECONCILIATION-V2.2.10.29'
+
+          A30='source-integrity-v221030'
+
+          A29='capital-evidence-reconciliation-v221029'
+
+          CAP=Decimal('5000000')
+
+          MAX_SHORT=10000
+
+          EXCHANGES={
+              'NASDAQ',
+              'NYSE',
+              'NYSE AMERICAN'
+          }
+
+          KINDS={
+              'SPLIT':r'\b(?:reverse[\s-]+(?:stock[\s-]+)?split|stock split|share consolidation)\b',
+
+              'ISSUANCE':r'\b(?:issu(?:ed|ance|ances|able)\b[^.;]{0,70}\b(?:shares?|common stock)|registered direct offering|at-the-market offering|conversion of (?:notes?|preferred stock)|exercise of warrants)\b',
+
+              'ADS':r'\b(?:American depositary (?:shares?|receipts?)|ADS ratio|ADR ratio|ADSs?|ADRs?)\b',
+
+              'CLASS':r'\b(?:class [a-z] (?:common|ordinary) shares?|class [a-z] common stock|multiple classes of (?:stock|shares)|dual-class)\b'
+          }
+
+          CONDITIONAL=r'\b(?:may|might|would|could|will|if|proposed|subject to|authorized|not|expected|intends? to|up to|potential|eligible)\b'
+
+          EXECUTION=r'\b(?:effected|completed|implemented|became effective|issued and sold|were issued|has taken effect|closed the offering)\b'
+
+          def require(ok,msg):
+
+              if not ok:
+
+                  raise RuntimeError(msg)
+
+          def sha(raw):
+
+              return hashlib.sha256(
+                  raw
+              ).hexdigest()
+
+          def key(d):
+
+              return (
+                  d['symbol'],
+                  d['accession']
+              )
+
+          def norm(s):
+
+              return ' '.join(
+                  str(s).split()
+              ).casefold()
+
+          def number(v):
+
+              try:
+
+                  n=Decimal(str(v))
+
+                  return n if n.is_finite() and n>0 else None
+
+              except (
+                  InvalidOperation,
+                  ValueError,
+                  TypeError
+              ):
+
+                  return None
+
+          def iso(s):
+
+              try:
+
+                  return date.fromisoformat(str(s))
+
+              except (
+                  ValueError,
+                  TypeError
+              ):
+
+                  return None
+
+          def fetch_artifact(
+              rid,
+              name,
+              destination
+          ):
+
+              require(
+                  re.fullmatch(r'[0-9]+',rid) is not None,
+                  'Invalid run ID'
+              )
+
+              repo=os.environ[
+                  'GITHUB_REPOSITORY'
+              ]
+
+              meta=json.loads(
+                  subprocess.check_output(
+                      [
+                          'gh',
+                          'run',
+                          'view',
+                          rid,
+                          '--repo',
+                          repo,
+                          '--json',
+                          'conclusion,headBranch'
+                      ],
+                      text=True
+                  )
+              )
+
+              require(
+                  meta['conclusion']=='success'
+                  and meta['headBranch']=='main',
+                  'Source must be successful on main'
+              )
+
+              subprocess.run(
+                  [
+                      'gh',
+                      'run',
+                      'download',
+                      rid,
+                      '--repo',
+                      repo,
+                      '--name',
+                      name,
+                      '--dir',
+                      destination
+                  ],
+                  check=True
+              )
+
+              paths=list(
+                  Path(destination).rglob(
+                      name+'.json'
+                  )
+              )
+
+              require(
+                  len(paths)==1,
+                  'Missing/ambiguous source JSON'
+              )
+
+              raw=paths[0].read_bytes()
+
+              return json.loads(raw),raw
+
+          def verify(a,araw,b):
+
+              s=a['summary']
+
+              t=b['summary']
+
+              require(
+                  s['version']==V29
+                  and t['version']==V30,
+                  'Unexpected source versions'
+              )
+
+              require(
+                  t['v29_artifact_sha256']==sha(araw),
+                  'V29 hash mismatch'
+              )
+
+              require(
+                  s['v28_artifact_sha256']
+                      ==t['v28_artifact_sha256']
+                  and s['frozen_market_sha256']
+                      ==t['frozen_market_sha256'],
+                  'Frozen checkpoint mismatch'
+              )
+
+              for x in (s,t):
+
+                  require(
+                      x['historical_only'] is True
+
+                      and x['quotes_refreshed'] is False
+
+                      and x['ibkr_refreshed'] is False
+
+                      and x['scanner_memory_modified'] is False
+
+                      and x['final_verified_matches']==0
+
+                      and x['market_cap_independently_verified'] is False
+
+                      and x['max_short_inclusive']==MAX_SHORT
+
+                      and x['market_cap_limit_usd']==int(CAP)
+
+                      and x['market_cap_limit_exclusive'] is True,
+
+                      'Unexpected safety flags or filters'
+                  )
+
+              rows={
+                  r['symbol']:r
+                  for r in a['rows']
+              }
+
+              require(
+                  len(rows)==len(a['rows'])
+                  ==s['source_provider_candidates']
+                  ==t['source_provider_candidates'],
+                  'Candidate count mismatch'
+              )
+
+              require(
+                  dict(
+                      Counter(
+                          r['review_tier']
+                          for r in rows.values()
+                      )
+                  )==s['review_tiers'],
+                  'Original tier counts mismatch'
+              )
+
+              docs={
+                  key(d):d
+                  for d in a['v29_documents']
+              }
+
+              require(
+
+                  len(docs)==len(a['v29_documents'])
+
+                  ==s['v29_documents_attempted_total']
+
+                  ==t['source_v29_documents'],
+
+                  'V29 ledger mismatch'
+              )
+
+              require(
+
+                  a['remaining_plan']==b['remaining_v29_plan']
+
+                  and len(a['remaining_plan'])
+
+                      ==s['remaining_unattempted_documents']
+
+                      ==t['source_remaining_unattempted'],
+
+                  'Remaining plan mismatch'
+              )
+
+              remain={
+                  key(d)
+                  for d in a['remaining_plan']
+              }
+
+              require(
+
+                  len(remain)==len(a['remaining_plan'])
+
+                  and not remain.intersection(docs),
+
+                  'Duplicate plan or previously attempted documents'
+              )
+
+              by_d={
+                  key(d):d
+                  for d in b['document_diagnostics']
+              }
+
+              require(
+
+                  len(by_d)==len(b['document_diagnostics'])
+
+                      ==t['changed_documents']
+
+                  and set(by_d)=={
+
+                      k for k,d in docs.items()
+
+                      if d['status']=='HASH_CHANGED_CONTEXT_REVIEW'
+                  },
+
+                  'Changed document coverage mismatch'
+              )
+
+              support=set()
+
+              for k,d in by_d.items():
+
+                  original=docs[k]
+
+                  r=rows[k[0]]
+
+                  require(
+
+                      d['v29_sha256']==original['sha256']
+
+                      and d['old_sha256']==original['old_sha256']
+
+                      and d['v29_fact_candidates']
+                          ==original['inline_count_candidates']
+
+                      and d['saved_share_count']==r['sec_dated_shares']
+
+                      and d['saved_count_date']==r['count_date']
+
+                      and d['quarantined'] is True
+
+                      and d['execution_verified'] is False
+
+                      and d['independent_cap_verified'] is False,
+
+                      'V30 evidence identity mismatch'
+                  )
+
+                  facts={
+
+                      (f['as_of'],f['shares'])
+
+                      for f in original['inline_count_candidates']
+                  }
+
+                  expected=(
+                      r['count_date'],
+                      r['sec_dated_shares']
+                  )
+
+                  match=expected in facts
+
+                  conflict=any(
+
+                      dt==expected[0]
+
+                      and n!=expected[1]
+
+                      for dt,n in facts
+                  )
+
+                  require(
+
+                      d['same_date_count_support']==match
+
+                      and d['same_date_count_conflict']==conflict,
+
+                      'Share count evidence mismatch'
+                  )
+
+                  if match and not conflict:
+
+                      support.add(k[0])
+
+              require(
+
+                  sorted(support)
+
+                  ==sorted(t['same_date_count_support_symbols']),
+
+                  'V30 support list mismatch'
+              )
+
+              for r in rows.values():
+
+                  require(
+
+                      re.fullmatch(
+                          r'[A-Z0-9]{1,15}',
+                          r['symbol']
+                      ) is not None
+
+                      and r['exchange'] in EXCHANGES
+
+                      and type(r['short_available']) is int
+
+                      and 0<=r['short_available']<=MAX_SHORT
+
+                      and r['verified'] is False,
+
+                      'Invalid historical candidate'
+                  )
+
+                  for gate in (
+
+                      'current_market_refreshed',
+
+                      'event_history_independently_verified',
+
+                      'independent_cap_verification'
+
+                  ):
+
+                      require(
+
+                          r['verification_gates'].get(gate) is False,
+
+                          'Unexpected final verification gate'
+                      )
+
+              return rows,docs,by_d,support
+
+          def cue(kind,excerpt):
+
+              if not excerpt:
+
+                  return 'KEYWORD_ONLY_REVIEW'
+
+              if kind in (
+                  'CLASS',
+                  'ADS'
+              ):
+
+                  return 'SHARE_BASIS_REFERENCE_REVIEW'
+
+              clauses=re.split(
+                  r'(?<=[.!?;])\s+',
+                  excerpt
+              )
+
+              hits=[
+
+                  part for part in clauses
+
+                  if re.search(
+                      KINDS.get(kind,r'(?!)'),
+                      part,
+                      re.I
+                  )
+              ]
+
+              if not hits:
+
+                  return 'KEYWORD_ONLY_REVIEW'
+
+              cond=any(
+
+                  re.search(
+                      CONDITIONAL,
+                      h,
+                      re.I
+                  )
+
+                  for h in hits
+              )
+
+              exec_cue=any(
+
+                  re.search(
+                      EXECUTION,
+                      h,
+                      re.I
+                  )
+
+                  for h in hits
+              )
+
+              if cond and exec_cue:
+
+                  return 'MIXED_EXECUTION_CONDITIONAL_CUE_REVIEW'
+
+              if cond:
+
+                  return 'PROPOSED_OR_AUTHORIZED_LANGUAGE_REVIEW'
+
+              if exec_cue:
+
+                  return 'EXECUTION_LANGUAGE_UNVERIFIED_REVIEW'
+
+              return 'EVENT_LANGUAGE_UNRESOLVED_REVIEW'
+
+          def event_rows(row,docs,diags):
+
+              out={}
+
+              def add(
+                  e,
+                  accession,
+                  source,
+                  hash_value,
+                  url
+              ):
+
+                  kind=e.get('kind')
+
+                  if kind not in KINDS:
+
+                      return
+
+                  excerpt=e.get(
+                      'excerpt',
+                      ''
+                  )
+
+                  k=(
+
+                      accession,
+
+                      kind,
+
+                      norm(excerpt),
+
+                      hash_value
+                  )
+
+                  if k in out:
+
+                      return
+
+                  out[k]=dict(
+
+                      symbol=row['symbol'],
+
+                      accession=accession,
+
+                      url=url,
+
+                      source=source,
+
+                      sha256=hash_value,
+
+                      kind=kind,
+
+                      original_context_label=e.get('context_label'),
+
+                      cue=cue(
+                          kind,
+                          excerpt
+                      ),
+
+                      date_candidate=e.get('date_candidate'),
+
+                      date_relation=e.get('date_relation'),
+
+                      date_candidates=e.get(
+                          'date_candidates',
+                          []
+                      ),
+
+                      ratio_candidates=e.get(
+                          'ratio_candidates',
+                          []
+                      ),
+
+                      ads_ratio_candidates=e.get(
+                          'ads_ratio_candidates',
+                          []
+                      ),
+
+                      excerpt=excerpt,
+
+                      execution_verified=False,
+
+                      applied_to_share_count=False
+                  )
+
+              for e in row['saved_context']:
+
+                  add(
+
+                      e,
+
+                      e.get('accession'),
+
+                      e.get('source','SAVED_CONTEXT'),
+
+                      e.get('sha256'),
+
+                      e.get('url')
+                  )
+
+              for d in (
+
+                  row['targeted_documents']
+
+                  +row['v29_documents']
+              ):
+
+                  source='V29_OR_V28_'+d['status']
+
+                  x=diags.get(key(d))
+
+                  if x and x.get('raw_matches_v29') is True:
+
+                      source='V30_REPEAT_RAW_STABLE_QUARANTINED'
+
+                  for e in d.get('contexts',[]):
+
+                      add(
+
+                          e,
+
+                          d['accession'],
+
+                          source,
+
+                          d.get('sha256'),
+
+                          d['url']
+                      )
+
+              return list(out.values())
+
+          def build(a,araw,b,braw,rid):
+
+              rows,docs,diags,support=verify(
+                  a,
+                  araw,
+                  b
+              )
+
+              merged=[]
+
+              events=[]
+
+              shortlist=[]
+
+              for r in rows.values():
+
+                  symbol=r['symbol']
+
+                  g=r['verification_gates']
+
+                  p=number(
+                      r['provider_cap_usd']
+                  )
+
+                  q=number(
+                      r['sec_comparable_cap_usd']
+                  )
+
+                  both=bool(
+
+                      p is not None
+
+                      and q is not None
+
+                      and p<CAP
+
+                      and q<CAP
+                  )
+
+                  age=r['count_age_days']
+
+                  refs=[
+
+                      d for d in diags.values()
+
+                      if d['symbol']==symbol
+                  ]
+
+                  conflict=any(
+
+                      d['same_date_count_conflict']
+
+                      or d.get('v30_same_date_count_conflict') is True
+
+                      for d in refs
+                  )
+
+                  repeat_support=any(
+
+                      d.get('raw_matches_v29') is True
+
+                      and d.get('text_matches_v29') is True
+
+                      and d.get('facts_equal_v29') is True
+
+                      and d.get('v30_same_date_count_support') is True
+
+                      and not d.get('v30_same_date_count_conflict')
+
+                      for d in refs
+                  )
+
+                  ev=event_rows(
+                      r,
+                      docs,
+                      diags
+                  )
+
+                  events.extend(ev)
+
+                  counts=Counter(
+                      x['cue']
+                      for x in ev
+                  )
+
+                  dated_post=sum(
+
+                      e['kind'] in (
+                          'SPLIT',
+                          'ISSUANCE'
+                      )
+
+                      and e['date_relation'] in (
+
+                          'AFTER_COUNT_BEFORE_QUOTE',
+
+                          'ON_QUOTE_DAY_OR_LATER'
+                      )
+
+                      for e in ev
+                  )
+
+                  if (
+
+                      conflict
+
+                      or r['review_tier']=='THRESHOLD_CONFLICT_REVIEW'
+                  ):
+
+                      status='CAP_OR_COUNT_CONFLICT_HOLD'
+
+                  elif (
+
+                      r['review_tier']=='CLOSE_NUMERICAL_AGREEMENT_REVIEW'
+
+                      and both
+
+                      and symbol in support
+
+                      and type(age) is int
+
+                      and 0<=age<=90
+
+                      and all(
+
+                          g.get(k) is True
+
+                          for k in (
+
+                              'identity_and_quote_at_source',
+
+                              'short_limit_met',
+
+                              'both_dated_estimates_below_limit',
+
+                              'count_current_at_source',
+
+                              'share_basis_comparable',
+
+                              'source_crosscheck_present'
+                          )
+                      )
+                  ):
+
+                      status='HISTORICAL_PRIORITY_REVIEW'
+
+                  elif both:
+
+                      status='HISTORICAL_CAP_DISCREPANCY_REVIEW'
+
+                  else:
+
+                      status='INSUFFICIENT_EVIDENCE_REVIEW'
+
+                  record=dict(
+
+                      symbol=symbol,
+
+                      exchange=r['exchange'],
+
+                      short_available=r['short_available'],
+
+                      ctb_pct=r['ctb_pct'],
+
+                      quote_date=r['quote_date'],
+
+                      price_usd=r['price_usd'],
+
+                      provider_cap_usd=r['provider_cap_usd'],
+
+                      sec_comparable_cap_usd=r['sec_comparable_cap_usd'],
+
+                      sec_dated_shares=r['sec_dated_shares'],
+
+                      count_date=r['count_date'],
+
+                      count_age_days=age,
+
+                      share_gap_pct=r['share_gap_pct'],
+
+                      cap_gap_pct=r['cap_gap_pct'],
+
+                      original_tier=r['review_tier'],
+
+                      review_status=status,
+
+                      same_date_count_support=(
+                          symbol in support
+                      ),
+
+                      v30_repeat_count_support=repeat_support,
+
+                      same_date_count_conflict=conflict,
+
+                      event_cue_counts=dict(counts),
+
+                      post_count_or_later_date_cues=dated_post,
+
+                      pending_since_count=r['pending_since_count'],
+
+                      alerts=r['alerts'],
+
+                      blockers=r['blockers'],
+
+                      fresh_market_required=True,
+
+                      event_history_verified=False,
+
+                      independent_cap_verified=False,
+
+                      historical_only=True,
+
+                      verified=False
+                  )
+
+                  merged.append(record)
+
+                  if status=='HISTORICAL_PRIORITY_REVIEW':
+
+                      shortlist.append(record)
+
+              rank={
+
+                  'HISTORICAL_PRIORITY_REVIEW':0,
+
+                  'HISTORICAL_CAP_DISCREPANCY_REVIEW':1,
+
+                  'CAP_OR_COUNT_CONFLICT_HOLD':2,
+
+                  'INSUFFICIENT_EVIDENCE_REVIEW':3
+              }
+
+              merged.sort(
+                  key=lambda r:(
+
+                      rank[r['review_status']],
+
+                      r['short_available'],
+
+                      r['symbol']
+                  )
+              )
+
+              shortlist.sort(
+                  key=lambda r:(
+
+                      r['short_available'],
+
+                      r['symbol']
+                  )
+              )
+
+              s=a['summary']
+
+              t=b['summary']
+
+              summary=dict(
+
+                  version=VERSION,
+
+                  completed_utc=datetime.now(
+                      timezone.utc
+                  ).isoformat(),
+
+                  source_v30_run_id=rid,
+
+                  source_v29_run_id=t['source_v29_run_id'],
+
+                  v29_artifact_sha256=sha(araw),
+
+                  v30_artifact_sha256=sha(braw),
+
+                  frozen_market_sha256=s['frozen_market_sha256'],
+
+                  ibkr_snapshot=s['ibkr_snapshot'],
+
+                  last_opened_session=s['last_opened_session'],
+
+                  historical_only=True,
+
+                  quotes_refreshed=False,
+
+                  ibkr_refreshed=False,
+
+                  scanner_memory_modified=False,
+
+                  max_short_inclusive=MAX_SHORT,
+
+                  market_cap_limit_usd=int(CAP),
+
+                  market_cap_limit_exclusive=True,
+
+                  source_provider_candidates=len(merged),
+
+                  review_status_counts=dict(
+                      Counter(
+                          x['review_status']
+                          for x in merged
+                      )
+                  ),
+
+                  historical_priority_candidates=len(shortlist),
+
+                  priority_symbols=[
+                      r['symbol']
+                      for r in shortlist
+                  ],
+
+                  same_date_count_supported_symbols=sorted(support),
+
+                  priority_repeat_count_support=sum(
+                      r['v30_repeat_count_support']
+                      for r in shortlist
+                  ),
+
+                  event_evidence_rows=len(events),
+
+                  event_cue_counts=dict(
+                      Counter(
+                          e['cue']
+                          for e in events
+                      )
+                  ),
+
+                  remaining_v29_documents=len(
+                      a['remaining_plan']
+                  ),
+
+                  fresh_market_required=True,
+
+                  complete_market_scan=False,
+
+                  complete_event_history_verified=False,
+
+                  market_cap_independently_verified=False,
+
+                  final_verified_matches=0
+              )
+
+              return dict(
+
+                  summary=summary,
+
+                  rows=merged,
+
+                  historical_priority_review=shortlist,
+
+                  event_evidence=events,
+
+                  remaining_v29_plan=a['remaining_plan']
+              )
+
+          def csv_write(path,fields,rows):
+
+              def cell(v):
+
+                  if v is None:
+
+                      return ''
+
+                  if isinstance(v,(list,dict)):
+
+                      v=json.dumps(
+
+                          v,
+
+                          ensure_ascii=False,
+
+                          separators=(',',':')
+                      )
+
+                  if isinstance(v,str) and v[:1] in (
+
+                      '=',
+
+                      '+',
+
+                      '-',
+
+                      '@',
+
+                      '\t',
+
+                      '\r'
+                  ):
+
+                      return "'"+v
+
+                  return v
+
+              with path.open(
+
+                  'w',
+
+                  encoding='utf-8-sig',
+
+                  newline=''
+
+              ) as f:
+
+                  w=csv.DictWriter(
+                      f,
+                      fieldnames=fields
+                  )
+
+                  w.writeheader()
+
+                  for r in rows:
+
+                      w.writerow({
+
+                          k:cell(r.get(k))
+
+                          for k in fields
+                      })
+
+          def write_report(report,out):
+
+              out.mkdir(
+
+                  parents=True,
+
+                  exist_ok=True
+              )
+
+              for name,obj in (
+
+                  (ARTIFACT+'.json',report),
+
+                  ('summary.json',report['summary'])
+
+              ):
+
+                  (out/name).write_text(
+
+                      json.dumps(
+
+                          obj,
+
+                          indent=2,
+
+                          allow_nan=False
+                      ),
+
+                      encoding='utf-8'
+                  )
+
+              fields=[
+
+                  'symbol',
+
+                  'exchange',
+
+                  'short_available',
+
+                  'ctb_pct',
+
+                  'quote_date',
+
+                  'price_usd',
+
+                  'provider_cap_usd',
+
+                  'sec_comparable_cap_usd',
+
+                  'sec_dated_shares',
+
+                  'count_date',
+
+                  'count_age_days',
+
+                  'share_gap_pct',
+
+                  'cap_gap_pct',
+
+                  'original_tier',
+
+                  'review_status',
+
+                  'same_date_count_support',
+
+                  'v30_repeat_count_support',
+
+                  'same_date_count_conflict',
+
+                  'event_cue_counts',
+
+                  'post_count_or_later_date_cues',
+
+                  'pending_since_count',
+
+                  'alerts',
+
+                  'blockers',
+
+                  'fresh_market_required',
+
+                  'historical_only',
+
+                  'verified'
+              ]
+
+              csv_write(
+
+                  out/'all-candidates-review.csv',
+
+                  fields,
+
+                  report['rows']
+              )
+
+              csv_write(
+
+                  out/'historical-priority-review.csv',
+
+                  fields,
+
+                  report['historical_priority_review']
+              )
+
+              csv_write(
+
+                  out/'refresh-queue.csv',
+
+                  fields,
+
+                  report['rows']
+              )
+
+              csv_write(
+
+                  out/'verified-matches.csv',
+
+                  fields,
+
+                  []
+              )
+
+              csv_write(
+
+                  out/'event-evidence-review.csv',
+
+                  [
+
+                      'symbol',
+
+                      'accession',
+
+                      'url',
+
+                      'source',
+
+                      'sha256',
+
+                      'kind',
+
+                      'original_context_label',
+
+                      'cue',
+
+                      'date_candidate',
+
+                      'date_relation',
+
+                      'date_candidates',
+
+                      'ratio_candidates',
+
+                      'ads_ratio_candidates',
+
+                      'excerpt',
+
+                      'execution_verified',
+
+                      'applied_to_share_count'
+                  ],
+
+                  report['event_evidence']
+              )
+
+              csv_write(
+
+                  out/'remaining-v29-plan.csv',
+
+                  [
+
+                      'symbol',
+
+                      'form',
+
+                      'filed',
+
+                      'accession',
+
+                      'reason',
+
+                      'priority',
+
+                      'url'
+                  ],
+
+                  report['remaining_v29_plan']
+              )
+
+              if os.environ.get('GITHUB_STEP_SUMMARY'):
+
+                  with open(
+
+                      os.environ['GITHUB_STEP_SUMMARY'],
+
+                      'a',
+
+                      encoding='utf-8'
+
+                  ) as f:
+
+                      s=report['summary']
+
+                      f.write(
+                          '## V31 Unified historical capital evidence\n\n'
+                      )
+
+                      for k in (
+
+                          'source_provider_candidates',
+
+                          'historical_priority_candidates',
+
+                          'priority_repeat_count_support',
+
+                          'review_status_counts',
+
+                          'event_evidence_rows',
+
+                          'remaining_v29_documents',
+
+                          'final_verified_matches'
+                      ):
+
+                          f.write(
+                              f'- {k}: {s[k]}\n'
+                          )
+
+                      f.write(
+
+                          '\nHistorical review only; fresh prices, availability and independently verified events are required.\n'
+                      )
+
+          def tests():
+
+              assert cue(
+
+                  'SPLIT',
+
+                  'Company may implement a reverse stock split.'
+
+              )=='PROPOSED_OR_AUTHORIZED_LANGUAGE_REVIEW'
+
+              assert cue(
+
+                  'SPLIT',
+
+                  'Company effected a reverse stock split.'
+
+              )=='EXECUTION_LANGUAGE_UNVERIFIED_REVIEW'
+
+              assert cue(
+
+                  'SPLIT',
+
+                  'Company may implement a reverse stock split that was effected.'
+
+              )=='MIXED_EXECUTION_CONDITIONAL_CUE_REVIEW'
+
+              assert cue(
+
+                  'ISSUANCE',
+
+                  'Company issued and sold shares.'
+
+              )=='EXECUTION_LANGUAGE_UNVERIFIED_REVIEW'
+
+              assert cue(
+
+                  'ISSUANCE',
+
+                  'Company authorized issuance of shares.'
+
+              )=='PROPOSED_OR_AUTHORIZED_LANGUAGE_REVIEW'
+
+              assert number('NaN') is None
+
+              assert number(0) is None
+
+              assert number(5000000)==CAP
+
+              print(
+
+                  'V31 CAPITAL EVIDENCE TRIAGE SELF TESTS PASSED',
+
+                  flush=True
+              )
+
+          def main():
+
+              tests()
+
+              rid=os.environ['RUN_ID'].strip()
+
+              b,braw=fetch_artifact(
+
+                  rid,
+
+                  A30,
+
+                  'v31-v30-input'
+              )
+
+              require(
+
+                  b['summary']['version']==V30,
+
+                  'Wrong V30 source'
+              )
+
+              a,araw=fetch_artifact(
+
+                  str(
+                      b['summary']['source_v29_run_id']
+                  ),
+
+                  A29,
+
+                  'v31-v29-input'
+              )
+
+              report=build(
+
+                  a,
+
+                  araw,
+
+                  b,
+
+                  braw,
+
+                  rid
+              )
+
+              write_report(
+
+                  report,
+
+                  Path('unified-capital-report')
+              )
+
+              print(
+
+                  json.dumps(
+
+                      report['summary'],
+
+                      indent=2,
+
+                      allow_nan=False
+                  ),
+
+                  flush=True
+              )
+
+              print(
+
+                  'V31 UNIFIED CAPITAL EVIDENCE REPORT COMPLETE',
+
+                  flush=True
+              )
+
+          if __name__=='__main__':
+
+              main()
+
+          PY
+
+      - name: Save V31 unified capital evidence report
+        uses: actions/upload-artifact@v6
+        with:
+          name: unified-capital-evidence-v221031
+          path: unified-capital-report/
+          if-no-files-found: error
