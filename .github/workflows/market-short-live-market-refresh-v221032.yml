@@ -1,0 +1,1749 @@
+name: Abu Hisham V2.2.10.32 Live Market Refresh Intelligence
+
+on:
+  workflow_dispatch:
+    inputs:
+      v31_run_id:
+        description: "Successful V31 historical evidence run ID"
+        type: string
+        required: true
+        default: "51882993078"
+
+      maximum_symbols:
+        description: "Maximum current queue symbols to request in this pilot"
+        type: choice
+        options:
+          - "9"
+          - "30"
+          - "60"
+          - "120"
+          - "300"
+          - "500"
+        default: "30"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-live-market-refresh-v221032
+  cancel-in-progress: false
+
+jobs:
+  live-market-refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ inputs.v31_run_id }}
+      MAX_SYMBOLS: ${{ inputs.maximum_symbols }}
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install market dependencies
+        run: python -m pip install yfinance==1.9.0 pandas-market-calendars lxml==6.1.1 PyYAML==6.0.3
+
+      - name: Refresh borrowing file and current market review queue
+        run: |
+          python3 - <<'PY'
+          import csv
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          import types
+
+          from collections import Counter, defaultdict
+
+          from datetime import datetime, timedelta, timezone
+
+          from pathlib import Path
+
+          import yaml
+
+          VERSION='MARKET-SHORT-LIVE-MARKET-REFRESH-V2.2.10.32'
+
+          ARTIFACT='live-market-refresh-v221032'
+
+          V31_VERSION='MARKET-SHORT-UNIFIED-CAPITAL-EVIDENCE-V2.2.10.31'
+
+          V31_ARTIFACT='unified-capital-evidence-v221031'
+
+          BASE=Path(
+              '.github/workflows/market-short-unified-scanner-v221020.yml'
+          )
+
+          LIMIT=5000000
+
+          MAX_SHORT=10000
+
+          PENDING='PENDING_MARKET_SCAN'
+
+          CANDIDATE='LATEST_AVAILABLE_PROVIDER_MATCH_REVIEW'
+
+          CTB_MISSING='LATEST_AVAILABLE_PROVIDER_MATCH_CTB_MISSING_REVIEW'
+
+          def require(ok,msg):
+
+              if not ok:
+
+                  raise RuntimeError(msg)
+
+          def load_core(path):
+
+              raw=path.read_bytes()
+
+              wf=yaml.safe_load(raw)
+
+              script=next(
+
+                  s['run']
+
+                  for s in wf['jobs']['unified-scanner']['steps']
+
+                  if s.get('name')
+                      =='Refresh IBKR, screen market and review SEC'
+              )
+
+              require(
+
+                  script.startswith("python3 - <<'PY'\n")
+
+                  and script.rstrip().endswith('\nPY'),
+
+                  'Invalid V20 source format'
+              )
+
+              m=types.ModuleType(
+                  'v20_reused'
+              )
+
+              exec(
+
+                  compile(
+
+                      script.split('\n',1)[1]
+                          .rstrip()
+                          .rsplit('\nPY',1)[0],
+
+                      str(path),
+
+                      'exec'
+                  ),
+
+                  m.__dict__
+              )
+
+              require(
+
+                  m.VERSION
+
+                      =='MARKET-SHORT-UNIFIED-SCANNER-V2.2.10.20'
+
+                  and m.LIMIT==LIMIT
+
+                  and m.MAX_SHORT==MAX_SHORT,
+
+                  'Unexpected source engine'
+              )
+
+              return (
+                  m,
+                  hashlib.sha256(raw).hexdigest()
+              )
+
+          def load_prior(rid):
+
+              require(
+
+                  re.fullmatch(r'[0-9]+',rid) is not None,
+
+                  'Invalid V31 run ID'
+              )
+
+              repo=os.environ[
+                  'GITHUB_REPOSITORY'
+              ]
+
+              meta=json.loads(
+
+                  subprocess.check_output(
+
+                      [
+
+                          'gh',
+
+                          'run',
+
+                          'view',
+
+                          rid,
+
+                          '--repo',
+
+                          repo,
+
+                          '--json',
+
+                          'conclusion,headBranch'
+                      ],
+
+                      text=True
+                  )
+              )
+
+              require(
+
+                  meta['conclusion']=='success'
+
+                  and meta['headBranch']=='main',
+
+                  'Expected successful V31 on main'
+              )
+
+              subprocess.run(
+
+                  [
+
+                      'gh',
+
+                      'run',
+
+                      'download',
+
+                      rid,
+
+                      '--repo',
+
+                      repo,
+
+                      '--name',
+
+                      V31_ARTIFACT,
+
+                      '--dir',
+
+                      'v32-input'
+                  ],
+
+                  check=True
+              )
+
+              paths=list(
+
+                  Path('v32-input').rglob(
+
+                      V31_ARTIFACT+'.json'
+                  )
+              )
+
+              require(
+
+                  len(paths)==1,
+
+                  'Missing/ambiguous V31 JSON'
+              )
+
+              raw=paths[0].read_bytes()
+
+              return json.loads(raw),raw
+
+          def validate_prior(prior):
+
+              s=prior['summary']
+
+              require(
+
+                  s['version']==V31_VERSION
+
+                  and s['historical_only'] is True
+
+                  and s['final_verified_matches']==0
+
+                  and s['quotes_refreshed'] is False
+
+                  and s['ibkr_refreshed'] is False
+
+                  and s['scanner_memory_modified'] is False
+
+                  and s['max_short_inclusive']==MAX_SHORT
+
+                  and s['market_cap_limit_usd']==LIMIT
+
+                  and s['market_cap_limit_exclusive'] is True,
+
+                  'Invalid historical checkpoint'
+              )
+
+              rows={
+
+                  r['symbol']:r
+
+                  for r in prior['rows']
+              }
+
+              priority=[
+
+                  r['symbol']
+
+                  for r in prior['historical_priority_review']
+              ]
+
+              require(
+
+                  len(rows)==len(prior['rows'])
+
+                      ==s['source_provider_candidates']
+
+                  and len(priority)==len(set(priority))
+
+                      ==s['historical_priority_candidates']
+
+                  and priority==s['priority_symbols']
+
+                  and all(p in rows for p in priority),
+
+                  'Historical queue mismatch'
+              )
+
+              for r in rows.values():
+
+                  require(
+
+                      r['verified'] is False
+
+                      and r['historical_only'] is True
+
+                      and re.fullmatch(
+                          r'[A-Z0-9]{1,15}',
+                          r['symbol']
+                      )
+
+                      and r['exchange'] in (
+
+                          'NASDAQ',
+
+                          'NYSE',
+
+                          'NYSE AMERICAN'
+                      )
+
+                      and type(r['short_available']) is int
+
+                      and 0<=r['short_available']<=MAX_SHORT,
+
+                      'Invalid historical row'
+                  )
+
+              return rows,priority
+
+          def date_ok(d,today,last):
+
+              return last<=d<=today
+
+          def make_calendars(core,pmc,acquired):
+
+              today=acquired.astimezone(
+                  core.NY
+              ).date()
+
+              calendars={}
+
+              for name in (
+                  'NASDAQ',
+                  'NYSE'
+              ):
+
+                  schedule=pmc.get_calendar(
+                      name
+                  ).schedule(
+
+                      start_date=today-timedelta(days=14),
+
+                      end_date=today+timedelta(days=1)
+                  )
+
+                  calendars[name]=[
+
+                      (
+
+                          x['market_open'].to_pydatetime(),
+
+                          x['market_close'].to_pydatetime()
+                      )
+
+                      for _,x in schedule.iterrows()
+                  ]
+
+                  require(
+
+                      calendars[name],
+
+                      'Missing market calendar'
+                  )
+
+              last=max(
+
+                  o.astimezone(core.NY).date()
+
+                  for o,c in calendars['NYSE']
+
+                  if o<=acquired
+              )
+
+              return today,last,calendars
+
+          def acquire_sources(core,today,last):
+
+              links=core.Links()
+
+              links.feed(
+
+                  core.fetch_public(
+
+                      core.INDEX,
+
+                      3_000_000
+                  ).decode('utf-8')
+              )
+
+              require(
+
+                  len(links.urls)==1,
+
+                  'Official IBKR USA link unavailable'
+              )
+
+              url=next(iter(links.urls))
+
+              raw=core.fetch_public(
+
+                  url,
+
+                  10_000_000
+              )
+
+              snap,usd,total=core.ibkr(raw)
+
+              received=core.now()
+
+              aliases=defaultdict(list)
+
+              dirs=[]
+
+              for filename,is_nasdaq in (
+
+                  ('nasdaqlisted.txt',True),
+
+                  ('otherlisted.txt',False)
+              ):
+
+                  b=core.fetch_public(
+
+                      core.DIR+filename,
+
+                      8_000_000
+                  )
+
+                  created,items=core.directory(
+
+                      b,
+
+                      is_nasdaq
+                  )
+
+                  dirs.append(
+
+                      dict(
+
+                          url=core.DIR+filename,
+
+                          sha256=core.sha(b),
+
+                          created=created.isoformat(),
+
+                          rows=len(items),
+
+                          date_ok=date_ok(
+
+                              created.date(),
+
+                              today,
+
+                              last
+                          )
+                      )
+                  )
+
+                  for d in items:
+
+                      for alias in d['aliases']:
+
+                          aliases[alias].append(d)
+
+              require(
+
+                  core.now().astimezone(core.NY).date()
+                      ==today,
+
+                  'Date boundary crossed during source acquisition'
+              )
+
+              meta=dict(
+
+                  ibkr_url=url,
+
+                  ibkr_snapshot=snap,
+
+                  ibkr_sha256=core.sha(raw),
+
+                  ibkr_retrieved_utc=received.isoformat(),
+
+                  ibkr_snapshot_date_ok=date_ok(
+
+                      core.stamp(snap).date(),
+
+                      today,
+
+                      last
+                  ),
+
+                  ibkr_timezone_verified=False,
+
+                  listing_directory_date_ok=all(
+
+                      d['date_ok']
+
+                      for d in dirs
+                  ),
+
+                  directory_sources=dirs,
+
+                  ibkr_total_rows=total,
+
+                  usd_rows=len(usd)
+              )
+
+              return usd,aliases,meta
+
+          def identify(core,usd,aliases):
+
+              groups=[
+
+                  core.group(usd,k)
+
+                  for k in (
+
+                      'symbol',
+
+                      'figi',
+
+                      'conid'
+                  )
+              ]
+
+              tickers,figis,conids=groups
+
+              low=[]
+
+              unknown=[]
+
+              for row in usd:
+
+                  n=row['available']
+
+                  if n is None:
+
+                      unknown.append(row)
+
+                      continue
+
+                  if type(n) is int and 0<=n<=MAX_SHORT:
+
+                      a=dict(row)
+
+                      a['status']=core.identity(
+
+                          a,
+
+                          aliases,
+
+                          tickers,
+
+                          figis,
+
+                          conids
+                      )
+
+                      low.append(a)
+
+              queue=[
+
+                  a for a in low
+
+                  if a['status']==PENDING
+              ]
+
+              require(
+
+                  len({a['symbol'] for a in queue})
+
+                      ==len(queue),
+
+                  'Ambiguous current queue'
+              )
+
+              return queue,low,unknown,groups
+
+          def ordered_queue(
+              queue,
+              prior,
+              priority,
+              budget
+          ):
+
+              by={
+
+                  a['symbol']:a
+
+                  for a in queue
+              }
+
+              def old_exact(a):
+
+                  return (
+
+                      a['symbol'] in prior
+
+                      and a['exchange']
+
+                          ==prior[a['symbol']]['exchange']
+                  )
+
+              first=[
+
+                  by[s]
+
+                  for s in priority
+
+                  if s in by and old_exact(by[s])
+              ]
+
+              used={
+
+                  a['symbol']
+
+                  for a in first
+              }
+
+              discovery=sorted(
+
+                  [
+
+                      a for a in queue
+
+                      if not old_exact(a)
+                  ],
+
+                  key=lambda a:(
+
+                      a['available'],
+
+                      a['symbol']
+                  )
+              )
+
+              # Reserve part of the pilot for new candidates.
+
+              extra=discovery[
+
+                  :max(
+
+                      0,
+
+                      min(
+
+                          budget-len(first),
+
+                          budget//3
+                      )
+                  )
+              ]
+
+              used.update(
+
+                  a['symbol']
+
+                  for a in extra
+              )
+
+              rest=sorted(
+
+                  [
+
+                      a for a in queue
+
+                      if a['symbol'] not in used
+                  ],
+
+                  key=lambda a:(
+
+                      a['available'],
+
+                      a['symbol']
+                  )
+              )
+
+              return first+extra+rest
+
+          def screen(
+              core,
+              a,
+              info,
+              at,
+              calendars
+          ):
+
+              m=core.market(
+
+                  info,
+
+                  a,
+
+                  at,
+
+                  calendars[
+
+                      'NASDAQ'
+
+                      if a['exchange']=='NASDAQ'
+
+                      else 'NYSE'
+                  ]
+              )
+
+              status=m['status']
+
+              if status==core.MATCH:
+
+                  status=(
+
+                      CANDIDATE
+
+                      if a.get('ctb_pct') is not None
+
+                      else CTB_MISSING
+                  )
+
+              return dict(
+
+                  m,
+
+                  status=status,
+
+                  provider_status=m['status']
+              )
+
+          def transitions(
+              core,
+              prior,
+              current,
+              usd,
+              aliases,
+              groups,
+              source_dates_ok
+          ):
+
+              by={
+
+                  r['source']['symbol']:r
+
+                  for r in current
+              }
+
+              ticks,figis,cons=groups
+
+              rows=[]
+
+              for sym,old in prior.items():
+
+                  d=dict(
+
+                      symbol=sym,
+
+                      prior_exchange=old['exchange'],
+
+                      prior_available=old['short_available'],
+
+                      prior_ctb_pct=old['ctb_pct'],
+
+                      prior_market_cap=old['provider_cap_usd'],
+
+                      prior_quote_date=old['quote_date'],
+
+                      current_available=None,
+
+                      current_ctb_pct=None,
+
+                      current_market_cap=None,
+
+                      prior_identity_link_verified=False,
+
+                      verified=False
+                  )
+
+                  if sym in by:
+
+                      x=by[sym]
+
+                      a=x['source']
+
+                      d.update(
+
+                          current_exchange=a['exchange'],
+
+                          current_available=a['available'],
+
+                          current_ctb_pct=a['ctb_pct'],
+
+                          current_market_cap=x['market'].get(
+                              'market_cap'
+                          ),
+
+                          transition_status=(
+
+                              x['status']
+
+                              if a['exchange']==old['exchange']
+
+                              else 'EXCHANGE_CHANGED_REVIEW'
+                          )
+                      )
+
+                  else:
+
+                      matches=ticks.get(
+                          sym,
+                          []
+                      )
+
+                      if len(matches)!=1:
+
+                          d['transition_status']=(
+                              'MISSING_OR_AMBIGUOUS_IBKR_SYMBOL_REVIEW'
+                          )
+
+                      else:
+
+                          a=dict(matches[0])
+
+                          identity=core.identity(
+
+                              a,
+
+                              aliases,
+
+                              ticks,
+
+                              figis,
+
+                              cons
+                          )
+
+                          d.update(
+
+                              current_exchange=a.get(
+                                  'exchange'
+                              ),
+
+                              current_available=a['available'],
+
+                              current_ctb_pct=a['ctb_pct']
+                          )
+
+                          if identity!=PENDING:
+
+                              d['transition_status']=identity
+
+                          elif a['exchange']!=old['exchange']:
+
+                              d['transition_status']=(
+                                  'EXCHANGE_CHANGED_REVIEW'
+                              )
+
+                          elif a['available'] is None:
+
+                              d['transition_status']=(
+                                  'UNKNOWN_AVAILABILITY_REVIEW'
+                              )
+
+                          elif a['available']>MAX_SHORT:
+
+                              d['transition_status']=(
+                                  'SHORT_ABOVE_LIMIT_REVIEW'
+                              )
+
+                          else:
+
+                              d['transition_status']=(
+                                  'NOT_IN_CURRENT_QUEUE_REVIEW'
+                              )
+
+                  if not source_dates_ok:
+
+                      d['observed_status_before_date_gate']=(
+                          d['transition_status']
+                      )
+
+                      d['transition_status']='SOURCE_DATE_REVIEW'
+
+                  rows.append(d)
+
+              return rows
+
+          def build(
+              core,
+              prior,
+              raw,
+              rid,
+              budget,
+              usd,
+              aliases,
+              meta,
+              calendars,
+              now,
+              provider,
+              delay=lambda:None
+          ):
+
+              historical,priority=validate_prior(
+                  prior
+              )
+
+              queue,low,unknown,groups=identify(
+
+                  core,
+
+                  usd,
+
+                  aliases
+              )
+
+              ordered=ordered_queue(
+
+                  queue,
+
+                  historical,
+
+                  priority,
+
+                  budget
+              )
+
+              source_dates_ok=bool(
+
+                  meta['ibkr_snapshot_date_ok']
+
+                  and meta['listing_directory_date_ok']
+              )
+
+              rows=[
+
+                  dict(
+
+                      source=a,
+
+                      market={},
+
+                      status=PENDING,
+
+                      verified=False,
+
+                      historical_symbol_exchange_match=(
+
+                          a['symbol'] in historical
+
+                          and a['exchange']
+
+                              ==historical[a['symbol']]['exchange']
+                      ),
+
+                      prior_identity_link_verified=False
+                  )
+
+                  for a in ordered
+              ]
+
+              stopped=False
+
+              failures=0
+
+              attempted=0
+
+              started=time.monotonic()
+
+              if source_dates_ok:
+
+                  for x in rows[:budget]:
+
+                      if (
+
+                          stopped
+
+                          or time.monotonic()-started>1200
+                      ):
+
+                          break
+
+                      a=x['source']
+
+                      delay()
+
+                      attempted+=1
+
+                      try:
+
+                          info=provider(
+                              a['symbol']
+                          )
+
+                          if (
+
+                              not isinstance(info,dict)
+
+                              or not info
+                          ):
+
+                              failures+=1
+
+                              m=dict(
+
+                                  status='MISSING_CAP_OR_PRICE',
+
+                                  error_type='EMPTY_PROVIDER_RESPONSE',
+
+                                  retrieved_at=now().isoformat()
+                              )
+
+                          else:
+
+                              m=screen(
+
+                                  core,
+
+                                  a,
+
+                                  info,
+
+                                  now(),
+
+                                  calendars
+                              )
+
+                              failures=0
+
+                      except Exception as e:
+
+                          failures+=1
+
+                          stopped=bool(
+
+                              re.search(
+
+                                  r'429|403|rate.?limit|too many requests|forbidden',
+
+                                  type(e).__name__+' '+str(e),
+
+                                  re.I
+                              )
+                          )
+
+                          m=dict(
+
+                              status='PROVIDER_ERROR_REVIEW',
+
+                              error_type=type(e).__name__,
+
+                              retrieved_at=now().isoformat()
+                          )
+
+                      stopped=stopped or failures>=3
+
+                      x.update(
+
+                          status=m['status'],
+
+                          market=m
+                      )
+
+                      print(
+
+                          'V32',
+
+                          a['symbol'],
+
+                          a['available'],
+
+                          a['ctb_pct'],
+
+                          m.get('market_cap'),
+
+                          x['status'],
+
+                          flush=True
+                      )
+
+              else:
+
+                  for x in rows:
+
+                      x['status']='SOURCE_DATE_REVIEW'
+
+              matches=[
+
+                  x for x in rows
+
+                  if x['status'] in (
+
+                      CANDIDATE,
+
+                      CTB_MISSING
+                  )
+              ]
+
+              remaining=[
+
+                  x for x in rows
+
+                  if x['status'] in (
+
+                      PENDING,
+
+                      'SOURCE_DATE_REVIEW'
+                  )
+              ]
+
+              prior_transitions=transitions(
+
+                  core,
+
+                  historical,
+
+                  rows,
+
+                  usd,
+
+                  aliases,
+
+                  groups,
+
+                  source_dates_ok
+              )
+
+              require(
+
+                  len(rows)==len(queue)
+
+                  and len({
+
+                      x['source']['symbol']
+
+                      for x in rows
+
+                  })==len(rows),
+
+                  'Queue mismatch'
+              )
+
+              outcomes=dict(
+
+                  Counter(
+
+                      x['status']
+
+                      for x in rows
+                  )
+              )
+
+              s=dict(
+
+                  meta,
+
+                  version=VERSION,
+
+                  source_v31_run_id=rid,
+
+                  v31_artifact_sha256=core.sha(raw),
+
+                  completed_utc=now().isoformat(),
+
+                  max_short_inclusive=MAX_SHORT,
+
+                  market_cap_limit_usd=LIMIT,
+
+                  market_cap_limit_exclusive=True,
+
+                  market_provider='Yahoo Finance via yfinance',
+
+                  short_provider='IBKR published US stock availability file (not exchange-wide)',
+
+                  source_dates_ok=source_dates_ok,
+
+                  ibkr_downloaded_this_run=True,
+
+                  quotes_requested_this_run=attempted>0,
+
+                  quote_times_may_differ_from_ibkr_snapshot=True,
+
+                  historical_reference_candidates=len(historical),
+
+                  historical_priority_candidates=len(priority),
+
+                  unknown_availability_rows=len(unknown),
+
+                  low_short_rows=len(low),
+
+                  identity_outcomes=dict(
+
+                      Counter(
+
+                          a['status']
+
+                          for a in low
+                      )
+                  ),
+
+                  current_queue_symbols=len(queue),
+
+                  maximum_symbols=budget,
+
+                  market_attempted=attempted,
+
+                  provider_access_stopped=stopped,
+
+                  screening_outcomes=outcomes,
+
+                  current_provider_review_matches=len(matches),
+
+                  current_provider_review_symbols=[
+
+                      x['source']['symbol']
+
+                      for x in matches
+                  ],
+
+                  matches_with_missing_ctb=sum(
+
+                      x['status']==CTB_MISSING
+
+                      for x in matches
+                  ),
+
+                  remaining_unattempted=len(remaining),
+
+                  queue_first_pass_complete=(
+
+                      source_dates_ok
+
+                      and attempted==len(queue)
+                  ),
+
+                  scanner_memory_modified=False,
+
+                  complete_market_scan=False,
+
+                  complete_event_history_verified=False,
+
+                  market_cap_independently_verified=False,
+
+                  final_verified_matches=0
+              )
+
+              return dict(
+
+                  summary=s,
+
+                  current_rows=rows,
+
+                  current_provider_review=matches,
+
+                  remaining_queue=remaining,
+
+                  low_short_identity_ledger=low,
+
+                  unknown_availability_rows=unknown,
+
+                  historical_transitions=prior_transitions
+              )
+
+          def csv_write(
+              path,
+              fields,
+              rows
+          ):
+
+              def cell(v):
+
+                  if v is None:
+
+                      return ''
+
+                  if isinstance(v,(list,dict)):
+
+                      v=json.dumps(
+
+                          v,
+
+                          separators=(',',':'),
+
+                          ensure_ascii=False
+                      )
+
+                  if isinstance(v,str) and v[:1] in (
+
+                      '=',
+
+                      '+',
+
+                      '-',
+
+                      '@',
+
+                      '\t',
+
+                      '\r'
+                  ):
+
+                      return "'"+v
+
+                  return v
+
+              with path.open(
+
+                  'w',
+
+                  encoding='utf-8-sig',
+
+                  newline=''
+
+              ) as f:
+
+                  w=csv.DictWriter(
+
+                      f,
+
+                      fieldnames=fields
+                  )
+
+                  w.writeheader()
+
+                  for r in rows:
+
+                      w.writerow({
+
+                          k:cell(r.get(k))
+
+                          for k in fields
+                      })
+
+          def write_report(report,out):
+
+              out.mkdir(
+
+                  parents=True,
+
+                  exist_ok=True
+              )
+
+              for name,o in (
+
+                  (ARTIFACT+'.json',report),
+
+                  ('summary.json',report['summary'])
+              ):
+
+                  (out/name).write_text(
+
+                      json.dumps(
+
+                          o,
+
+                          indent=2,
+
+                          allow_nan=False
+                      ),
+
+                      encoding='utf-8'
+                  )
+
+              def flat(x):
+
+                  a=x['source']
+
+                  m=x['market']
+
+                  return dict(
+
+                      symbol=a['symbol'],
+
+                      exchange=a['exchange'],
+
+                      currency=a['currency'],
+
+                      short_available=a['available'],
+
+                      ctb_pct=a['ctb_pct'],
+
+                      figi=a['figi'],
+
+                      conid=a['conid'],
+
+                      isin=a['isin'],
+
+                      price=m.get('price'),
+
+                      market_cap=m.get('market_cap'),
+
+                      provider_shares=m.get('provider_shares'),
+
+                      quote_date=m.get('quote_date'),
+
+                      quote_utc=m.get('quote_utc'),
+
+                      quote_fresh=m.get('quote_fresh'),
+
+                      status=x['status'],
+
+                      historical_symbol_exchange_match=(
+
+                          x['historical_symbol_exchange_match']
+                      ),
+
+                      verified=False
+                  )
+
+              fields=[
+
+                  'symbol',
+
+                  'exchange',
+
+                  'currency',
+
+                  'short_available',
+
+                  'ctb_pct',
+
+                  'price',
+
+                  'market_cap',
+
+                  'provider_shares',
+
+                  'quote_date',
+
+                  'quote_utc',
+
+                  'quote_fresh',
+
+                  'status',
+
+                  'figi',
+
+                  'conid',
+
+                  'isin',
+
+                  'historical_symbol_exchange_match',
+
+                  'verified'
+              ]
+
+              for file,k in (
+
+                  ('current-market-review.csv','current_rows'),
+
+                  ('provider-match-review.csv','current_provider_review'),
+
+                  ('remaining-queue.csv','remaining_queue')
+              ):
+
+                  csv_write(
+
+                      out/file,
+
+                      fields,
+
+                      [
+
+                          flat(x)
+
+                          for x in report[k]
+                      ]
+                  )
+
+              csv_write(
+
+                  out/'verified-matches.csv',
+
+                  fields,
+
+                  []
+              )
+
+              tr=report[
+                  'historical_transitions'
+              ]
+
+              csv_write(
+
+                  out/'historical-comparison.csv',
+
+                  sorted({
+
+                      k
+
+                      for r in tr
+
+                      for k in r
+                  }),
+
+                  tr
+              )
+
+              csv_write(
+
+                  out/'low-short-identity-ledger.csv',
+
+                  [
+
+                      'symbol',
+
+                      'currency',
+
+                      'exchange',
+
+                      'available',
+
+                      'ctb_pct',
+
+                      'figi',
+
+                      'conid',
+
+                      'isin',
+
+                      'status'
+                  ],
+
+                  report['low_short_identity_ledger']
+              )
+
+              if os.environ.get('GITHUB_STEP_SUMMARY'):
+
+                  with open(
+
+                      os.environ['GITHUB_STEP_SUMMARY'],
+
+                      'a',
+
+                      encoding='utf-8'
+
+                  ) as f:
+
+                      s=report['summary']
+
+                      f.write(
+
+                          '## V32 Latest available market refresh (review only)\n\n'
+                      )
+
+                      for k in (
+
+                          'ibkr_snapshot',
+
+                          'ibkr_snapshot_date_ok',
+
+                          'last_opened_session',
+
+                          'market_session_state',
+
+                          'source_dates_ok',
+
+                          'current_queue_symbols',
+
+                          'market_attempted',
+
+                          'current_provider_review_matches',
+
+                          'remaining_unattempted',
+
+                          'final_verified_matches'
+                      ):
+
+                          f.write(
+
+                              f'- {k}: {s.get(k)}\n'
+                          )
+
+                      f.write(
+
+                          '\nIBKR timezone unverified; quotes and availability may differ in time; no final verified matches.\n'
+                      )
+
+          def main():
+
+              import yfinance as yf
+
+              import pandas_market_calendars as pmc
+
+              core,engine_hash=load_core(BASE)
+
+              core.tests()
+
+              rid=os.environ['RUN_ID'].strip()
+
+              budget=int(
+                  os.environ['MAX_SYMBOLS']
+              )
+
+              require(
+
+                  1<=budget<=500,
+
+                  'Invalid symbol budget'
+              )
+
+              prior,raw=load_prior(rid)
+
+              validate_prior(prior)
+
+              acquired=core.now()
+
+              today,last,calendars=make_calendars(
+
+                  core,
+
+                  pmc,
+
+                  acquired
+              )
+
+              usd,aliases,meta=acquire_sources(
+
+                  core,
+
+                  today,
+
+                  last
+              )
+
+              meta['last_opened_session']=str(last)
+
+              meta['market_session_state']=(
+
+                  'REGULAR_SESSION_OPEN'
+
+                  if any(
+
+                      o<=acquired<c
+
+                      for o,c in calendars['NYSE']
+                  )
+
+                  else 'REGULAR_SESSION_CLOSED'
+              )
+
+              meta['prior_ibkr_snapshot']=(
+
+                  prior['summary']['ibkr_snapshot']
+              )
+
+              meta['ibkr_snapshot_label_changed']=(
+
+                  meta['ibkr_snapshot']
+
+                  !=meta['prior_ibkr_snapshot']
+              )
+
+              report=build(
+
+                  core,
+
+                  prior,
+
+                  raw,
+
+                  rid,
+
+                  budget,
+
+                  usd,
+
+                  aliases,
+
+                  meta,
+
+                  calendars,
+
+                  core.now,
+
+                  lambda s:yf.Ticker(s).get_info(),
+
+                  lambda:time.sleep(2)
+              )
+
+              report['summary']['v20_engine_sha256']=(
+                  engine_hash
+              )
+
+              write_report(
+
+                  report,
+
+                  Path('live-market-refresh-report')
+              )
+
+              print(
+
+                  json.dumps(
+
+                      report['summary'],
+
+                      indent=2,
+
+                      allow_nan=False
+                  ),
+
+                  flush=True
+              )
+
+              print(
+
+                  'V32 LIVE MARKET REFRESH REPORT COMPLETE',
+
+                  flush=True
+              )
+
+          if __name__=='__main__':
+
+              main()
+
+          PY
+
+      - name: Save V32 live market report
+        uses: actions/upload-artifact@v6
+        with:
+          name: live-market-refresh-v221032
+          path: live-market-refresh-report/
+          if-no-files-found: error
