@@ -1,0 +1,1030 @@
+name: Abu Hisham V2.2.10.30 Source Integrity Capital Evidence Intelligence
+
+on:
+  workflow_dispatch:
+    inputs:
+      v29_run_id:
+        description: "Successful V29 run with cumulative document ledger"
+        type: string
+        required: true
+        default: "51880412420"
+
+      maximum_documents:
+        description: "Targeted SEC rechecks (0 = offline only)"
+        type: choice
+        options:
+          - "0"
+          - "3"
+          - "6"
+          - "12"
+        default: "6"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-source-integrity-v221030
+  cancel-in-progress: false
+
+jobs:
+  source-integrity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+      RUN_ID: ${{ inputs.v29_run_id }}
+      MAX_DOCS: ${{ inputs.maximum_documents }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install lxml==6.1.1
+
+      - name: Audit source hashes and historical count evidence
+        run: |
+          python3 - <<'PY'
+          import csv
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+
+          from collections import Counter
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          VERSION = 'MARKET-SHORT-SOURCE-INTEGRITY-CAPITAL-EVIDENCE-V2.2.10.30'
+
+          ARTIFACT = 'source-integrity-v221030'
+
+          V29_ARTIFACT = 'capital-evidence-reconciliation-v221029'
+
+          V28_ARTIFACT = 'capital-verification-v221028'
+
+          V29_VERSION = 'MARKET-SHORT-CAPITAL-EVIDENCE-RECONCILIATION-V2.2.10.29'
+
+          BASE_PATH = Path(
+              '.github/workflows/market-short-capital-evidence-reconciliation-v221029.yml'
+          )
+
+          def load_base(path):
+
+              src=path.read_text(
+                  encoding='utf-8'
+              )
+
+              start="          python3 - <<'PY'\n"
+
+              end="\n          PY\n"
+
+              if (
+                  src.count(start)!=1
+                  or src.count(end)!=1
+              ):
+
+                  raise RuntimeError(
+                      'Unexpected V29 workflow format'
+                  )
+
+              import textwrap
+
+              code=textwrap.dedent(
+                  src.split(start,1)[1].split(end,1)[0]
+              )
+
+              ns={
+                  '__name__':'v29_base'
+              }
+
+              exec(
+                  compile(
+                      code,
+                      str(path),
+                      'exec'
+                  ),
+                  ns
+              )
+
+              if ns.get('VERSION')!=V29_VERSION:
+
+                  raise RuntimeError(
+                      'Wrong V29 engine version'
+                  )
+
+              return ns,hashlib.sha256(
+                  src.encode()
+              ).hexdigest()
+
+          def require(ok,msg):
+
+              if not ok:
+
+                  raise RuntimeError(msg)
+
+          def norm(text):
+
+              return ' '.join(
+                  str(text).split()
+              ).casefold()
+
+          def digest(raw):
+
+              return hashlib.sha256(
+                  raw
+              ).hexdigest()
+
+          def fact_pairs(facts):
+
+              return {
+                  (f['as_of'],f['shares'])
+                  for f in facts
+              }
+
+          def validate(v,old,old_raw,source):
+
+              s=source['summary']
+
+              require(
+                  s['version']==V29_VERSION,
+                  'Expected V29 result'
+              )
+
+              require(
+                  s['sec_access_stopped'] is False
+                  or s['sec_stop_reason'],
+                  'Invalid SEC stop state'
+              )
+
+              require(
+                  s['v28_artifact_sha256']==digest(old_raw),
+                  'V28 artifact hash mismatch'
+              )
+
+              by,tasks,prior=v['validate_source'](
+                  old
+              )
+
+              ledger=v['validated_resume'](
+                  source,
+                  digest(old_raw),
+                  tasks,
+                  prior
+              )
+
+              require(
+                  len(source['rows'])==len(by)
+                  ==s['source_provider_candidates'],
+                  'Row count mismatch'
+              )
+
+              for r in source['rows']:
+
+                  o=by[r['symbol']]
+
+                  for k in (
+                      'exchange',
+                      'short_available',
+                      'ctb_pct',
+                      'price_usd',
+                      'provider_cap_usd',
+                      'sec_dated_shares',
+                      'count_date',
+                      'sec_comparable_cap_usd',
+                      'review_tier',
+                      'verified'
+                  ):
+
+                      require(
+                          r[k]==o[k],
+                          'Frozen candidate changed'
+                      )
+
+              remaining={
+                  v['key'](d)
+                  for d in source['remaining_plan']
+              }
+
+              expected={
+                  k for k in tasks
+                  if k not in ledger
+                  and prior.get(k,{}).get('status')
+                      !='TEXT_REVIEW_OK'
+              }
+
+              require(
+                  remaining==expected
+                  and len(remaining)
+                      ==s['remaining_unattempted_documents'],
+                  'Remaining plan mismatch'
+              )
+
+              require(
+                  s['final_verified_matches']==0
+                  and s['scanner_memory_modified'] is False
+                  and s['historical_only'] is True
+                  and s['quotes_refreshed'] is False
+                  and s['ibkr_refreshed'] is False,
+                  'Unsafe source state'
+              )
+
+              return by,tasks,ledger
+
+          def offline_doc(doc,row):
+
+              facts=fact_pairs(
+                  doc['inline_count_candidates']
+              )
+
+              saved=(
+                  row['count_date'],
+                  row['sec_dated_shares']
+              )
+
+              date_values={
+                  n for d,n in facts
+                  if d==saved[0]
+              }
+
+              return dict(
+
+                  symbol=doc['symbol'],
+
+                  accession=doc['accession'],
+
+                  form=doc['form'],
+
+                  url=doc['url'],
+
+                  filed=doc['filed'],
+
+                  old_sha256=doc['old_sha256'],
+
+                  v29_sha256=doc['sha256'],
+
+                  v29_normalized_text_sha256=(
+                      doc['normalized_text_sha256']
+                  ),
+
+                  old_excerpt_count=(
+                      doc['old_excerpt_count']
+                  ),
+
+                  old_excerpt_matches_v29=(
+                      doc['old_excerpt_matches']
+                  ),
+
+                  repeat_raw_already_stable=(
+                      doc.get('matches_v28_sha256') is True
+                  ),
+
+                  saved_count_date=saved[0],
+
+                  saved_share_count=saved[1],
+
+                  v29_fact_candidates=(
+                      doc['inline_count_candidates']
+                  ),
+
+                  same_date_count_conflict=bool(
+                      date_values-{saved[1]}
+                  ),
+
+                  same_date_count_support=(
+                      saved in facts
+                  ),
+
+                  v30_status='NOT_RECHECKED',
+
+                  original_full_content_equivalent=False,
+
+                  execution_verified=False,
+
+                  independent_cap_verified=False,
+
+                  quarantined=True
+              )
+
+          def recheck(v,doc,row,reader):
+
+              result=offline_doc(
+                  doc,row
+              )
+
+              raw,status=reader.fetch(
+                  doc['url']
+              )
+
+              result['v30_status']=status
+
+              if raw is None:
+
+                  return result
+
+              result['v30_sha256']=digest(raw)
+
+              result['raw_matches_original']=(
+                  result['v30_sha256']==doc['old_sha256']
+              )
+
+              result['raw_matches_v29']=(
+                  result['v30_sha256']==doc['sha256']
+              )
+
+              try:
+
+                  html=v['html']
+
+                  root=html.fromstring(
+                      raw,
+                      parser=html.HTMLParser(
+                          no_network=True
+                      )
+                  )
+
+                  title=norm(
+                      ' '.join(
+                          root.xpath('//title//text()')
+                      )
+                  )
+
+                  if any(
+                      x in title for x in (
+                          'access denied',
+                          'request rate threshold',
+                          'undeclared automated tool',
+                          'page not found'
+                      )
+                  ):
+
+                      reader.stopped=True
+
+                      reader.stop_reason='SEC_BLOCK_PAGE'
+
+                      result['v30_status']='SEC_BLOCK_PAGE_REVIEW'
+
+                      return result
+
+                  facts=v['inline_counts'](
+                      root,
+                      doc['cik'],
+                      v['day'](doc['filed']),
+                      v['day'](row['quote_date'])
+                  )
+
+                  for e in root.xpath('//script|//style'):
+
+                      if e.getparent() is not None:
+
+                          e.drop_tree()
+
+                  text_a=norm(
+                      ' '.join(root.itertext())
+                  )
+
+                  text_b=norm(
+                      root.text_content()
+                  )
+
+                  if not text_a or not text_b:
+
+                      result['v30_status']='EMPTY_TEXT_REVIEW'
+
+                      return result
+
+                  excerpts={
+
+                      norm(e['excerpt'])
+
+                      for e in row['saved_context']
+
+                      if e.get('accession')==doc['accession']
+
+                      and e.get('sha256')==doc['old_sha256']
+
+                      and e.get('excerpt')
+
+                      and len(norm(e['excerpt']))>=30
+                  }
+
+                  require(
+                      len(excerpts)==doc['old_excerpt_count'],
+                      'Original excerpt ledger mismatch'
+                  )
+
+                  result.update(
+
+                      v30_normalized_text_sha256=digest(
+                          text_a.encode()
+                      ),
+
+                      v30_text_content_sha256=digest(
+                          text_b.encode()
+                      ),
+
+                      text_matches_v29=(
+                          digest(text_a.encode())
+                          ==doc['normalized_text_sha256']
+                      ),
+
+                      parser_itertext_matches=sum(
+                          e in text_a
+                          for e in excerpts
+                      ),
+
+                      parser_text_content_matches=sum(
+                          e in text_b
+                          for e in excerpts
+                      ),
+
+                      v30_fact_candidates=facts,
+
+                      facts_equal_v29=(
+                          fact_pairs(facts)
+                          ==fact_pairs(
+                              doc['inline_count_candidates']
+                          )
+                      )
+                  )
+
+                  saved=(
+                      row['count_date'],
+                      row['sec_dated_shares']
+                  )
+
+                  pairs=fact_pairs(facts)
+
+                  result['v30_same_date_count_support']=(
+                      saved in pairs
+                  )
+
+                  result['v30_same_date_count_conflict']=any(
+                      d==saved[0] and n!=saved[1]
+                      for d,n in pairs
+                  )
+
+                  if result['raw_matches_original']:
+
+                      result['v30_status']=(
+                          'ORIGINAL_RAW_HASH_MATCH_REVIEW'
+                      )
+
+                      result['original_full_content_equivalent']=True
+
+                  elif result['raw_matches_v29']:
+
+                      result['v30_status']=(
+                          'REPEAT_RAW_STABLE_ORIGINAL_UNRESOLVED'
+                      )
+
+                  elif (
+                      result['text_matches_v29']
+                      and result['facts_equal_v29']
+                  ):
+
+                      result['v30_status']=(
+                          'REPEAT_TEXT_AND_FACTS_STABLE_ORIGINAL_UNRESOLVED'
+                      )
+
+                  else:
+
+                      result['v30_status']=(
+                          'REPEAT_CONTENT_DIFFERENCE_REVIEW'
+                      )
+
+                  result['quarantined']=True
+
+              except (
+                  ValueError,
+                  ArithmeticError,
+                  v['html'].etree.LxmlError
+              ):
+
+                  result['v30_status']='TEXT_PARSE_REVIEW'
+
+              return result
+
+          def build(
+              v,
+              old,
+              old_raw,
+              source,
+              source_raw,
+              rid,
+              maximum,
+              reader
+          ):
+
+              by,tasks,ledger=validate(
+                  v,
+                  old,
+                  old_raw,
+                  source
+              )
+
+              s=source['summary']
+
+              require(
+                  maximum==0
+                  or s['sec_access_stopped'] is False,
+                  'Prior SEC stop: offline only'
+              )
+
+              changed=[
+
+                  d for d in ledger.values()
+
+                  if d['status']=='HASH_CHANGED_CONTEXT_REVIEW'
+              ]
+
+              diagnostics={
+
+                  v['key'](d):offline_doc(
+                      d,
+                      by[d['symbol']]
+                  )
+
+                  for d in changed
+              }
+
+              ordered=sorted(
+
+                  changed,
+
+                  key=lambda d:(
+
+                      not bool(
+                          d['inline_count_candidates']
+                      ),
+
+                      d.get('matches_v28_sha256') is True,
+
+                      d['old_excerpt_matches']
+                      /max(
+                          1,
+                          d['old_excerpt_count']
+                      ),
+
+                      d['symbol'],
+
+                      d['accession']
+                  )
+              )
+
+              attempted=[]
+
+              for d in ordered:
+
+                  if (
+                      reader.requests>=maximum
+                      or reader.stopped
+                  ):
+
+                      break
+
+                  result=recheck(
+                      v,
+                      d,
+                      by[d['symbol']],
+                      reader
+                  )
+
+                  if result['v30_status'] in (
+                      'LOCAL_BUDGET',
+                      'SEC_ACCESS_STOPPED'
+                  ):
+
+                      break
+
+                  k=v['key'](d)
+
+                  diagnostics[k]=result
+
+                  attempted.append(result)
+
+                  print(
+                      'V30 SEC',
+                      d['symbol'],
+                      d['accession'],
+                      result['v30_status'],
+                      flush=True
+                  )
+
+              rows=list(
+                  diagnostics.values()
+              )
+
+              count_symbols=sorted({
+
+                  d['symbol']
+
+                  for d in rows
+
+                  if d['same_date_count_support']
+
+                  and not d['same_date_count_conflict']
+              })
+
+              summary=dict(
+
+                  version=VERSION,
+
+                  source_v29_run_id=rid,
+
+                  source_v28_run_id=s['v28_run_id'],
+
+                  completed_utc=datetime.now(
+                      timezone.utc
+                  ).isoformat(),
+
+                  v29_artifact_sha256=digest(
+                      source_raw
+                  ),
+
+                  v28_artifact_sha256=digest(
+                      old_raw
+                  ),
+
+                  frozen_market_sha256=(
+                      s['frozen_market_sha256']
+                  ),
+
+                  historical_only=True,
+
+                  quotes_refreshed=False,
+
+                  ibkr_refreshed=False,
+
+                  scanner_memory_modified=False,
+
+                  max_short_inclusive=10000,
+
+                  market_cap_limit_usd=5000000,
+
+                  market_cap_limit_exclusive=True,
+
+                  source_provider_candidates=len(by),
+
+                  source_v29_documents=len(ledger),
+
+                  source_remaining_unattempted=(
+                      s['remaining_unattempted_documents']
+                  ),
+
+                  changed_documents=len(changed),
+
+                  original_raw_unavailable=True,
+
+                  old_excerpt_support_documents=sum(
+                      d['old_excerpt_matches_v29']>0
+                      for d in rows
+                  ),
+
+                  same_date_count_support_symbols=(
+                      count_symbols
+                  ),
+
+                  same_date_count_conflict_documents=sum(
+                      d['same_date_count_conflict']
+                      for d in rows
+                  ),
+
+                  rechecks_attempted=len(attempted),
+
+                  recheck_results=dict(
+                      Counter(
+                          d['v30_status']
+                          for d in attempted
+                      )
+                  ),
+
+                  raw_repeat_matches=sum(
+                      d.get('raw_matches_v29') is True
+                      for d in attempted
+                  ),
+
+                  normalized_text_repeat_matches=sum(
+                      d.get('text_matches_v29') is True
+                      for d in attempted
+                  ),
+
+                  original_raw_matches=sum(
+                      d.get('raw_matches_original') is True
+                      for d in attempted
+                  ),
+
+                  parser_text_content_improvements=sum(
+                      d.get('parser_text_content_matches',0)
+                      >d.get('parser_itertext_matches',0)
+                      for d in attempted
+                  ),
+
+                  sec_requests=reader.requests,
+
+                  sec_downloaded_bytes=reader.bytes,
+
+                  sec_access_stopped=(
+                      reader.stopped
+                      or s['sec_access_stopped']
+                  ),
+
+                  sec_stop_reason=(
+                      reader.stop_reason
+                      or s['sec_stop_reason']
+                  ),
+
+                  complete_market_scan=False,
+
+                  complete_event_history_verified=False,
+
+                  market_cap_independently_verified=False,
+
+                  final_verified_matches=0
+              )
+
+              return dict(
+
+                  summary=summary,
+
+                  document_diagnostics=rows,
+
+                  remaining_v29_plan=(
+                      source['remaining_plan']
+                  )
+              )
+
+          def write_report(v,report,out):
+
+              out.mkdir(
+                  exist_ok=True,
+                  parents=True
+              )
+
+              for name,obj in (
+
+                  (ARTIFACT+'.json',report),
+
+                  ('summary.json',report['summary'])
+
+              ):
+
+                  (out/name).write_text(
+
+                      json.dumps(
+                          obj,
+                          indent=2,
+                          allow_nan=False
+                      ),
+
+                      encoding='utf-8'
+                  )
+
+              docs=report['document_diagnostics']
+
+              fields=sorted({
+
+                  k for d in docs
+
+                  for k in d
+
+              }) or [
+                  'symbol',
+                  'accession',
+                  'v30_status'
+              ]
+
+              v['csv_write'](
+
+                  out/'source-integrity-review.csv',
+
+                  fields,
+
+                  docs
+              )
+
+              v['csv_write'](
+
+                  out/'same-date-count-support.csv',
+
+                  fields,
+
+                  [
+                      d for d in docs
+                      if d['same_date_count_support']
+                  ]
+              )
+
+              v['csv_write'](
+
+                  out/'remaining-v29-plan.csv',
+
+                  [
+                      'symbol',
+                      'form',
+                      'filed',
+                      'accession',
+                      'reason',
+                      'priority',
+                      'url'
+                  ],
+
+                  report['remaining_v29_plan']
+              )
+
+              v['csv_write'](
+
+                  out/'verified-matches.csv',
+
+                  ['symbol','verified'],
+
+                  []
+              )
+
+              path=os.environ.get(
+                  'GITHUB_STEP_SUMMARY'
+              )
+
+              if path:
+
+                  with open(
+                      path,
+                      'a',
+                      encoding='utf-8'
+                  ) as f:
+
+                      f.write(
+                          '## V30 Source Integrity (historical only)\n\n'
+                      )
+
+                      for k in (
+
+                          'changed_documents',
+
+                          'rechecks_attempted',
+
+                          'raw_repeat_matches',
+
+                          'normalized_text_repeat_matches',
+
+                          'original_raw_matches',
+
+                          'parser_text_content_improvements',
+
+                          'same_date_count_support_symbols',
+
+                          'source_remaining_unattempted',
+
+                          'final_verified_matches'
+                      ):
+
+                          f.write(
+                              f'- {k}: {report["summary"][k]}\n'
+                          )
+
+                      f.write(
+                          '\nNo changed document is promoted or used to adjust market cap.\n'
+                      )
+
+          def main():
+
+              v,engine_hash=load_base(
+                  BASE_PATH
+              )
+
+              v['tests']()
+
+              v['tests29']()
+
+              rid=os.environ['RUN_ID'].strip()
+
+              maximum=int(
+                  os.environ['MAX_DOCS']
+              )
+
+              contact=os.environ.get(
+                  'SEC_CONTACT_EMAIL',
+                  ''
+              ).strip()
+
+              require(
+
+                  re.fullmatch(
+                      r'[0-9]+',
+                      rid
+                  ) is not None
+
+                  and 0<=maximum<=12,
+
+                  'Invalid inputs'
+              )
+
+              require(
+
+                  maximum==0
+
+                  or re.fullmatch(
+                      r'[^\s@]+@[^\s@]+\.[^\s@]+',
+                      contact
+                  ),
+
+                  'SEC_CONTACT_EMAIL missing'
+              )
+
+              source,source_raw=v['get_run'](
+
+                  rid,
+
+                  V29_ARTIFACT,
+
+                  'v30-v29-input'
+              )
+
+              require(
+
+                  source['summary']['version']==V29_VERSION,
+
+                  'Wrong source version'
+              )
+
+              old,old_raw=v['get_run'](
+
+                  str(source['summary']['v28_run_id']),
+
+                  V28_ARTIFACT,
+
+                  'v30-v28-input'
+              )
+
+              report=build(
+
+                  v,
+
+                  old,
+
+                  old_raw,
+
+                  source,
+
+                  source_raw,
+
+                  rid,
+
+                  maximum,
+
+                  v['SecReader'](
+                      contact,
+                      maximum
+                  )
+              )
+
+              report['summary']['v29_engine_sha256']=engine_hash
+
+              write_report(
+
+                  v,
+
+                  report,
+
+                  Path('source-integrity-report')
+              )
+
+              print(
+
+                  json.dumps(
+                      report['summary'],
+                      indent=2,
+                      allow_nan=False
+                  ),
+
+                  flush=True
+              )
+
+              print(
+
+                  'V30 SOURCE INTEGRITY REPORT COMPLETE',
+
+                  flush=True
+              )
+
+          if __name__=='__main__':
+
+              main()
+
+          PY
+
+      - name: Save V30 source integrity report
+        uses: actions/upload-artifact@v6
+        with:
+          name: source-integrity-v221030
+          path: source-integrity-report/
+          if-no-files-found: error
