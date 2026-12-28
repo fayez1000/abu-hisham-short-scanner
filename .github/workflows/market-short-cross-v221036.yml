@@ -1,0 +1,329 @@
+name: Abu Hisham V36 Cross Verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  cross-review:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download successful reports
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for version in 35 36; do
+            if [ "$version" = 35 ]; then
+              workflow=market-short-final-operational-v221035.yml
+              artifact=abu-hisham-short-final-v221035
+            else
+              workflow=market-short-memory-v221036.yml
+              artifact=abu-hisham-short-memory-v221036
+            fi
+            id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+            test -n "$id" && test "$id" != null
+            echo "V$version run: $id"
+            gh run download "$id" --repo "$GITHUB_REPOSITORY" --name "$artifact" --dir "v$version"
+          done
+
+      - name: Compare saved data
+        run: |
+          python3 - <<'PYCODE'
+          import json, csv, os, re
+          from pathlib import Path
+          from collections import Counter, defaultdict
+          from datetime import datetime
+
+          WATCH = {"MRNO", "COOT", "CETX", "VWAV"}
+          LIMIT = 10000
+
+          def index(rows):
+              out = defaultdict(list)
+              for r in rows:
+                  c = str(r.get("conid", ""))
+                  if r.get("currency") == "USD" and c.isdigit() and int(c) > 0:
+                      out[c].append(r)
+              return out
+
+          def compare(old, snap, mem, state):
+              s = old["summary"]
+              stamp = snap["snapshot"]
+
+              assert s["version"] == "MARKET-SHORT-FINAL-OPERATIONAL-V2.2.10.35"
+              assert mem["version"] == state["version"] == "V2.2.10.36-MEMORY-1"
+              assert stamp == mem["snapshot"] == state["snapshot"]
+              assert snap["sha256"] == mem["sha256"] == state["sha256"]
+              assert len(snap["rows"]) == mem["total_rows"] == state["total_rows"]
+              assert len(old["low_short_identity_ledger"]) == s["low_short_rows"]
+
+              fmt = "%Y.%m.%d|%H:%M:%S"
+
+              assert datetime.strptime(stamp, fmt) > datetime.strptime(s["ibkr_snapshot"], fmt), "Run V36 Memory after V35"
+              assert datetime.fromisoformat(mem["retrieved_utc"]) > datetime.fromisoformat(s["ibkr_retrieved_utc"])
+              assert s["ibkr_snapshot_date_ok"] and s["ibkr_total_rows"] > 0
+              assert len(snap["rows"]) >= .8 * s["ibkr_total_rows"], "Possible incomplete snapshot"
+
+              current = index(snap["rows"])
+              prior = index(old["low_short_identity_ledger"])
+
+              markets = index([
+                  dict(x["source"], market=x["market"])
+                  for x in old["market_rows"]
+              ])
+
+              by_symbol = defaultdict(list)
+
+              for r in snap["rows"]:
+                  if r["currency"] == "USD":
+                      by_symbol[r["symbol"]].append(r)
+
+              rows = []
+
+              def emit(r, reason, previous=None):
+                  c = str(r["conid"])
+                  hits = current.get(c, [])
+
+                  same = [
+                      x for x in hits
+                      if x["symbol"] == r["symbol"]
+                      and x["figi"]
+                      and x["figi"] == r.get("figi")
+                  ]
+
+                  if not hits and not by_symbol[r["symbol"]]:
+                      status, now = "ABSENT_NOT_ZERO", None
+
+                  elif len(hits) != 1 or len(same) != 1 or len(by_symbol[r["symbol"]]) != 1:
+                      status, now = "IDENTITY_REVIEW", None
+
+                  else:
+                      status = same[0]["status"]
+                      now = same[0]["available"]
+
+                  ms = [
+                      x["market"]
+                      for x in markets.get(c, [])
+                      if x["symbol"] == r["symbol"]
+                      and x["figi"]
+                      and x["figi"] == r.get("figi")
+                  ]
+
+                  m = ms[0] if len(ms) == 1 else {}
+                  cap = m.get("market_cap")
+
+                  eligible = (
+                      m.get("identity_match") is True
+                      and m.get("quote_fresh") is True
+                      and m.get("currency") == "USD"
+                      and m.get("quote_type") == "EQUITY"
+                      and m.get("exchange") in {
+                          "NASDAQ",
+                          "NYSE",
+                          "NYSEAMERICAN"
+                      }
+                      and isinstance(cap, (int,float))
+                      and 0 < cap < 5000000
+                  )
+
+                  rows.append(dict(
+                      symbol=r["symbol"],
+                      conid=c,
+                      reason=reason,
+                      previous_available=previous,
+                      current_available=now,
+                      status=status,
+                      historical_cap=cap,
+                      historical_quote_date=m.get("quote_date"),
+                      historical_exchange=m.get("exchange"),
+                      market_review="HISTORICAL_MATCH_RECHECK"
+                      if eligible else "MARKET_RECHECK_REQUIRED"
+                  ))
+
+              for c, group in prior.items():
+                  for r in group:
+                      if len(group) != 1:
+                          continue
+
+                      hits = current.get(c, [])
+
+                      if (
+                          not hits
+                          or len(hits) != 1
+                          or hits[0]["symbol"] != r["symbol"]
+                          or not r.get("figi")
+                          or hits[0]["figi"] != r["figi"]
+                      ):
+                          emit(
+                              r,
+                              "V35_LOW_LEDGER_RECHECK",
+                              r["available"]
+                          )
+
+              for entry in state["state"].values():
+                  r = entry["row"]
+
+                  if r["currency"] == "USD" and (
+                      entry.get("missing_since")
+                      or r["status"] == "EXPLICIT_ZERO"
+                  ):
+                      emit(
+                          r,
+                          "V36_MEMORY_RECHECK",
+                          r["available"]
+                          if entry.get("missing_since")
+                          else None
+                      )
+
+              for event in mem["events"]:
+                  if event["currency"] != "USD":
+                      continue
+
+                  hits = current.get(str(event["conid"]), [])
+
+                  if len(hits) == 1 and hits[0]["symbol"] == event["symbol"]:
+                      emit(
+                          hits[0],
+                          "V36_" + event["status"],
+                          event.get("previous_available")
+                      )
+
+              watch = {
+                  symbol: {
+                      "current_rows": by_symbol[symbol],
+                      "previous_low_rows": [
+                          r
+                          for g in prior.values()
+                          for r in g
+                          if r["symbol"] == symbol
+                      ]
+                  }
+                  for symbol in sorted(WATCH)
+              }
+
+              return dict(
+                  version="V36-CROSS-1",
+                  previous_snapshot=s["ibkr_snapshot"],
+                  snapshot=stamp,
+                  counts=dict(Counter(
+                      r["status"] for r in rows
+                  )),
+                  rows=rows,
+                  watch=watch,
+                  memory_events=mem["events"],
+                  note="Absent is not zero; market evidence is historical. No new trading matches."
+              )
+
+          def read(p):
+              return json.loads(Path(p).read_text())
+
+          if __name__ == "__main__":
+
+              result = compare(
+                  read("v35/abu-hisham-short-final-v221035.json"),
+                  read("v36/snapshot.json"),
+                  read("v36/report.json"),
+                  read("v36/state.json")
+              )
+
+              out = Path("cross-report")
+              out.mkdir(exist_ok=True)
+
+              (out/"cross-report.json").write_text(
+                  json.dumps(
+                      result,
+                      indent=2,
+                      allow_nan=False
+                  )
+              )
+
+              fields = [
+                  "symbol",
+                  "conid",
+                  "reason",
+                  "previous_available",
+                  "current_available",
+                  "status",
+                  "historical_cap",
+                  "historical_quote_date",
+                  "historical_exchange",
+                  "market_review"
+              ]
+
+              with (out/"cross-review.csv").open("w",newline="") as f:
+                  w = csv.DictWriter(f,fieldnames=fields)
+                  w.writeheader()
+                  w.writerows(result["rows"])
+
+              lines = [
+                  "# V36 Cross Verification",
+                  "",
+                  "Historical evidence only. Absence is not zero.",
+                  "",
+                  f"V35: {result['previous_snapshot']} | V36: {result['snapshot']}",
+                  "",
+                  f"Review row counts (may repeat symbols): {result['counts']}",
+                  "",
+                  "| Symbol | Previous | Current | Status | Historical market review |",
+                  "|---|---:|---:|---|---|"
+              ]
+
+              for r in result["rows"]:
+
+                  if r["market_review"] == "HISTORICAL_MATCH_RECHECK" or r["symbol"] in WATCH:
+
+                      sym = r["symbol"]
+                      exchange = r["historical_exchange"]
+
+                      safe = re.fullmatch(
+                          r"[A-Z0-9.-]+",
+                          sym
+                      )
+
+                      link = f"[{sym}](https://chartexchange.com/symbol/{exchange.lower()}-{sym.lower()}/borrow-fee/)" if safe and exchange == "NASDAQ" else sym
+
+                      lines.append(
+                          "| " + link + " | " +
+                          " | ".join(
+                              str(r[k]) for k in (
+                                  "previous_available",
+                                  "current_available",
+                                  "status",
+                                  "market_review"
+                              )
+                          ) + " |"
+                      )
+
+              lines += ["", "## Watch symbols"]
+
+              for sym, r in result["watch"].items():
+                  lines.append(
+                      f"- {sym}: {len(r['current_rows'])} USD rows now; {len(r['previous_low_rows'])} in old low ledger."
+                  )
+
+              md = "\n".join(lines) + "\n"
+
+              (out/"report.md").write_text(md)
+
+              with open(
+                  os.environ["GITHUB_STEP_SUMMARY"],
+                  "a"
+              ) as f:
+                  f.write(md)
+
+              print(md)
+
+          PYCODE
+
+      - name: Save cross verification
+        uses: actions/upload-artifact@v6
+        with:
+          name: abu-hisham-short-cross-v221036
+          path: cross-report/
+          if-no-files-found: error
+          retention-days: 30
