@@ -1,0 +1,145 @@
+
+name: Abu Hisham V36 - IBKR Zero Diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  zero-diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Inspect original IBKR USA file
+        run: |
+          python3 - <<'PY'
+          import re, json, hashlib
+          from collections import Counter
+          from datetime import datetime, timezone
+          from html.parser import HTMLParser
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.parse import urljoin, urlsplit
+          from pathlib import Path
+
+          INDEX = "https://www.interactivebrokers.com/en/shortstock/shortstock_files.php"
+          WATCH = ("MRNO", "COOT", "CETX", "VWAV")
+          LIMIT = 10000
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          def fetch(url, limit):
+              req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept-Encoding": "identity"})
+              with build_opener(NoRedirect()).open(req, timeout=30) as response:
+                  raw = response.read(limit + 1)
+                  if response.status != 200 or not 0 < len(raw) <= limit:
+                      raise ValueError("Invalid source response")
+              return raw
+
+          class Links(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.urls = set()
+
+              def handle_starttag(self, tag, attrs):
+                  if tag != "a":
+                      return
+                  url = urljoin(INDEX, dict(attrs).get("href") or "")
+                  p = urlsplit(url)
+                  if (p.scheme, p.netloc, p.path, p.fragment) == ("https", "www.interactivebrokers.com", "/shortstock/usa.txt", ""):
+                      if not p.query or re.fullmatch(r"v=[A-Za-z0-9_-]{1,128}", p.query):
+                          self.urls.add(url)
+
+          def split(line):
+              return line.removesuffix("|").split("|")
+
+          def inspect(raw):
+              lines = [x for x in raw.decode("utf-8-sig").splitlines() if x.strip()]
+              if len(lines) < 4 or not lines[0].startswith("#BOF|"):
+                  raise ValueError("Invalid IBKR start marker")
+              snapshot = "|".join(split(lines[0])[1:])
+              datetime.strptime(snapshot, "%Y.%m.%d|%H:%M:%S")
+              cols = split(lines[1].removeprefix("#"))
+              body = lines[2:-1]
+              if len(cols) != len(set(cols)) or not {"SYM","CUR","AVAILABLE","FEERATE","NAME"} <= set(cols):
+                  raise ValueError("Invalid source columns")
+              if split(lines[-1]) != ["#EOF", str(len(body))]:
+                  raise ValueError("IBKR row count mismatch")
+
+              counts = Counter()
+              unknown = Counter()
+              found = {symbol: [] for symbol in WATCH}
+              zeros = []
+
+              for line in body:
+                  values = split(line)
+                  if len(values) != len(cols) or line.startswith("#"):
+                      raise ValueError("Invalid source row")
+                  row = dict(zip(cols, values))
+                  symbol = row["SYM"].strip().upper()
+                  currency = row["CUR"].strip()
+                  value = row["AVAILABLE"].strip()
+                  n = int(value) if re.fullmatch(r"[0-9]{1,15}", value) else None
+                  if n is None:
+                      status = "LOWER_BOUND" if re.fullmatch(r">\d+", value) else "UNKNOWN"
+                  elif n == 0:
+                      status = "EXPLICIT_ZERO"
+                  elif n <= LIMIT:
+                      status = "LOW_AVAILABLE"
+                  else:
+                      status = "ABOVE_LIMIT"
+                  item = {"symbol": symbol, "currency": currency, "available_raw": row["AVAILABLE"],
+                          "available": n, "ctb_raw": row["FEERATE"], "name": row["NAME"],
+                          "status": status, "conid": row.get("CON"), "figi": row.get("FIGI")}
+                  if symbol in found:
+                      found[symbol].append(item)
+                  if currency == "USD":
+                      counts[status] += 1
+                      if n is None:
+                          unknown[value] += 1
+                      if n == 0:
+                          zeros.append(item)
+
+              return {"snapshot": snapshot, "source_timezone_verified": False,
+                      "total_rows": len(body), "usd_rows": sum(counts.values()),
+                      "usd_counts": dict(counts), "explicit_zero_count": len(zeros),
+                      "unknown_raw_values": dict(unknown),
+                      "watch": {s: {"status": "FOUND" if rows else "ABSENT_IN_FILE", "rows": rows}
+                                for s, rows in found.items()}, "explicit_zero_rows": zeros}
+
+          links = Links()
+          links.feed(fetch(INDEX, 3_000_000).decode("utf-8"))
+          if len(links.urls) != 1:
+              raise ValueError("Official IBKR USA link not uniquely found")
+          url = next(iter(links.urls))
+          raw = fetch(url, 10_000_000)
+          result = inspect(raw)
+          result.update(source_url=url, sha256=hashlib.sha256(raw).hexdigest(),
+                        downloaded_utc=datetime.now(timezone.utc).isoformat())
+          report = json.dumps(result, indent=2, ensure_ascii=False)
+          Path("ibkr-zero-diagnostic.json").write_text(report, encoding="utf-8")
+
+          print("IBKR snapshot:", result["snapshot"])
+          print("USD counts:", result["usd_counts"])
+          print("Explicit zeros:", result["explicit_zero_count"])
+          for symbol, item in result["watch"].items():
+              print(symbol, json.dumps(item, ensure_ascii=False))
+          with open(__import__("os").environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("## IBKR Zero Diagnostic\n\n")
+              f.write("Snapshot: " + result["snapshot"] + " (timezone unverified)\n\n")
+              f.write("Explicit USD zeros: " + str(result["explicit_zero_count"]) + "\n\n")
+              for symbol, item in result["watch"].items():
+                  f.write("- " + symbol + ": " + item["status"] + "\n")
+              f.write("\nAbsent does not mean zero. See JSON for raw selected values.\n")
+          PY
+
+      - name: Save diagnostic report
+        uses: actions/upload-artifact@v4
+        with:
+          name: ibkr-zero-diagnostic-v36
+          path: ibkr-zero-diagnostic.json
+          if-no-files-found: error
+          retention-days: 7
