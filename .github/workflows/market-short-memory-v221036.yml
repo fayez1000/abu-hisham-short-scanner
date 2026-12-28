@@ -1,0 +1,222 @@
+
+name: Abu Hisham V36 Short Memory
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-short-memory-v36
+  cancel-in-progress: false
+
+jobs:
+  short-memory:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Run independent short memory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import re, json, hashlib, os, subprocess
+          from collections import Counter
+          from datetime import datetime, timezone, timedelta
+          from html.parser import HTMLParser
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.parse import urljoin, urlsplit
+          from pathlib import Path
+
+          INDEX = "https://www.interactivebrokers.com/en/shortstock/shortstock_files.php"
+          WATCH = ("MRNO", "COOT", "CETX", "VWAV")
+          LIMIT = 10000
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          def fetch(url, limit):
+              req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept-Encoding": "identity"})
+              with build_opener(NoRedirect()).open(req, timeout=30) as response:
+                  raw = response.read(limit + 1)
+                  if response.status != 200 or not 0 < len(raw) <= limit:
+                      raise ValueError("Invalid source response")
+              return raw
+
+          class Links(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.urls = set()
+
+              def handle_starttag(self, tag, attrs):
+                  if tag != "a":
+                      return
+                  url = urljoin(INDEX, dict(attrs).get("href") or "")
+                  p = urlsplit(url)
+                  if (p.scheme, p.netloc, p.path, p.fragment) == ("https", "www.interactivebrokers.com", "/shortstock/usa.txt", ""):
+                      if not p.query or re.fullmatch(r"v=[A-Za-z0-9_-]{1,128}", p.query):
+                          self.urls.add(url)
+
+          def split(line):
+              return line.removesuffix("|").split("|")
+
+          VERSION = "V2.2.10.36-MEMORY-1"
+          WORKFLOW = "market-short-memory-v221036.yml"
+          ARTIFACT = "abu-hisham-short-memory-v221036"
+
+          def parse(raw):
+              lines = [x for x in raw.decode("utf-8-sig").splitlines() if x.strip()]
+              if len(lines) < 4 or not lines[0].startswith("#BOF|"):
+                  raise ValueError("Invalid source header")
+              stamp = "|".join(split(lines[0])[1:])
+              datetime.strptime(stamp, "%Y.%m.%d|%H:%M:%S")
+              cols = split(lines[1].removeprefix("#"))
+              body = lines[2:-1]
+              if len(cols) != len(set(cols)) or not {"SYM","CUR","CON","FIGI","AVAILABLE","FEERATE","NAME"} <= set(cols):
+                  raise ValueError("Invalid source columns")
+              if split(lines[-1]) != ["#EOF", str(len(body))]:
+                  raise ValueError("Source row count mismatch")
+              rows = []
+              for line in body:
+                  parts = split(line)
+                  if len(parts) != len(cols) or line.startswith("#"):
+                      raise ValueError("Invalid row")
+                  r = dict(zip(cols, parts))
+                  value = r["AVAILABLE"].strip()
+                  n = int(value) if re.fullmatch(r"[0-9]{1,15}", value) else None
+                  status = ("EXPLICIT_ZERO" if n == 0 else "LOW_AVAILABLE" if n is not None and n <= LIMIT
+                            else "ABOVE_LIMIT" if n is not None else "LOWER_BOUND" if re.fullmatch(r">\d+", value) else "UNKNOWN")
+                  rows.append(dict(symbol=r["SYM"].strip().upper(), currency=r["CUR"].strip(), conid=r["CON"].strip(),
+                                   figi=r["FIGI"].strip(), name=r["NAME"], available=n, available_raw=value,
+                                   ctb_raw=r["FEERATE"], status=status))
+              if not rows:
+                  raise ValueError("Empty snapshot")
+              return stamp, rows
+
+          def key(r):
+              return r["currency"] + ":" + r["conid"] if r["currency"] and re.fullmatch(r"[0-9]+", r["conid"]) and int(r["conid"]) > 0 else None
+
+          def previous():
+              cmd = ["gh","run","list","--repo",os.environ["GITHUB_REPOSITORY"],"--workflow",WORKFLOW,
+                     "--branch","main","--status","success","--limit","10","--json","databaseId"]
+              runs = json.loads(subprocess.check_output(cmd, text=True))
+              ids = [str(r["databaseId"]) for r in runs if str(r["databaseId"]) != os.environ["GITHUB_RUN_ID"]]
+              if not ids:
+                  return None, None
+              subprocess.run(["gh","run","download",ids[0],"--repo",os.environ["GITHUB_REPOSITORY"],
+                              "--name",ARTIFACT,"--dir","previous-memory"], check=True)
+              old = json.loads(Path("previous-memory/state.json").read_text())
+              if old["version"] != VERSION or not isinstance(old["state"], dict):
+                  raise ValueError("Incompatible memory")
+              return old, ids[0]
+
+          def compare(stamp, digest, rows, old, now):
+              groups = {}
+              for r in rows:
+                  k = key(r)
+                  if k:
+                      groups.setdefault(k, []).append(r)
+              state = {}
+              events = []
+              mode = "BASELINE" if old is None else "NEW_SNAPSHOT"
+              if old:
+                  if stamp < old["snapshot"] or (stamp == old["snapshot"] and digest != old["sha256"]):
+                      raise ValueError("Source chronology conflict; previous memory preserved")
+                  if len(rows) < old["total_rows"] * 0.8:
+                      raise ValueError("Source row count dropped >20%; previous memory preserved")
+                  if stamp == old["snapshot"] and digest == old["sha256"]:
+                      return old["state"], [], "DUPLICATE_SNAPSHOT"
+              prior = old["state"] if old else {}
+              cutoff = datetime.fromisoformat(now) - timedelta(days=90)
+              def event(status, a, b=None, drop=None):
+                  ref = b or a
+                  events.append(dict(status=status, symbol=ref["symbol"], currency=ref["currency"], conid=ref["conid"],
+                                     previous_available=a["available"] if a else None, current_available=b["available"] if b else None,
+                                     current_status=b["status"] if b else "ABSENT_IN_FILE", drop_pct=drop,
+                                     detected_utc=now, source_snapshot=stamp))
+              for k, group in groups.items():
+                  prev = prior.get(k)
+                  if len(group) != 1:
+                      if prev:
+                          state[k] = dict(prev, ambiguous=True)
+                      continue
+                  r = group[0]
+                  a = prev["row"] if prev else None
+                  changed = bool(a and (a["symbol"] != r["symbol"] or
+                                 (a["figi"] and r["figi"] and a["figi"] != r["figi"])))
+                  if changed:
+                      event("IDENTITY_CHANGE_REVIEW", a, r)
+                  elif prev and not prev.get("ambiguous") and prev["missing_since"]:
+                      event("SHORT_RETURNED" if r["available"] is not None and r["available"] > 0 else "REAPPEARED_REVIEW", a, r)
+                  elif prev and not prev.get("ambiguous") and a["available"] == 0 and r["available"] is not None and r["available"] > 0:
+                      event("SHORT_RETURNED", a, r)
+                  elif prev and not prev.get("ambiguous") and a["available"] is not None and a["available"] > 0 and r["available"] is not None:
+                      drop = 100 * (a["available"] - r["available"]) / a["available"]
+                      if drop >= 80 and 0 < r["available"] <= LIMIT:
+                          event("SHORT_DROP", a, r, round(drop, 2))
+                  if r["available"] == 0 and not changed and (not a or a["available"] != 0 or prev.get("ambiguous") or prev["missing_since"]):
+                      event("EXPLICIT_ZERO", a, r)
+                  state[k] = dict(row=r, last_seen=now, missing_since=None, ambiguous=False)
+              symbols_now = {(r["currency"], r["symbol"]) for r in rows}
+              for k, prev in prior.items():
+                  if k in groups:
+                      continue
+                  if datetime.fromisoformat(prev["last_seen"]) < cutoff:
+                      continue
+                  # A symbol still present under another/invalid identifier is not proof of absence.
+                  a = prev["row"]
+                  if (a["currency"], a["symbol"]) in symbols_now:
+                      state[k] = dict(prev, ambiguous=True)
+                      continue
+                  if not prev["missing_since"] and not prev.get("ambiguous"):
+                      event("DISAPPEARED", a)
+                  state[k] = dict(prev, missing_since=prev["missing_since"] or now)
+              return state, events, mode
+
+          def main():
+              links = Links()
+              links.feed(fetch(INDEX, 3_000_000).decode("utf-8"))
+              if len(links.urls) != 1:
+                  raise ValueError("Official IBKR USA link not uniquely found")
+              url = next(iter(links.urls))
+              raw = fetch(url, 10_000_000)
+              stamp, rows = parse(raw)
+              now = datetime.now(timezone.utc).isoformat()
+              digest = hashlib.sha256(raw).hexdigest()
+              old, prior_run = previous()
+              state, events, mode = compare(stamp, digest, rows, old, now)
+              watch = {s: [r for r in rows if r["symbol"] == s] for s in WATCH}
+              counts = Counter(r["status"] for r in rows if r["currency"] == "USD")
+              report = dict(version=VERSION, mode=mode, snapshot=stamp, source_timezone_verified=False,
+                            retrieved_utc=now, sha256=digest, prior_run=prior_run, total_rows=len(rows),
+                            usd_counts=dict(counts), event_counts=dict(Counter(e["status"] for e in events)),
+                            watch=watch, watched_events=[e for e in events if e["symbol"] in WATCH],
+                            identity_untracked_rows=sum(not key(r) for r in rows),
+                            ambiguous_identity_groups=sum(v > 1 for v in Counter(key(r) for r in rows if key(r)).values()),
+                            missing_tracked=sum(bool(v["missing_since"]) for v in state.values()),
+                            events=events, note="Absence is not zero. No market cap or SEC verification.")
+              out = Path("memory-output")
+              out.mkdir(exist_ok=True)
+              for name, value in (("report.json",report),("snapshot.json",dict(snapshot=stamp,sha256=digest,source=url,rows=rows)),
+                                  ("state.json",dict(version=VERSION,snapshot=stamp,sha256=digest,total_rows=len(rows),state=state))):
+                  (out/name).write_text(json.dumps(value,ensure_ascii=False,separators=(",",":")),encoding="utf-8")
+              print(json.dumps({k:v for k,v in report.items() if k!="events"},ensure_ascii=False,indent=2))
+              with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as f:
+                  f.write("## V36 Short Memory\n\n")
+                  f.write(f"Mode: {mode}\n\nSnapshot: {stamp} (timezone unverified)\n\n")
+                  f.write("Events: " + str(report["event_counts"]) + "\n\nAbsent does not mean zero. See artifact.\n")
+
+          if __name__ == "__main__":
+              main()
+          PY
+      - name: Save snapshot and memory
+        uses: actions/upload-artifact@v4
+        with:
+          name: abu-hisham-short-memory-v221036
+          path: memory-output/
+          if-no-files-found: error
+          retention-days: 90
