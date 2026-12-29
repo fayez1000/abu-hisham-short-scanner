@@ -1,0 +1,613 @@
+name: Abu Hisham V36 Historical Recovery
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  recover:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Recover historical observations
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+        run: |
+          python3 - <<'PYCODE'
+          import csv, json, os, subprocess
+          from collections import Counter, defaultdict
+          from datetime import datetime, timedelta
+          from pathlib import Path
+
+          WATCH = {"MRNO", "COOT", "CETX", "VRAX", "VWAV"}
+          FMT = "%Y.%m.%d|%H:%M:%S"
+          VERSION = "V36-HISTORICAL-RECOVERY-1"
+
+          def read(p):
+              return json.loads(Path(p).read_text())
+
+          def stamp(s):
+              return datetime.strptime(s, FMT)
+
+          def utc(s):
+              t = datetime.fromisoformat(s)
+
+              if t.tzinfo is None:
+                  raise ValueError("Missing retrieval timezone")
+
+              return t
+
+          def identity(r):
+              c = str(r.get("conid", ""))
+
+              if (
+                  r.get("currency") == "USD"
+                  and c.isdigit()
+                  and int(c) > 0
+                  and r.get("symbol")
+              ):
+                  return (
+                      c,
+                      r["symbol"],
+                      r.get("figi") or ""
+                  )
+
+              return None
+
+          def validate_memory(folder):
+
+              s, r, m = [
+                  read(folder / n)
+                  for n in (
+                      "snapshot.json",
+                      "report.json",
+                      "state.json"
+                  )
+              ]
+
+              if not (
+                  r["version"] == m["version"] == "V2.2.10.36-MEMORY-1"
+                  and s["snapshot"] == r["snapshot"] == m["snapshot"]
+                  and s["sha256"] == r["sha256"] == m["sha256"]
+                  and len(s["rows"]) == r["total_rows"] == m["total_rows"] > 0
+              ):
+                  raise ValueError("Memory files disagree")
+
+              stamp(s["snapshot"])
+              utc(r["retrieved_utc"])
+
+              return s, r, m
+
+          def recover(old_files, memory_folders, coverage):
+
+              latest, report, state = validate_memory(
+                  memory_folders[0]
+              )
+
+              t = utc(report["retrieved_utc"])
+
+              cutoff = t - timedelta(days=90)
+
+              newest = stamp(latest["snapshot"])
+
+              seen_hash = {
+                  latest["snapshot"]: latest["sha256"]
+              }
+
+              historical = {}
+              markets = {}
+              events = {}
+
+              accepted = []
+              skipped = []
+
+              def remember(
+                  r, at, origin,
+                  available, time_type
+              ):
+
+                  k = identity(r)
+
+                  if (
+                      not k
+                      or type(available) is not int
+                      or available < 0
+                  ):
+                      return
+
+                  value = dict(
+                      symbol=k[1],
+                      conid=k[0],
+                      figi=k[2],
+                      previous_available=available,
+                      observation_utc=at.isoformat(),
+                      observation_type=time_type,
+                      origin=origin
+                  )
+
+                  if (
+                      k not in historical
+                      or at > utc(
+                          historical[k]["observation_utc"]
+                      )
+                  ):
+                      historical[k] = value
+
+              for file in old_files:
+
+                  a = read(file)
+                  s = a["summary"]
+
+                  at = utc(s["ibkr_retrieved_utc"])
+                  source = s["ibkr_snapshot"]
+
+                  if (
+                      s["version"] != "MARKET-SHORT-FINAL-OPERATIONAL-V2.2.10.35"
+                      or not s["ibkr_snapshot_date_ok"]
+                      or len(a["low_short_identity_ledger"]) != s["low_short_rows"]
+                      or len(latest["rows"]) < .8 * s["ibkr_total_rows"]
+                      or not cutoff <= at <= t
+                      or stamp(source) > newest
+                  ):
+                      skipped.append(dict(
+                          run=file.parent.name,
+                          reason="V35_INELIGIBLE_REPORT"
+                      ))
+                      continue
+
+                  if (
+                      source in seen_hash
+                      and seen_hash[source] != s["ibkr_sha256"]
+                  ):
+                      raise ValueError(
+                          "Conflicting IBKR snapshot hashes"
+                      )
+
+                  seen_hash[source] = s["ibkr_sha256"]
+
+                  accepted.append(dict(
+                      run=file.parent.name,
+                      kind="V35",
+                      snapshot=source,
+                      retrieved_utc=at.isoformat()
+                  ))
+
+                  counts = Counter(
+                      identity(r)
+                      for r in a["low_short_identity_ledger"]
+                  )
+
+                  for r in a["low_short_identity_ledger"]:
+
+                      if (
+                          counts[identity(r)] == 1
+                          and type(r.get("available")) is int
+                          and 0 <= r["available"] <= 10000
+                      ):
+                          remember(
+                              r,
+                              at,
+                              "V35_LOW:" + source,
+                              r["available"],
+                              "RETRIEVAL_TIME"
+                          )
+
+                  for item in a["market_rows"]:
+
+                      k = identity(item["source"])
+                      m = item["market"]
+
+                      if (
+                          k
+                          and k[2]
+                          and counts[k] == 1
+                          and (
+                              k not in markets
+                              or at > markets[k][0]
+                          )
+                      ):
+                          markets[k] = (at, m, source)
+
+              for folder in memory_folders:
+
+                  s, r, m = validate_memory(folder)
+
+                  at = utc(r["retrieved_utc"])
+                  source = s["snapshot"]
+
+                  if (
+                      not cutoff <= at <= t
+                      or stamp(source) > newest
+                      or len(latest["rows"]) < .8 * len(s["rows"])
+                  ):
+                      skipped.append(dict(
+                          run=folder.name,
+                          reason="V36_INELIGIBLE_REPORT"
+                      ))
+                      continue
+
+                  if (
+                      source in seen_hash
+                      and seen_hash[source] != s["sha256"]
+                  ):
+                      raise ValueError(
+                          "Conflicting IBKR snapshot hashes"
+                      )
+
+                  seen_hash[source] = s["sha256"]
+
+                  accepted.append(dict(
+                      run=folder.name,
+                      kind="V36",
+                      snapshot=source,
+                      retrieved_utc=at.isoformat()
+                  ))
+
+                  for e in r["events"]:
+
+                      if e["currency"] == "USD":
+
+                          ek = json.dumps(
+                              e,
+                              sort_keys=True
+                          )
+
+                          events[ek] = e
+
+                  counts = Counter(
+                      identity(x)
+                      for x in s["rows"]
+                  )
+
+                  if folder != memory_folders[0]:
+
+                      for x in s["rows"]:
+
+                          if counts[identity(x)] == 1:
+
+                              remember(
+                                  x,
+                                  at,
+                                  "V36_FULL:" + source,
+                                  x["available"],
+                                  "RETRIEVAL_TIME"
+                              )
+
+              for v in state["state"].values():
+
+                  at = utc(v["last_seen"])
+
+                  if (
+                      v.get("missing_since")
+                      and not v.get("ambiguous")
+                      and cutoff <= at <= t
+                  ):
+                      remember(
+                          v["row"],
+                          at,
+                          "V36_MEMORY",
+                          v["row"]["available"],
+                          "LAST_SEEN_TIME"
+                      )
+
+              conids = defaultdict(list)
+              symbols = defaultdict(list)
+
+              historical_keys = defaultdict(set)
+
+              for k in historical:
+
+                  historical_keys[k[0]].add(
+                      (k[1], k[2])
+                  )
+
+              for x in latest["rows"]:
+
+                  if (
+                      x.get("currency") == "USD"
+                      and x.get("symbol")
+                  ):
+                      symbols[x["symbol"]].append(x)
+
+                  k = identity(x)
+
+                  if k:
+                      conids[k[0]].append(x)
+
+              rows = []
+
+              for k, h in historical.items():
+
+                  hits = conids[k[0]]
+                  same_symbol = symbols[k[1]]
+
+                  if not hits and not same_symbol:
+
+                      status = "ABSENT_NOT_ZERO" if (
+                          k[2]
+                          and len(historical_keys[k[0]]) == 1
+                      ) else "ABSENT_IDENTITY_REVIEW"
+
+                  elif (
+                      len(hits) != 1
+                      or len(same_symbol) != 1
+                      or not k[2]
+                      or identity(hits[0]) != k
+                  ):
+                      status = "IDENTITY_REVIEW"
+
+                  else:
+                      continue
+
+                  _, m, market_snapshot = markets.get(
+                      k,
+                      (None, {}, None)
+                  )
+
+                  cap = m.get("market_cap")
+
+                  passed = (
+                      status == "ABSENT_NOT_ZERO"
+                      and 0 <= h["previous_available"] <= 10000
+                      and m.get("identity_match") is True
+                      and m.get("quote_fresh") is True
+                      and m.get("currency") == "USD"
+                      and m.get("quote_type") == "EQUITY"
+                      and m.get("exchange") in {
+                          "NASDAQ",
+                          "NYSE",
+                          "NYSEAMERICAN"
+                      }
+                      and type(cap) in (int,float)
+                      and 0 < cap < 5000000
+                  )
+
+                  rows.append(dict(
+                      h,
+                      status=status,
+                      current_available=None,
+                      historical_cap=cap,
+                      historical_quote_date=m.get("quote_date"),
+                      historical_exchange=m.get("exchange"),
+                      market_snapshot=market_snapshot,
+                      market_review="HISTORICAL_MATCH_RECHECK"
+                      if passed else "MARKET_RECHECK_REQUIRED"
+                  ))
+
+              rows.sort(key=lambda r:(
+                  r["market_review"] != "HISTORICAL_MATCH_RECHECK",
+                  r["symbol"],
+                  r["conid"]
+              ))
+
+              return dict(
+                  version=VERSION,
+                  snapshot=latest["snapshot"],
+                  retrieved_utc=t.isoformat(),
+                  window_days=90,
+                  coverage=coverage,
+                  accepted=accepted,
+                  skipped=skipped,
+                  unique_source_snapshots=len(seen_hash),
+                  historical_identities=len(historical),
+                  counts=dict(Counter(
+                      x["status"] for x in rows
+                  )),
+                  rows=rows,
+                  memory_events=list(events.values()),
+                  watch={
+                      s: {
+                          "current_rows": symbols[s],
+                          "historical_rows": [
+                              v
+                              for k,v in historical.items()
+                              if k[1] == s
+                          ]
+                      }
+                      for s in sorted(WATCH)
+                  },
+                  note="V35 only records low borrow inventory. Missing is not zero. Market evidence is historical."
+              )
+
+          def collect():
+
+              repo = os.environ["GITHUB_REPOSITORY"]
+
+              coverage = []
+              groups = []
+
+              for workflow, artifact, kind in [
+                  (
+                      "market-short-final-operational-v221035.yml",
+                      "abu-hisham-short-final-v221035",
+                      "V35"
+                  ),
+                  (
+                      "market-short-memory-v221036.yml",
+                      "abu-hisham-short-memory-v221036",
+                      "V36"
+                  )
+              ]:
+
+                  runs = json.loads(
+                      subprocess.check_output(
+                          [
+                              "gh",
+                              "run",
+                              "list",
+                              "--repo", repo,
+                              "--workflow", workflow,
+                              "--branch", "main",
+                              "--status", "success",
+                              "--limit", "20",
+                              "--json", "databaseId,createdAt"
+                          ],
+                          text=True
+                      )
+                  )
+
+                  found = []
+
+                  for i, run in enumerate(runs):
+
+                      rid = str(run["databaseId"])
+
+                      folder = Path("history") / kind / rid
+
+                      result = subprocess.run([
+                          "gh",
+                          "run",
+                          "download",
+                          rid,
+                          "--repo", repo,
+                          "--name", artifact,
+                          "--dir", str(folder)
+                      ])
+
+                      coverage.append(dict(
+                          kind=kind,
+                          run=rid,
+                          downloaded=result.returncode == 0
+                      ))
+
+                      if result.returncode == 0:
+
+                          found.append(
+                              folder / "abu-hisham-short-final-v221035.json"
+                              if kind == "V35"
+                              else folder
+                          )
+
+                      elif kind == "V36" and i == 0:
+
+                          raise RuntimeError(
+                              "Latest V36 artifact unavailable"
+                          )
+
+                  groups.append(found)
+
+              if not groups[0] or not groups[1]:
+
+                  raise RuntimeError(
+                      "Both V35 and V36 history required"
+                  )
+
+              return recover(*groups, coverage)
+
+          def save(result):
+
+              out = Path("recovery-report")
+              out.mkdir(exist_ok=True)
+
+              (out/"recovery.json").write_text(
+                  json.dumps(
+                      result,
+                      indent=2,
+                      allow_nan=False
+                  )
+              )
+
+              fields = [
+                  "symbol",
+                  "conid",
+                  "figi",
+                  "previous_available",
+                  "observation_utc",
+                  "observation_type",
+                  "origin",
+                  "status",
+                  "current_available",
+                  "historical_cap",
+                  "historical_quote_date",
+                  "historical_exchange",
+                  "market_snapshot",
+                  "market_review"
+              ]
+
+              with (out/"recovery.csv").open(
+                  "w", newline=""
+              ) as f:
+
+                  w = csv.DictWriter(
+                      f,
+                      fieldnames=fields
+                  )
+
+                  w.writeheader()
+                  w.writerows(result["rows"])
+
+              matches = [
+                  r for r in result["rows"]
+                  if r["market_review"] == "HISTORICAL_MATCH_RECHECK"
+              ]
+
+              lines = [
+                  "# V36 Historical Recovery",
+                  "",
+                  f"Latest snapshot: {result['snapshot']}",
+                  f"Accepted artifacts: {len(result['accepted'])}",
+                  f"Download failures: {sum(not x['downloaded'] for x in result['coverage'])}",
+                  f"Excluded reports: {len(result['skipped'])}",
+                  f"Unique source snapshots: {result['unique_source_snapshots']}",
+                  f"Counts: {result['counts']}",
+                  f"Historical matches for recheck: {len(matches)}",
+                  "Absence is not zero. All market estimates need rechecking.",
+                  "",
+                  "| Symbol | Last known shares | Historical cap | Status |",
+                  "|---|---:|---:|---|"
+              ]
+
+              for r in matches[:100]:
+
+                  lines.append(
+                      "| " + " | ".join(
+                          str(r[k]) for k in (
+                              "symbol",
+                              "previous_available",
+                              "historical_cap",
+                              "status"
+                          )
+                      ) + " |"
+                  )
+
+              lines += ["", "## Watch"]
+
+              for sym, v in result["watch"].items():
+
+                  lines.append(
+                      f"- {sym}: current records {len(v['current_rows'])}; historical records {len(v['historical_rows'])}"
+                  )
+
+              md = "\n".join(lines) + "\n"
+
+              (out/"report.md").write_text(md)
+
+              with open(
+                  os.environ["GITHUB_STEP_SUMMARY"],
+                  "a"
+              ) as f:
+
+                  f.write(md)
+
+              print(md)
+
+          if __name__ == "__main__":
+
+              save(collect())
+
+          PYCODE
+
+      - name: Save recovery reports
+        uses: actions/upload-artifact@v6
+
+        with:
+          name: abu-hisham-short-recovery-v221036
+          path: recovery-report/
+          retention-days: 90
+          if-no-files-found: error
