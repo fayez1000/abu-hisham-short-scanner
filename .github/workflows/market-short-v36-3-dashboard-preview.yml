@@ -1,0 +1,1199 @@
+name: Abu Hisham V36.3 Unified Dashboard Preview
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  preview:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download matching reports
+        run: |
+          set -eu
+
+          latest() {
+            gh run list --repo "$GITHUB_REPOSITORY" --workflow "$1" --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId'
+          }
+
+          BASE=$(latest market-short-current-v2210361.yml)
+          REVIEW=$(latest market-short-v36-2-absent-review.yml)
+
+          test -n "$BASE"
+          test -n "$REVIEW"
+
+          gh run download "$BASE" --repo "$GITHUB_REPOSITORY" --name abu-hisham-short-current-v2210361 --dir base
+
+          gh run download "$REVIEW" --repo "$GITHUB_REPOSITORY" --name abu-hisham-short-v36-2-absent-review --dir review
+
+          echo "BASE_RUN=$BASE" >> "$GITHUB_ENV"
+          echo "REVIEW_RUN=$REVIEW" >> "$GITHUB_ENV"
+
+      - name: Validate and build unified preview
+        run: |
+          python3 - <<'PY'
+          import json, os, hashlib, math
+          from pathlib import Path
+          from collections import Counter
+
+          def require(ok,msg):
+              if not ok:
+                  raise ValueError(msg)
+
+          def read(path):
+              return json.loads(Path(path).read_text())
+
+          def positive(x):
+              return type(x) in (int,float) and math.isfinite(x) and x>0
+
+          def low(x):
+              return type(x) is int and 0<=x<=10000
+
+          def identity(r):
+              return (
+                  r["symbol"],
+                  r.get("conid"),
+                  r.get("figi")
+              )
+
+          d=read("base/current.json")
+          a=read("review/report.json")
+          s=d["summary"]
+          t=a["summary"]
+
+          exchanges=(
+              "NASDAQ",
+              "NYSE",
+              "NYSE AMERICAN"
+          )
+
+          require(
+              s["version"]=="V36.1-CURRENT-MARKET-1",
+              "Wrong base version"
+          )
+
+          require(
+              t["version"]=="V36.2-ABSENT-MARKET-REVIEW-1",
+              "Wrong review version"
+          )
+
+          require(
+              str(t["base_run"])==os.environ["BASE_RUN"],
+              "Run V36.2 again: reports do not match"
+          )
+
+          for k in (
+              "ibkr_snapshot",
+              "ibkr_retrieved_utc"
+          ):
+              require(
+                  s[k]==t[k],
+                  "Snapshot mismatch: "+k
+              )
+
+          require(
+              hashlib.sha256(
+                  Path("base/ibkr-usa.txt").read_bytes()
+              ).hexdigest()==s["ibkr_sha256"],
+              "Raw source hash mismatch"
+          )
+
+          require(
+              s["source_dates_ok"] is True
+              and s["source_dates_ok_at_report"] is True,
+              "Base source rejected"
+          )
+
+          require(
+              s["max_short_inclusive"]==10000
+              and s["market_cap_limit_usd"]==5000000
+              and s["market_cap_limit_exclusive"] is True,
+              "Wrong filters"
+          )
+
+          for k,n in (
+              ("candidates","provider_candidates"),
+              ("market_rows","market_queue"),
+              ("unresolved_market","unresolved_market"),
+              ("low_short_identity_ledger","low_short_rows"),
+              ("unknown_availability_rows","unknown_availability"),
+              ("verified_matches","final_verified_matches")
+          ):
+              require(
+                  len(d[k])==s[n],
+                  "Count mismatch: "+k
+              )
+
+          require(
+              dict(Counter(r["status"] for r in d["watch"]))
+              ==s["watch_counts"],
+              "Watch count mismatch"
+          )
+
+          require(
+              all(
+                  low(r["available"])
+                  and r["currency"]=="USD"
+                  for r in d["low_short_identity_ledger"]
+              ),
+              "Invalid low ledger"
+          )
+
+          require(
+              all(
+                  r["available"] is None
+                  for r in d["unknown_availability_rows"]
+              ),
+              "Invalid unknown availability"
+          )
+
+          absent={
+              identity(r["tracking_identity"]):r
+              for r in d["watch"]
+              if r["status"]=="ABSENT_NOT_ZERO"
+          }
+
+          rr=a["rows"]
+
+          require(
+              len(absent)==len(rr)==t["absent_rows"],
+              "Absent count mismatch"
+          )
+
+          require(
+              set(absent)=={identity(r) for r in rr},
+              "Absent identity mismatch"
+          )
+
+          require(
+              dict(Counter(r["review_status"] for r in rr))
+              ==t["review_counts"],
+              "Review count mismatch"
+          )
+
+          require(
+              sum(r["eligible"] is True for r in rr)
+              ==t["eligible_rows"],
+              "Eligibility count mismatch"
+          )
+
+          require(
+              t["current_matches"]==t["financially_verified"]==0,
+              "Invalid absent matches"
+          )
+
+          for r in rr:
+
+              h=absent[identity(r)]["history"]
+
+              require(
+                  r["available"] is None
+                  and r["ctb_pct"] is None
+                  and r["current_match"] is False
+                  and r["verified"] is False
+                  and r["short_status"]=="ABSENT_NOT_ZERO",
+                  "Absent promoted to match"
+              )
+
+              require(
+                  low(r["previous_available"])
+                  and r["previous_available"]==h["previous_available"]
+                  and r["observation_utc"]==h["observation_utc"]
+                  and r["source_snapshot"]==h["source_snapshot"],
+                  "History mismatch"
+              )
+
+              if r["review_status"]=="CAP_BELOW_LIMIT_SHORT_UNKNOWN":
+
+                  require(
+                      r["eligible"] is True
+                      and r["exchange"] in exchanges
+                      and positive(r["market_cap_usd"])
+                      and r["market_cap_usd"]<5000000
+                      and positive(r["price_usd"])
+                      and r["quote_utc"],
+                      "Invalid absent market review"
+                  )
+
+          for r in d["candidates"]:
+
+              require(
+                  low(r["short_available"])
+                  and positive(r["provider_cap_usd"])
+                  and r["provider_cap_usd"]<5000000
+                  and positive(r["price_usd"])
+                  and r["exchange"] in exchanges
+                  and r["verified"] is False,
+                  "Invalid candidate"
+              )
+
+          def row(
+              symbol,
+              status,
+              qty=None,
+              ctb=None,
+              price=None,
+              cap=None,
+              prev=None,
+              oldctb=None,
+              exchange=None,
+              quote=None,
+              observed=None,
+              sec=None,
+              origin=None,
+              eventqty=None,
+              drop=None
+          ):
+              return [
+                  symbol,
+                  qty,
+                  ctb,
+                  price,
+                  cap,
+                  status,
+                  prev,
+                  oldctb,
+                  exchange,
+                  quote,
+                  observed,
+                  sec,
+                  origin,
+                  eventqty,
+                  drop
+              ]
+
+          def candidate(r):
+
+              return row(
+                  r["symbol"],
+                  r.get("tier",r.get("market_status")),
+                  r["short_available"],
+                  r.get("ctb_pct"),
+                  r.get("price_usd"),
+                  r.get("provider_cap_usd"),
+                  exchange=r.get("exchange"),
+                  quote=r.get("quote_utc"),
+                  observed=s["ibkr_retrieved_utc"],
+                  sec=r.get("sec_estimate_usd"),
+                  origin=r.get("quote_origin")
+              )
+
+          def missing(r):
+
+              return row(
+                  r["symbol"],
+                  r["review_status"],
+                  price=r["price_usd"],
+                  cap=r["market_cap_usd"],
+                  prev=r["previous_available"],
+                  oldctb=r["previous_ctb_pct"],
+                  exchange=r["exchange"],
+                  quote=r["quote_utc"],
+                  observed=r["observation_utc"],
+                  origin=r["source_snapshot"]
+              )
+
+          def watched(r):
+
+              h=r.get("history") or {}
+
+              return row(
+                  r["symbol"],
+                  r["status"],
+                  r.get("available"),
+                  r.get("ctb_pct"),
+                  prev=h.get("previous_available"),
+                  exchange=r.get("listing_exchange"),
+                  observed=h.get("observation_utc"),
+                  origin=h.get("source_snapshot")
+              )
+
+          market={
+              r["source"]["row_id"]:r
+              for r in d["market_rows"]
+          }
+
+          def ledger(r):
+
+              m=market.get(r["row_id"],{})
+              q=m.get("market") or {}
+
+              return row(
+                  r["symbol"],
+                  m.get("status",r["status"]),
+                  r["available"],
+                  r.get("ctb_pct"),
+                  q.get("price"),
+                  q.get("market_cap"),
+                  exchange=r.get("exchange"),
+                  quote=q.get("quote_utc"),
+                  observed=s["ibkr_retrieved_utc"],
+                  origin=m.get("quote_origin")
+              )
+
+          tabs={
+
+              "matches":[
+                  candidate(r)
+                  for r in d["candidates"]
+              ],
+
+              "absent_low":[
+                  missing(r)
+                  for r in rr
+                  if r["review_status"]
+                  =="CAP_BELOW_LIMIT_SHORT_UNKNOWN"
+              ],
+
+              "absent_all":[
+                  missing(r)
+                  for r in rr
+              ],
+
+              "verified":[
+                  candidate(r)
+                  for r in d["verified_matches"]
+              ],
+
+              "unresolved":[
+                  candidate(r)
+                  for r in d["unresolved_market"]
+              ],
+
+              "watch":[
+                  watched(r)
+                  for r in d["watch"]
+              ],
+
+              "zero":[
+                  ledger(r)
+                  for r in d["low_short_identity_ledger"]
+                  if r["available"]==0
+              ],
+
+              "market":[
+                  ledger(r)
+                  for r in d["low_short_identity_ledger"]
+                  if r["row_id"] in market
+              ],
+
+              "ledger":[
+                  ledger(r)
+                  for r in d["low_short_identity_ledger"]
+              ],
+
+              "unknown":[
+                  row(
+                      r["symbol"],
+                      "UNKNOWN_AVAILABILITY",
+                      ctb=r.get("ctb_pct"),
+                      observed=s["ibkr_retrieved_utc"]
+                  )
+                  for r in d["unknown_availability_rows"]
+              ],
+
+              "events":[
+                  row(
+                      r["symbol"],
+                      r["status"],
+                      prev=r.get("previous_available"),
+                      observed=r.get("detected_utc"),
+                      origin=r.get("source_snapshot"),
+                      eventqty=r.get("current_available"),
+                      drop=r.get("drop_pct")
+                  )
+                  for r in d["historical_memory_events"]
+              ]
+          }
+
+          payload=json.dumps(
+              {
+                  "tabs":tabs,
+                  "base":s["completed_utc"],
+                  "review":t["completed_utc"],
+                  "snapshot":s["ibkr_snapshot"],
+                  "retrieved":s["ibkr_retrieved_utc"],
+                  "base_run":os.environ["BASE_RUN"],
+                  "review_run":os.environ["REVIEW_RUN"],
+                  "held":t["market_access_held"]
+              },
+              ensure_ascii=False,
+              allow_nan=False,
+              separators=(",",":")
+          ).replace("<","\\u003c")
+
+          html="""<!doctype html>
+          <html lang="ar" dir="rtl">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>Abu Hisham V36.3 Preview</title>
+
+          <style>
+
+          *{
+            box-sizing:border-box
+          }
+
+          html,body{
+            margin:0;
+            max-width:100%;
+            overflow-x:clip;
+            background:#0e1522;
+            color:#e8effa;
+            font:16px system-ui,sans-serif
+          }
+
+          main{
+            max-width:1200px;
+            margin:auto;
+            padding:16px 12px
+          }
+
+          h1{
+            font-size:27px;
+            margin:4px 0
+          }
+
+          h2{
+            font-size:19px
+          }
+
+          p{
+            line-height:1.6;
+            color:#acbcd1
+          }
+
+          a{
+            color:#73d8ae
+          }
+
+          .brand{
+            color:#47d4a2;
+            font-weight:bold
+          }
+
+          .panel,.stat{
+            background:#152237;
+            border:1px solid #30435d;
+            border-radius:12px;
+            padding:12px;
+            margin:12px 0
+          }
+
+          .notice{
+            color:#f2d17b;
+            background:#28261e;
+            padding:12px;
+            border-radius:10px;
+            line-height:1.6
+          }
+
+          .stats{
+            display:grid;
+            grid-template-columns:repeat(2,minmax(0,1fr));
+            gap:8px
+          }
+
+          .stat{
+            margin:0
+          }
+
+          .stat strong{
+            display:block;
+            color:#47d4a2;
+            font-size:26px
+          }
+
+          .controls{
+            display:grid;
+            grid-template-columns:1fr 1fr;
+            gap:8px
+          }
+
+          input,select,button{
+            min-width:0;
+            width:100%;
+            background:#203149;
+            color:#e8effa;
+            border:1px solid #405672;
+            border-radius:8px;
+            padding:12px;
+            font:inherit
+          }
+
+          input{
+            grid-column:1/-1;
+            direction:ltr
+          }
+
+          button:disabled{
+            opacity:.4
+          }
+
+          .scroll{
+            direction:ltr;
+            position:relative;
+            overflow:auto;
+            max-height:65vh;
+            isolation:isolate;
+            overscroll-behavior:contain;
+            --w:100px
+          }
+
+          table{
+            direction:rtl;
+            table-layout:fixed;
+            border-collapse:separate;
+            border-spacing:0;
+            width:calc(var(--w)*4 + 1450px);
+            font-size:14px
+          }
+
+          th,td{
+            text-align:center;
+            padding:12px 4px;
+            border-bottom:1px solid #30435d;
+            overflow-wrap:anywhere
+          }
+
+          th{
+            position:sticky;
+            top:0;
+            z-index:3;
+            background:#203149
+          }
+
+          td:first-child{
+            position:sticky;
+            right:0;
+            z-index:2;
+            background:#152237;
+            color:#47d4a2;
+            font-weight:bold;
+            box-shadow:-1px 0 #30435d
+          }
+
+          th:first-child{
+            right:0;
+            z-index:4;
+            color:#47d4a2
+          }
+
+          th:nth-child(-n+4),
+          td:nth-child(-n+4){
+            white-space:nowrap;
+            overflow-wrap:normal
+          }
+
+          td:nth-child(-n+4){
+            direction:ltr;
+            font-variant-numeric:tabular-nums
+          }
+
+          td[colspan]{
+            position:static;
+            white-space:normal
+          }
+
+          .pages{
+            display:flex;
+            align-items:center;
+            gap:10px;
+            margin-top:12px
+          }
+
+          .pages button{
+            width:auto
+          }
+
+          .muted{
+            font-size:13px;
+            color:#acbcd1
+          }
+
+          @media(max-width:560px){
+
+            .scroll{
+              --w:calc((100vw - 50px)/4)
+            }
+
+            table{
+              font-size:12px
+            }
+
+            th,td{
+              padding:10px 2px
+            }
+
+          }
+
+          </style>
+          </head>
+
+          <body>
+          <main>
+
+          <div class="brand">
+          ABU HISHAM · V36.3
+          </div>
+
+          <h1>سكانر الشورت والذاكرة</h1>
+
+          <div class="notice">
+          معاينة مستقلة — لا تشغّل فحصاً جديداً.
+          الشورت من لقطة IBKR وليس لحظياً،
+          والبيانات السابقة لا تثبت الإتاحة الحالية.
+          — تعني غير معروف، وليست صفراً.
+          </div>
+
+          <p id="meta"></p>
+
+          <div id="stats" class="stats"></div>
+
+          <section class="panel">
+
+          <h2>نتائج الفحص</h2>
+
+          <div class="controls">
+
+          <input
+            id="search"
+            placeholder="ابحث برمز السهم"
+            aria-label="رمز السهم">
+
+          <select
+            id="tab"
+            aria-label="نوع النتائج">
+          </select>
+
+          <select
+            id="sort"
+            aria-label="الترتيب">
+
+          <option value="1">أقل شورت</option>
+          <option value="2">أعلى CTB</option>
+          <option value="4">أقل قيمة سوقية</option>
+          <option value="6">أقل شورت سابق</option>
+          <option value="14">أكبر انخفاض تاريخي</option>
+          <option value="0">رمز السهم</option>
+
+          </select>
+
+          </div>
+
+          <p id="count" role="status"></p>
+
+          <div
+            class="scroll"
+            id="port"
+            tabindex="0"
+            aria-label="جدول النتائج"
+            role="region">
+
+          <table dir="rtl">
+
+          <colgroup id="cols"></colgroup>
+
+          <thead>
+          <tr id="head"></tr>
+          </thead>
+
+          <tbody id="body"></tbody>
+
+          </table>
+
+          </div>
+
+          <div class="pages">
+
+          <button id="prev">السابق</button>
+          <span id="page"></span>
+          <button id="next">التالي</button>
+
+          </div>
+
+          <p class="muted">
+          رمز السهم ثابت أفقياً وعناوين الأعمدة ثابتة داخل الجدول.
+          مرّر أفقياً لرؤية الشورت السابق وCTB السابق وتوقيت البيانات.
+          </p>
+
+          </section>
+
+          <section class="panel">
+
+          <h2>الفحص اليدوي للاختبار</h2>
+
+          <p>
+          شغّل V36.1 أولاً،
+          ثم V36.2 بعد نجاحه،
+          ثم هذه المعاينة.
+          </p>
+
+          <p>
+
+          <a href="https://github.com/fayez1000/abu-hisham-short-scanner/actions/workflows/market-short-current-v2210361.yml">
+          فتح V36.1
+          </a>
+
+          ·
+
+          <a href="https://github.com/fayez1000/abu-hisham-short-scanner/actions/workflows/market-short-v36-2-absent-review.yml">
+          فتح V36.2
+          </a>
+
+          </p>
+
+          </section>
+
+          </main>
+
+          <script type="application/json" id="data">__DATA__</script>
+
+          <script>
+
+          const $=id=>document.getElementById(id);
+
+          const D=JSON.parse(
+            $('data').textContent
+          );
+
+          const T=D.tabs;
+
+          const labels={
+
+            matches:'مرشحون مبدئياً',
+
+            absent_low:'غائبة تحت 5M',
+
+            absent_all:'جميع الأسهم الغائبة',
+
+            verified:'مؤكدة مالياً',
+
+            unresolved:'سوق غير محسوم',
+
+            watch:'قائمة المتابعة',
+
+            zero:'صفر صريح',
+
+            market:'جميع فحوص السوق',
+
+            ledger:'سجل الإتاحة',
+
+            unknown:'إتاحة مجهولة',
+
+            events:'أحداث الذاكرة'
+
+          };
+
+          const status={
+
+            CAP_BELOW_LIMIT_SHORT_UNKNOWN:
+              'القيمة تحت 5M · الشورت مجهول',
+
+            CAP_AT_OR_ABOVE_LIMIT:
+              'القيمة 5M أو أكثر',
+
+            LISTING_REVIEW:
+              'الإدراج يحتاج مراجعة',
+
+            ABSENT_NOT_ZERO:
+              'غائب — ليس صفراً',
+
+            NOT_IN_SOURCE:
+              'غير موجود بالمصدر',
+
+            LOW_AVAILABLE:
+              'ضمن حد الإتاحة',
+
+            ABOVE_LIMIT:
+              'فوق حد الإتاحة',
+
+            AVAILABILITY_UNKNOWN:
+              'إتاحة مجهولة',
+
+            UNKNOWN_AVAILABILITY:
+              'إتاحة مجهولة',
+
+            EXPLICIT_ZERO:
+              'صفر صريح',
+
+            IDENTITY_REVIEW:
+              'هوية للمراجعة',
+
+            INSUFFICIENT_EVIDENCE_REVIEW:
+              'أدلة ناقصة',
+
+            CAPITAL_CONFLICT_REVIEW:
+              'تعارض مالي',
+
+            NUMERICAL_AGREEMENT_EVENT_REVIEW:
+              'تقارب رقمي · أحداث معلقة',
+
+            QUOTE_FRESHNESS_REVIEW:
+              'حداثة السعر غير محسومة'
+
+          };
+
+          const heads=[
+
+            'السهم',
+            'الشورت',
+            'CTB %',
+            'السعر $',
+            'القيمة السوقية $',
+            'الحالة',
+            'شورت سابق',
+            'CTB سابق %',
+            'البورصة',
+            'وقت السعر',
+            'وقت الرصد / الذاكرة',
+            'SEC $',
+            'المصدر',
+            'إتاحة وقت الحدث',
+            'انخفاض تاريخي %'
+
+          ];
+
+          const widths=[
+
+            145,220,100,110,110,
+            150,150,110,115,120,120
+
+          ];
+
+          const el=(tag,v,p)=>{
+
+            const x=document.createElement(tag);
+
+            x.textContent=v;
+
+            p.appendChild(x);
+
+            return x;
+
+          };
+
+          const fmt=v=>
+            v==null
+            ?'—'
+            :typeof v==='number'
+              ?v.toLocaleString(
+                'en-US',
+                {maximumFractionDigits:4}
+              )
+              :String(v);
+
+          const dt=v=>
+            v
+            ?new Date(v).toLocaleString(
+              'ar-SA',
+              {
+                timeZone:'Asia/Riyadh',
+                calendar:'gregory'
+              }
+            )
+            :'—';
+
+          $('meta').textContent=
+
+            'تقرير V36.1: '+dt(D.base)
+
+            +' | مراجعة V36.2: '+dt(D.review)
+
+            +' | استلام IBKR: '+dt(D.retrieved)
+
+            +' | توقيت السعودية. لقطة المصدر: '
+
+            +D.snapshot
+
+            +' (لا نستنتج منطقتها الزمنية) | '
+
+            +(D.held
+            ?'مراجعة السوق متوقفة جزئياً.'
+            :'');
+
+          for(const k of [
+
+            'matches',
+            'absent_low',
+            'absent_all',
+            'verified',
+            'watch',
+            'unresolved'
+
+          ]){
+
+            const c=el(
+              'div',
+              labels[k],
+              $('stats')
+            );
+
+            c.className='stat';
+
+            el(
+              'strong',
+              fmt(T[k].length),
+              c
+            );
+
+          }
+
+          for(const [k,v] of Object.entries(labels)){
+
+            const o=el(
+              'option',
+              v+' ('+T[k].length+')',
+              $('tab')
+            );
+
+            o.value=k;
+
+          }
+
+          heads.forEach((h,i)=>{
+
+            const c=el(
+              'col',
+              '',
+              $('cols')
+            );
+
+            c.style.width=
+
+              i<4
+
+              ?'var(--w)'
+
+              :widths[i-4]+'px';
+
+            el(
+              'th',
+              h,
+              $('head')
+            ).scope='col';
+
+          });
+
+          let page=0;
+
+          const size=75;
+
+          function render(){
+
+            const key=$('tab').value;
+
+            const q=$('search').value
+              .trim()
+              .toUpperCase();
+
+            const i=Number(
+              $('sort').value
+            );
+
+            const rows=T[key]
+
+              .filter(
+                r=>r[0].toUpperCase().includes(q)
+              )
+
+              .sort((a,b)=>
+
+                i===0
+
+                ?a[0].localeCompare(b[0])
+
+                :a[i]==null
+
+                  ?(b[i]==null?0:1)
+
+                  :b[i]==null
+
+                    ?-1
+
+                    :[2,14].includes(i)
+
+                      ?b[i]-a[i]
+
+                      :a[i]-b[i]
+
+              );
+
+            const last=Math.max(
+
+              0,
+
+              Math.ceil(rows.length/size)-1
+
+            );
+
+            page=Math.min(page,last);
+
+            $('body').replaceChildren();
+
+            $('count').textContent=
+
+              rows.length
+
+              +' نتيجة · '
+
+              +labels[key];
+
+            for(const r of rows.slice(
+
+              page*size,
+
+              (page+1)*size
+
+            )){
+
+              const tr=el(
+                'tr',
+                '',
+                $('body')
+              );
+
+              r.forEach((v,j)=>
+
+                el(
+
+                  'td',
+
+                  j===5
+
+                  ?(status[v]||fmt(v))
+
+                  :[9,10].includes(j)
+
+                    ?dt(v)
+
+                    :fmt(v),
+
+                  tr
+
+                )
+
+              );
+
+            }
+
+            if(!rows.length){
+
+              el(
+
+                'td',
+
+                'لا توجد نتائج في هذه القائمة',
+
+                el('tr','',$('body'))
+
+              ).colSpan=heads.length;
+
+            }
+
+            $('page').textContent=
+
+              (page+1)+' / '+(last+1);
+
+            $('prev').disabled=page===0;
+
+            $('next').disabled=page===last;
+
+            $('port').scrollLeft=
+
+              $('port').scrollWidth
+
+              -$('port').clientWidth;
+
+            $('port').scrollTop=0;
+
+          }
+
+          for(const id of [
+
+            'tab',
+            'sort',
+            'search'
+
+          ]){
+
+            $(id).addEventListener(
+
+              id==='search'
+
+              ?'input'
+
+              :'change',
+
+              ()=>{
+
+                page=0;
+
+                render();
+
+              }
+
+            );
+
+          }
+
+          $('prev').onclick=()=>{
+
+            page--;
+
+            render();
+
+          };
+
+          $('next').onclick=()=>{
+
+            page++;
+
+            render();
+
+          };
+
+          render();
+
+          </script>
+
+          </body>
+          </html>"""
+
+          out=Path("preview")
+
+          out.mkdir(exist_ok=True)
+
+          (out/"index.html").write_text(
+              html.replace("__DATA__",payload),
+              encoding="utf-8"
+          )
+
+          print(
+              "V36.3 VALIDATED:",
+              {k:len(v) for k,v in tabs.items()}
+          )
+
+          print(
+              "Base:",
+              os.environ["BASE_RUN"],
+              "Review:",
+              os.environ["REVIEW_RUN"]
+          )
+
+          PY
+
+      - name: Upload independent preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: abu-hisham-short-v36-3-dashboard-preview
+          path: preview/index.html
+          if-no-files-found: error
