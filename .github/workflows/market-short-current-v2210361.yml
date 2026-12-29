@@ -1,0 +1,603 @@
+name: Abu Hisham V36.1 Current Market Verification Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-v36-current
+  cancel-in-progress: false
+
+jobs:
+  current-market:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install yfinance==1.9.0 pandas-market-calendars lxml==6.1.1 PyYAML==6.0.3
+
+      - name: Test tracking module
+        run: python3 .github/scripts/v36_tracking.py
+
+      - name: Run independent V36.1 verification
+        run: |
+          python3 - <<'PY'
+          import json, os, re, time, sys, yaml, types, copy, hashlib
+          from pathlib import Path
+          from collections import Counter
+          from datetime import datetime
+          import yfinance as yf
+          import pandas_market_calendars as pmc
+
+          sys.path.insert(0, ".github/scripts")
+          import v36_tracking as tr
+
+          VERSION = "V36.1-CURRENT-MARKET-1"
+          WORKFLOW = "market-short-current-v2210361.yml"
+          ARTIFACT = "abu-hisham-short-current-v2210361"
+          V36 = "market-short-current-v221036.yml"
+          V36_ART = "abu-hisham-short-current-v221036"
+
+          def require(ok, message):
+              if not ok:
+                  raise ValueError(message)
+
+          def load(path, job, step):
+              raw = Path(path).read_bytes()
+              doc = yaml.safe_load(raw)
+              run = next(s["run"] for s in doc["jobs"][job]["steps"]
+                         if s.get("name") == step)
+              require(run.startswith("python3 - <<'PY'\n")
+                      and run.rstrip().endswith("\nPY"),
+                      "Unexpected engine layout")
+              code = run.split("\n", 1)[1].rstrip().rsplit("\nPY", 1)[0]
+              mod = types.ModuleType(job.replace("-", "_"))
+              exec(compile(code, path, "exec"), mod.__dict__)
+              return mod, hashlib.sha256(raw).hexdigest()
+
+          def read(path):
+              return json.loads(Path(path).read_text())
+
+          def write(path, obj):
+              Path(path).write_text(
+                  json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False),
+                  encoding="utf-8")
+
+          def check_pair(v, folder, version):
+              checkpoint = read(folder + "/checkpoint.json")
+              report = read(folder + "/current.json")
+              v.validate_checkpoint(checkpoint)
+              s, c = report["summary"], checkpoint["summary"]
+              require(s["version"] == version, "Wrong prior report version")
+
+              for k in ("ibkr_sha256", "ibkr_snapshot",
+                        "ibkr_retrieved_utc", "completed_utc",
+                        "market_queue", "provider_candidates",
+                        "market_stop_at", "sec_stop_at"):
+                  require(s[k] == c[k], "Prior report mismatch: " + k)
+
+              for k in ("market_rows", "candidates",
+                        "low_short_identity_ledger",
+                        "unknown_availability_rows", "verified_matches"):
+                  require(report[k] == checkpoint[k],
+                          "Prior ledger mismatch: " + k)
+
+              if version == VERSION:
+                  state = report["tracking_state"]
+                  require(s["tracking_version"] == tr.VERSION
+                          and state["version"] == tr.VERSION
+                          and state["source_sha256"] == s["ibkr_sha256"]
+                          and state["source_snapshot"] == s["ibkr_snapshot"]
+                          and len(state["entries"]) == s["tracking_entries"],
+                          "Prior tracking state mismatch")
+
+                  require(read(folder + "/tracking-state.json") == state,
+                          "Prior state copy mismatch")
+
+                  require(hashlib.sha256(
+                      Path(folder + "/ibkr-usa.txt").read_bytes()
+                  ).hexdigest() == state["source_sha256"],
+                          "Prior raw source mismatch")
+
+                  require(tr.utc(state["source_observation_utc"])
+                          <= tr.utc(s["ibkr_retrieved_utc"]),
+                          "Prior source observation mismatch")
+
+              return checkpoint, report
+
+          def verify_report(obj, checkpoint, state, raw, v):
+              s = obj["summary"]
+              v.validate_checkpoint(checkpoint)
+
+              require(s["max_short_inclusive"] == 10000
+                      and s["market_cap_limit_usd"] == 5000000
+                      and s["market_cap_limit_exclusive"] is True
+                      and s["final_verified_matches"] == 0,
+                      "Filter changed")
+
+              require(len(obj["candidates"]) == s["provider_candidates"]
+                      and len(obj["unresolved_market"]) == s["unresolved_market"]
+                      and s["provider_candidates"] + s["unresolved_market"]
+                          + s["above_limit"] == s["market_queue"],
+                      "Market counts mismatch")
+
+              require(all(
+                  r["verified"] is False
+                  and type(r["short_available"]) is int
+                  and 0 <= r["short_available"] <= 10000
+                  and 0 < r["provider_cap_usd"] < 5000000
+                  and r["price_usd"] > 0
+                  and r["exchange"] in ("NASDAQ", "NYSE", "NYSE AMERICAN")
+                  for r in obj["candidates"]),
+                  "Invalid candidate")
+
+              market = {
+                  r["source"]["row_id"]: r
+                  for r in obj["market_rows"]
+              }
+
+              require(len(market) == len(obj["market_rows"])
+                      and set(market) == {
+                          r["row_id"]
+                          for r in obj["low_short_identity_ledger"]
+                          if r["status"] == "PENDING_MARKET_SCAN"
+                      },
+                      "Market queue coverage mismatch")
+
+              for r in obj["candidates"]:
+                  require(any(
+                      a["source"]["symbol"] == r["symbol"]
+                      and a["source"]["available"] == r["short_available"]
+                      and a["market"].get("market_cap") == r["provider_cap_usd"]
+                      and a["market"].get("identity_match") is True
+                      and a["market"].get("quote_fresh") is True
+                      and a["market"].get("currency") == "USD"
+                      and a["market"].get("quote_type") == "EQUITY"
+                      for a in market.values()),
+                      "Candidate provenance mismatch")
+
+              require(dict(Counter(
+                  r["status"] for r in obj["watch"]
+              )) == s["watch_counts"],
+                      "Watch counts mismatch")
+
+              require(len({
+                  tr.key(r["tracking_identity"])
+                  for r in obj["watch"]
+              }) == len(obj["watch"]),
+                      "Duplicate watch identity")
+
+              for r in obj["watch"]:
+                  status, n = r["status"], r["available"]
+
+                  if status in (
+                      "ABSENT_NOT_ZERO",
+                      "NOT_IN_SOURCE",
+                      "IDENTITY_REVIEW",
+                      "AVAILABILITY_UNKNOWN"
+                  ):
+                      require(n is None,
+                              "Missing quantity turned into number")
+
+                  elif status == "EXPLICIT_ZERO":
+                      require(type(n) is int and n == 0,
+                              "False zero")
+
+                  elif status == "LOW_AVAILABLE":
+                      require(type(n) is int and 0 < n <= 10000,
+                              "Invalid low quantity")
+
+                  elif status == "ABOVE_LIMIT":
+                      require(type(n) is int and n > 10000,
+                              "Invalid upper quantity")
+
+                  else:
+                      raise ValueError("Unknown watch status")
+
+              require(len({
+                  tr.key(r) for r in state["entries"]
+              }) == len(state["entries"])
+                      and all(
+                          tr.low(r["previous_available"])
+                          for r in state["entries"]
+                      ),
+                      "Tracking state invalid")
+
+              require(state["source_sha256"] == s["ibkr_sha256"]
+                      == hashlib.sha256(raw).hexdigest()
+                      and state["source_snapshot"] == s["ibkr_snapshot"],
+                      "Raw source hash mismatch")
+
+              require(len(state["entries"]) == s["tracking_entries"],
+                      "State count mismatch")
+
+              require(not obj["verified_matches"],
+                      "Unexpected final matches")
+
+          def main():
+              require(os.environ["GITHUB_REF"] == "refs/heads/main",
+                      "Main only")
+
+              require(tr.VERSION == "V36.1-TRACKING-1",
+                      "Wrong tracking module")
+
+              tr.self_test()
+
+              original, h36 = load(
+                  ".github/workflows/" + V36,
+                  "current-market",
+                  "Verify current market and recover watchlist"
+              )
+
+              require(original.VERSION == "V36-CURRENT-MARKET-1",
+                      "Wrong original engine")
+
+              v, h35 = load(
+                  ".github/workflows/market-short-final-operational-v221035.yml",
+                  "final-scanner",
+                  "Run final operational scanner"
+              )
+
+              require(v.VERSION.endswith("2.2.10.35")
+                      and v.LIMIT == 5000000
+                      and v.MAX_SHORT == 10000,
+                      "Wrong V35 engine")
+
+              v34, h34 = v.load_engine()
+
+              v33, h33 = v34.engine(
+                  v34.V33,
+                  "smart-live-batch",
+                  "Resume market scan with fresh IBKR data",
+                  "v33"
+              )
+
+              b, h32 = v33.load_base(v33.BASE)
+              core, h20 = b.load_core(b.BASE)
+
+              ix, h28 = v34.engine(
+                  v34.V28,
+                  "capital-verification",
+                  "Analyze historical capital evidence and targeted SEC documents",
+                  "v28"
+              )
+
+              core.tests()
+
+              require(re.fullmatch(
+                  r"[^\s@]+@[^\s@]+\.[^\s@]+",
+                  core.CONTACT
+              ), "SEC_CONTACT_EMAIL missing")
+
+              rid = original.latest(
+                  "market-short-recovery-v221036.yml",
+                  "abu-hisham-short-recovery-v221036",
+                  "recovery-input"
+              )
+
+              recovery = read("recovery-input/recovery.json")
+
+              mid = next(
+                  x["run"] for x in recovery["accepted"]
+                  if x["kind"] == "V36"
+                  and x["snapshot"] == recovery["snapshot"]
+                  and x["retrieved_utc"] == recovery["retrieved_utc"]
+              )
+
+              original.download(
+                  mid,
+                  "abu-hisham-short-memory-v221036",
+                  "memory-input"
+              )
+
+              snapshot = read("memory-input/snapshot.json")
+              memory = read("memory-input/report.json")
+
+              old35, prior35, cs, _ = v.previous(core)
+
+              require(cs != "CHECKPOINT_UNAVAILABLE_REVIEW",
+                      "V35 checkpoint unavailable")
+
+              live_id = original.latest(
+                  V36, V36_ART, "baseline"
+              )
+
+              live_cp, live_report = check_pair(
+                  v, "baseline", "V36-CURRENT-MARKET-1"
+              )
+
+              prior_id = original.latest(
+                  WORKFLOW, ARTIFACT, "prior-v361",
+                  optional=True
+              )
+
+              prior_cp, prior_report = (None, None)
+
+              if prior_id:
+                  prior_cp, prior_report = check_pair(
+                      v, "prior-v361", VERSION
+                  )
+
+              checkpoints = [
+                  (live_id, live_cp),
+                  (prior_id, prior_cp),
+                  (prior35, old35)
+              ]
+
+              checkpoints = [
+                  (i, c) for i, c in checkpoints
+                  if c is not None
+              ]
+
+              use_id, newest = max(
+                  checkpoints,
+                  key=lambda pair: tr.utc(
+                      pair[1]["summary"]["completed_utc"]
+                  )
+              )
+
+              old = copy.deepcopy(newest)
+
+              # Capture the exact file parsed by the original engine,
+              # not a second download.
+
+              captured = []
+              original_ibkr = core.ibkr
+
+              def capture(raw):
+                  result = original_ibkr(raw)
+                  captured.append(bytes(raw))
+                  return result
+
+              core.ibkr = capture
+
+              acquired = core.now()
+
+              today, last, cal = b.make_calendars(
+                  core, pmc, acquired
+              )
+
+              try:
+                  usd, aliases, meta = b.acquire_sources(
+                      core, today, last
+                  )
+              finally:
+                  core.ibkr = original_ibkr
+
+              require(len(captured) == 1,
+                      "Expected exactly one IBKR source")
+
+              raw = captured[0]
+
+              require(hashlib.sha256(raw).hexdigest()
+                      == meta["ibkr_sha256"],
+                      "Captured source mismatch")
+
+              original.history(
+                  core, meta, recovery, snapshot,
+                  memory, core.now()
+              )
+
+              for _, cp in checkpoints:
+                  s = cp["summary"]
+
+                  require(meta["ibkr_snapshot"] >= s["ibkr_snapshot"]
+                          and meta["ibkr_total_rows"]
+                              >= .8 * s["ibkr_total_rows"],
+                          "Current source older or incomplete")
+
+                  require(meta["ibkr_snapshot"] != s["ibkr_snapshot"]
+                          or meta["ibkr_sha256"] == s["ibkr_sha256"],
+                          "Conflicting source hash")
+
+              meta["last_opened_session"] = str(last)
+
+              meta["source_dates_ok"] = bool(
+                  meta["ibkr_snapshot_date_ok"]
+                  and meta["listing_directory_date_ok"]
+              )
+
+              # Preserve rate-limit/access stops from every known checkpoint.
+
+              for field in ("market_stop_at", "sec_stop_at"):
+                  holds = [
+                      v.blocked(cp, field, str(last), core.now())[1]
+                      for _, cp in checkpoints
+                      if v.blocked(cp, field, str(last), core.now())[0]
+                  ]
+
+                  if holds:
+                      old["summary"][field] = max(holds)
+                      old["summary"]["last_opened_session"] = str(last)
+
+              rows, low, unknown, n, mhold, mstop = v.market_scan(
+                  v33, b, core, usd, aliases, meta, cal, core.now,
+                  lambda symbol: yf.Ticker(symbol).get_info(),
+                  old, "VALID_CHECKPOINT",
+                  lambda: time.sleep(2)
+              )
+
+              v.revalidate(
+                  v33, b, core, rows, cal,
+                  core.now(), meta["source_dates_ok"]
+              )
+
+              candidates = [
+                  r for r in rows
+                  if r["status"] in (
+                      v33.CANDIDATE,
+                      v33.CTB_MISSING
+                  )
+              ]
+
+              sec, st, h, shold, sstop = v.sec_scan(
+                  v34, core, ix, candidates, old,
+                  "VALID_CHECKPOINT", str(last), core.now
+              )
+
+              end = core.now()
+
+              end_today, end_last, _ = b.make_calendars(
+                  core, pmc, end
+              )
+
+              dates = bool(
+                  meta["source_dates_ok"]
+                  and str(end_last) == str(last)
+                  and b.date_ok(
+                      core.stamp(meta["ibkr_snapshot"]).date(),
+                      end_today, end_last
+                  )
+                  and all(
+                      b.date_ok(
+                          datetime.fromisoformat(x["created"]).date(),
+                          end_today, end_last
+                      )
+                      for x in meta["directory_sources"]
+                  )
+              )
+
+              meta["source_dates_ok_at_report"] = dates
+
+              v.revalidate(
+                  v33, b, core, rows, cal, end, dates
+              )
+
+              # Bootstrap once from V36;
+              # subsequent runs use V36.1's persistent state.
+
+              watch, state = tr.build_watch(
+                  usd, aliases, recovery, snapshot, low, rows,
+                  prior_report or live_report, old35,
+                  dict(meta, source_dates_ok=dates), end
+              )
+
+              checkpoint = v.report(
+                  v33, v34, b, core, meta, rows,
+                  low, unknown, n, mhold, mstop,
+                  sec, st, h, shold, sstop,
+                  use_id, "VALID_CHECKPOINT", None, core.now
+              )
+
+              obj = copy.deepcopy(checkpoint)
+
+              obj["summary"].update(
+                  version=VERSION,
+                  tracking_version=tr.VERSION,
+                  tracking_entries=len(state["entries"]),
+                  tracking_window_days=90,
+                  watch_counts=dict(Counter(
+                      r["status"] for r in watch
+                  )),
+                  recovery_run=rid,
+                  memory_run=mid,
+                  recovery_snapshot=recovery["snapshot"],
+                  baseline_v36_run=live_id,
+                  previous_v361_run=prior_id,
+                  history_quote_requests=0,
+                  raw_source_saved=True,
+                  engine_hashes=dict(
+                      v36=h36,
+                      v35=h35,
+                      v34=h34,
+                      v33=h33,
+                      v32=h32,
+                      v20=h20,
+                      v28=h28,
+                      tracking=hashlib.sha256(
+                          Path(".github/scripts/v36_tracking.py").read_bytes()
+                      ).hexdigest()
+                  )
+              )
+
+              obj["watch"] = watch
+              obj["tracking_state"] = state
+              obj["historical_memory_events"] = recovery["memory_events"]
+
+              verify_report(
+                  obj, checkpoint, state, raw, v
+              )
+
+              out = Path("current-report")
+              out.mkdir(exist_ok=False)
+
+              write(out / "checkpoint.json", checkpoint)
+              write(out / "current.json", obj)
+              write(out / "summary.json", obj["summary"])
+              write(out / "tracking-state.json", state)
+
+              (out / "ibkr-usa.txt").write_bytes(raw)
+
+              b.csv_write(
+                  out / "current-candidates.csv",
+                  [
+                      "symbol",
+                      "short_available",
+                      "ctb_pct",
+                      "price_usd",
+                      "provider_cap_usd",
+                      "tier"
+                  ],
+                  obj["candidates"]
+              )
+
+              b.csv_write(
+                  out / "watch.csv",
+                  [
+                      "symbol",
+                      "status",
+                      "available",
+                      "ctb_pct",
+                      "market_status",
+                      "listing_exchange"
+                  ],
+                  watch
+              )
+
+              s = obj["summary"]
+
+              info = (
+                  "## V36.1 independent test\n\n"
+                  + "Tracking self-tests: passed. Report validation: passed.\n\n"
+                  + f"Market queue: {s['market_queue']} | candidates: {s['provider_candidates']}\n\n"
+                  + f"Tracking entries: {len(state['entries'])} | watch rows: {len(watch)}\n\n"
+                  + f"Watch outcomes: {s['watch_counts']}\n\n"
+                  + f"Previous V36.1 run: {prior_id or 'first run'}\n\n"
+                  + "Raw IBKR snapshot saved. No deployment performed.\n"
+              )
+
+              (out / "report.md").write_text(
+                  info, encoding="utf-8"
+              )
+
+              print(info)
+
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                  f.write(info)
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Save independent V36.1 report
+        uses: actions/upload-artifact@v6
+        with:
+          name: abu-hisham-short-current-v2210361
+          path: current-report/
+          if-no-files-found: error
+          retention-days: 90
