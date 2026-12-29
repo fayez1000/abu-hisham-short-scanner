@@ -1,22 +1,16 @@
-
 name: Abu Hisham V36 Dashboard Preview
-
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
   actions: read
-
 jobs:
   preview:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-
     env:
       GH_TOKEN: ${{ github.token }}
-
     steps:
       - name: Download latest successful V36 report
         run: |
@@ -25,1521 +19,339 @@ jobs:
           test -n "$SOURCE_RUN"
           gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name abu-hisham-short-current-v221036 --dir input
           echo "SOURCE_RUN=$SOURCE_RUN" >> "$GITHUB_ENV"
-
       - name: Build and verify dashboard
         run: |
           python3 - <<'PYCODE'
           import json, math, os
           from pathlib import Path
           from collections import Counter
-
+          
           def require(ok, message):
               if not ok:
                   raise ValueError(message)
-
+          
           d=json.loads(Path("input/current.json").read_text())
           s=d["summary"]
-
           require(s["version"]=="V36-CURRENT-MARKET-1", "Wrong version")
-
           require(s["max_short_inclusive"]==10000 and s["market_cap_limit_usd"]==5000000
                   and s["market_cap_limit_exclusive"] is True, "Filter mismatch")
-
           for key,count in [
-              ("candidates","provider_candidates"),
-              ("verified_matches","final_verified_matches"),
-              ("market_rows","market_queue"),
-              ("low_short_identity_ledger","low_short_rows"),
-              ("unknown_availability_rows","unknown_availability"),
-              ("unresolved_market","unresolved_market")]:
+              ("candidates","provider_candidates"),("verified_matches","final_verified_matches"),
+              ("market_rows","market_queue"),("low_short_identity_ledger","low_short_rows"),
+              ("unknown_availability_rows","unknown_availability"),("unresolved_market","unresolved_market")]:
               require(len(d[key])==s[count], "Count mismatch: "+key)
-
           for key,count in [
-              ("market_rows","market_outcomes"),
-              ("watch","watch_counts"),
+              ("market_rows","market_outcomes"),("watch","watch_counts"),
               ("low_short_identity_ledger","identity_outcomes")]:
               require(dict(Counter(r["status"] for r in d[key]))==s[count], "Status mismatch: "+key)
-
           require(dict(Counter(r["tier"] for r in d["candidates"]))==s["candidate_tiers"],"Tier mismatch")
-
           ledger=d["low_short_identity_ledger"]
           unknown=d["unknown_availability_rows"]
-
           require(all(type(r["available"]) is int and 0<=r["available"]<=10000
                       and r["currency"]=="USD" for r in ledger), "Invalid exact availability")
-
           require(all(r["available"] is None for r in unknown), "Unknown must remain null")
-
           market={r["source"]["row_id"]:r for r in d["market_rows"]}
-
           require(len(market)==len(d["market_rows"]), "Duplicate market row")
-
           require(set(market)=={r["row_id"] for r in ledger if r["status"]=="PENDING_MARKET_SCAN"},
                   "Market queue mismatch")
-
           for r in d["candidates"]:
               require(type(r["short_available"]) is int and 0<=r["short_available"]<=10000
                       and 0<r["provider_cap_usd"]<5000000 and r["price_usd"]>0
                       and r["exchange"] in ("NASDAQ","NYSE","NYSE AMERICAN"), "Invalid candidate")
-
               require(any(m["source"]["symbol"]==r["symbol"] and m["source"]["available"]==r["short_available"]
                       and m["market"].get("market_cap")==r["provider_cap_usd"]
                       and m["market"].get("identity_match") is True
                       and m["market"].get("quote_fresh") is True
                       and m["market"].get("currency")=="USD"
-                      and m["market"].get("quote_type")=="EQUITY" for m in market.values()),
-                      "Candidate provenance mismatch")
-
+                      and m["market"].get("quote_type")=="EQUITY" for m in market.values()),"Candidate provenance mismatch")
           for r in d["watch"]:
               if r["status"] in ("ABSENT_NOT_ZERO","NOT_IN_SOURCE"):
                   require(r["available"] is None,"Absent is not zero")
-
+          
           tabs={}
-
           def put(name, rows):
               tabs[name]=rows
-
           def row(symbol,status,available=None,previous=None,ctb=None,price=None,cap=None,sec=None,
                   date=None,exchange=None,detail=None,drop=None):
-
-              return [
-                  symbol,status,available,previous,ctb,price,
-                  cap,sec,date,exchange,detail,drop
-              ]
-
+              return [symbol,status,available,previous,ctb,price,cap,sec,date,exchange,detail,drop]
           def candidate(r):
-              return row(
-                  r["symbol"],
-                  r["tier"],
-                  r["short_available"],
-                  ctb=r.get("ctb_pct"),
-                  price=r.get("price_usd"),
-                  cap=r.get("provider_cap_usd"),
-                  sec=r.get("sec_estimate_usd"),
-                  date=r.get("quote_date"),
-                  exchange=r.get("exchange"),
-                  detail=str(r.get("sec_status") or "")+" | SEC count: "+str(r.get("sec_count_date") or "—")
-              )
-
+              return row(r["symbol"],r["tier"],r["short_available"],ctb=r.get("ctb_pct"),
+                  price=r.get("price_usd"),cap=r.get("provider_cap_usd"),sec=r.get("sec_estimate_usd"),
+                  date=r.get("quote_date"),exchange=r.get("exchange"),
+                  detail=str(r.get("sec_status") or "")+" | SEC count: "+str(r.get("sec_count_date") or "—"))
           def source(r):
               m=market.get(r["row_id"],{})
               q=m.get("market") or {}
-
-              return row(
-                  r["symbol"],
-                  m.get("status",r["status"]),
-                  r["available"],
-                  ctb=r.get("ctb_pct"),
-                  price=q.get("price"),
-                  cap=q.get("market_cap"),
-                  date=q.get("quote_date"),
-                  exchange=r.get("exchange"),
-                  detail=r.get("ibkr_name")
-              )
-
+              return row(r["symbol"],m.get("status",r["status"]),r["available"],ctb=r.get("ctb_pct"),
+                  price=q.get("price"),cap=q.get("market_cap"),date=q.get("quote_date"),
+                  exchange=r.get("exchange"),detail=r.get("ibkr_name"))
           def watched(r):
               h=r.get("history") or {}
               q=r.get("historical_market_only") or {}
-
-              return row(
-                  r["symbol"],
-                  r["status"],
-                  r.get("available"),
-                  h.get("previous_available"),
-                  r.get("ctb_pct"),
-                  q.get("price"),
-                  q.get("market_cap"),
-                  date=q.get("quote_date"),
+              return row(r["symbol"],r["status"],r.get("available"),h.get("previous_available"),
+                  r.get("ctb_pct"),q.get("price"),q.get("market_cap"),date=q.get("quote_date"),
                   exchange=r.get("listing_exchange"),
-                  detail=("سعر فقط، لا إثبات للشورت | " if q else "")+str(h.get("observation_utc") or "")
-              )
-
+                  detail=("سعر فقط، لا إثبات للشورت | " if q else "")+str(h.get("observation_utc") or ""))
           def event(r):
-              return row(
-                  r["symbol"],
-                  r["status"],
-                  r.get("current_available"),
-                  r.get("previous_available"),
-                  date=r.get("detected_utc"),
-                  detail=r.get("source_snapshot"),
-                  drop=r.get("drop_pct")
-              )
-
+              return row(r["symbol"],r["status"],r.get("current_available"),r.get("previous_available"),
+                  date=r.get("detected_utc"),detail=r.get("source_snapshot"),drop=r.get("drop_pct"))
+          
           put("matches",[candidate(r) for r in d["candidates"]])
-
           put("verified",[candidate(r) for r in d["verified_matches"]])
-
           put("zero",[source(r) for r in ledger if r["available"]==0])
-
           put("watch",[watched(r) for r in d["watch"]])
-
-          put("absent",[watched(r) for r in d["watch"]
-                        if r["status"] in ("ABSENT_NOT_ZERO","NOT_IN_SOURCE")])
-
-          put("present",[watched(r) for r in d["watch"]
-                         if r["status"] in ("LOW_AVAILABLE","ABOVE_LIMIT")])
-
+          put("absent",[watched(r) for r in d["watch"] if r["status"] in ("ABSENT_NOT_ZERO","NOT_IN_SOURCE")])
+          put("present",[watched(r) for r in d["watch"] if r["status"] in ("LOW_AVAILABLE","ABOVE_LIMIT")])
           put("drops",[event(r) for r in d["historical_memory_events"]
                        if r["status"]=="SHORT_DROP" and (r.get("drop_pct") or 0)>=80])
-
           put("events",[event(r) for r in d["historical_memory_events"]])
-
           put("market",[source(r) for r in ledger if r["row_id"] in market])
-
           put("ledger",[source(r) for r in ledger])
-
-          put("unknown",[
-              row(
-                  r["symbol"],
-                  "UNKNOWN_AVAILABILITY",
-                  ctb=r.get("ctb_pct"),
-                  detail=r.get("ibkr_name")
-              ) for r in unknown
-          ])
-
-          payload={
-              "summary":s,
-              "tabs":tabs,
-              "run":os.getenv("SOURCE_RUN","local-test")
-          }
-
-          data=json.dumps(
-              payload,
-              ensure_ascii=False,
-              allow_nan=False,
-              separators=(",",":")
-          ).replace("<","\\u003c").replace(">","\\u003e").replace("&","\\u0026")
-
-          html="""<!doctype html>
-          <html lang="ar" dir="rtl">
-          <head>
-
-          <meta charset="utf-8">
+          put("unknown",[row(r["symbol"],"UNKNOWN_AVAILABILITY",ctb=r.get("ctb_pct"),
+                             detail=r.get("ibkr_name")) for r in unknown])
+          payload={"summary":s,"tabs":tabs,"run":os.getenv("SOURCE_RUN","local-test")}
+          data=json.dumps(payload,ensure_ascii=False,allow_nan=False,separators=(",",":")).replace("<","\\u003c").replace(">","\\u003e").replace("&","\\u0026")
+          html="""<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
           <meta name="viewport" content="width=device-width,initial-scale=1">
-
           <title>Abu Hisham V36 | سكانر الشورت</title>
-
           <style>
-
-          *{
-            box-sizing:border-box;
-          }
-
-          body{
-            margin:0;
-            background:#0e1522;
-            color:#e8effa;
-            font-family:system-ui,sans-serif;
-            line-height:1.6;
-          }
-
-          main{
-            max-width:1200px;
-            margin:auto;
-            padding:20px 14px;
-          }
-
-          h1{
-            margin:0;
-            font-size:28px;
-          }
-
-          h2{
-            font-size:19px;
-          }
-
-          p{
-            margin:8px 0;
-            color:#acbcd1;
-          }
-
-          .brand{
-            color:#47d4a2;
-            font-weight:800;
-            letter-spacing:2px;
-          }
-
-          .notice{
-            background:#28261e;
-            border:1px solid #75613a;
-            color:#f2d17b;
-            padding:12px;
-            border-radius:12px;
-            margin:16px 0;
-          }
-
-          .stats{
-            display:grid;
-            grid-template-columns:repeat(3,1fr);
-            gap:8px;
-          }
-
-          .stat,.panel{
-            background:#152237;
-            border:1px solid #30435d;
-            border-radius:14px;
-            padding:14px;
-          }
-
-          .stat{
-            min-width:0;
-          }
-
-          .stat strong{
-            display:block;
-            font-size:25px;
-            color:#47d4a2;
-            overflow-wrap:anywhere;
-          }
-
-          .panel{
-            margin-top:16px;
-          }
-
-          .controls{
-            display:grid;
-            grid-template-columns:minmax(0,1fr) minmax(0,1fr);
-            gap:8px;
-            margin:12px 0;
-          }
-
-          input,select,button,a.action{
-            background:#203149;
-            color:#e8effa;
-            border:1px solid #405672;
-            border-radius:9px;
-            padding:12px;
-            font:inherit;
-            min-width:0;
-          }
-
-          input{
-            flex:1;
-            min-width:110px;
-          }
-
-          .controls #search{
-            grid-row:1;
-            grid-column:1/-1;
-            width:100%;
-            min-width:0;
-            direction:ltr;
-            text-align:left;
-            font-size:16px;
-          }
-
-          .controls select{
-            width:100%;
-            min-width:0;
-          }
-
-          button,a.action{
-            cursor:pointer;
-          }
-
-          a.action{
-            display:inline-block;
-            text-decoration:none;
-          }
-
-          .scroll{
-            --primary:112px;
-            overflow:auto;
-            max-height:65vh;
-            max-width:100%;
-            position:relative;
-          }
-
-          table{
-            border-collapse:collapse;
-            width:100%;
-            white-space:nowrap;
-            font-size:14px;
-          }
-
-          .scroll table{
-            table-layout:fixed;
-            border-collapse:separate;
-            border-spacing:0;
-            width:calc(var(--primary)*4 + 1190px);
-            min-width:0;
-          }
-
-          .scroll col.primary{
-            width:var(--primary);
-          }
-
-          td,th{
-            padding:10px;
-            border-bottom:1px solid #30435d;
-            text-align:right;
-          }
-
-          .scroll th,.scroll td{
-            padding:10px 5px;
-            text-align:center;
-            white-space:normal;
-            overflow-wrap:anywhere;
-            vertical-align:middle;
-          }
-
-          .scroll td:nth-child(-n+4),
-          .scroll th:nth-child(-n+4){
-            white-space:nowrap;
-            overflow-wrap:normal;
-          }
-
-          .scroll td:nth-child(-n+4){
-            direction:ltr;
-            font-variant-numeric:tabular-nums;
-          }
-
-          th{
-            position:sticky;
-            top:0;
-            background:#203149;
-          }
-
-          td:first-child,
-          th:first-child{
-            position:sticky;
-            right:0;
-            background:#152237;
-            color:#47d4a2;
-            font-weight:bold;
-          }
-
-          .scroll td:first-child{
-            z-index:1;
-            white-space:normal;
-            overflow-wrap:anywhere;
-          }
-
-          .scroll th{
-            z-index:2;
-          }
-
-          .scroll th:first-child{
-            z-index:3;
-          }
-
-          small{
-            color:#acbcd1;
-          }
-
-          .pages{
-            display:flex;
-            gap:12px;
-            align-items:center;
-            margin-top:10px;
-          }
-
-          .pages button:disabled{
-            opacity:.4;
-          }
-
-          #note{
-            color:#f2d17b;
-          }
-
-          a{
-            color:#74d9b0;
-          }
-
-          .scan-form{
-            display:flex;
-            gap:8px;
-            flex-wrap:wrap;
-          }
-
-          .scan-form input{
-            flex:1;
-            min-width:140px;
-            font-size:16px;
-          }
-
-          .scan-form button{
-            background:#47d4a2;
-            color:#08251e;
-            font-weight:800;
-          }
-
-          .scan-form button:disabled{
-            opacity:.55;
-            cursor:default;
-          }
-
-          #scan-status{
-            color:#f2d17b;
-            overflow-wrap:anywhere;
-          }
-
-          #scan-status[data-kind="ok"]{
-            color:#47d4a2;
-          }
-
-          #scan-status[data-kind="error"]{
-            color:#ff9b9b;
-          }
-
-          #refresh-report:disabled{
-            opacity:.5;
-          }
-
+          *{box-sizing:border-box}body{margin:0;background:#0e1522;color:#e8effa;font-family:system-ui,sans-serif;line-height:1.6}main{max-width:1200px;margin:auto;padding:20px 14px}h1{margin:0;font-size:28px}h2{font-size:19px}p{margin:8px 0;color:#acbcd1}.brand{color:#47d4a2;font-weight:800;letter-spacing:2px}.notice{background:#28261e;border:1px solid #75613a;color:#f2d17b;padding:12px;border-radius:12px;margin:16px 0}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.stat,.panel{background:#152237;border:1px solid #30435d;border-radius:14px;padding:14px}.stat{min-width:0}.stat strong{display:block;font-size:25px;color:#47d4a2;overflow-wrap:anywhere}.panel{margin-top:16px}.controls{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}input,select,button,a.action{background:#203149;color:#e8effa;border:1px solid #405672;border-radius:9px;padding:12px;font:inherit;min-width:0}input{flex:1;min-width:110px}button,a.action{cursor:pointer}a.action{display:inline-block;text-decoration:none}.scroll{overflow:auto;max-height:65vh}table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:14px}td,th{padding:10px;border-bottom:1px solid #30435d;text-align:right}th{position:sticky;top:0;background:#203149}td:first-child,th:first-child{position:sticky;right:0;background:#152237;color:#47d4a2;font-weight:bold}th:first-child{z-index:2}small{color:#acbcd1}.pages{display:flex;gap:12px;align-items:center;margin-top:10px}.pages button:disabled{opacity:.4}#note{color:#f2d17b}a{color:#74d9b0}@media(max-width:560px){.stats{grid-template-columns:repeat(2,1fr)}.stat strong{font-size:22px}}
+          .scan-form{display:flex;gap:8px;flex-wrap:wrap}.scan-form input{flex:1;min-width:140px;font-size:16px}.scan-form button{background:#47d4a2;color:#08251e;font-weight:800}.scan-form button:disabled{opacity:.55;cursor:default}#scan-status{color:#f2d17b;overflow-wrap:anywhere}#scan-status[data-kind="ok"]{color:#47d4a2}#scan-status[data-kind="error"]{color:#ff9b9b}#refresh-report:disabled{opacity:.5}
+          .controls{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+          .controls #search{grid-row:1;grid-column:1/-1;width:100%;min-width:0;direction:ltr;text-align:left;font-size:16px}
+          .controls select{width:100%;min-width:0}
+          .scroll{--primary:112px;max-width:100%;position:relative}
+          .scroll table{table-layout:fixed;border-collapse:separate;border-spacing:0;width:calc(var(--primary)*4 + 1190px);min-width:0}
+          .scroll col.primary{width:var(--primary)}
+          .scroll th,.scroll td{padding:10px 5px;text-align:center;white-space:normal;overflow-wrap:anywhere;vertical-align:middle}
+          .scroll td:nth-child(-n+4),.scroll th:nth-child(-n+4){white-space:nowrap;overflow-wrap:normal}
+          .scroll td:nth-child(-n+4){direction:ltr;font-variant-numeric:tabular-nums}
+          .scroll td:first-child{z-index:1;white-space:normal;overflow-wrap:anywhere}
+          .scroll th{z-index:2}
+          .scroll th:first-child{z-index:3}
           @media(max-width:560px){
-
-            .stats{
-              grid-template-columns:repeat(2,1fr);
-            }
-
-            .stat strong{
-              font-size:22px;
-            }
-
-            .scroll{
-              --primary:calc((100vw - 60px)/4);
-            }
-
-            .scroll table{
-              font-size:13px;
-            }
-
-            .scroll th,.scroll td{
-              padding:10px 3px;
-            }
-
-            .scroll th:nth-child(-n+4){
-              font-size:12px;
-            }
-
-            .scroll td:nth-child(-n+4){
-              font-size:12px;
-            }
-
+            .scroll{--primary:calc((100vw - 60px)/4)}
+            .scroll table{font-size:13px}
+            .scroll th,.scroll td{padding:10px 3px}
+            .scroll th:nth-child(-n+4){font-size:12px}
+            .scroll td:nth-child(-n+4){font-size:12px}
           }
-
-          </style>
-          </head>
-
-          <body>
-          <main>
-
-          <header>
-            <div class="brand">ABU HISHAM · V36</div>
-            <h1>سكانر الشورت والذاكرة</h1>
-            <p>السوق الأمريكي · V36</p>
-          </header>
-
-          <section class="panel">
-
-            <h2>إجراء فحص جديد · V36</h2>
-
-            <form id="scan-form" class="scan-form">
-
-              <input
-                id="scan-password"
-                type="password"
-                required
-                minlength="24"
-                maxlength="900"
-                autocomplete="off"
-                autocapitalize="off"
-                spellcheck="false"
-                placeholder="كلمة مرور الفحص"
-                aria-label="كلمة مرور الفحص"
-              >
-
-              <button id="scan-now" type="submit">
-                فحص جديد · SCAN NOW
-              </button>
-
-            </form>
-
-            <p id="scan-status" role="status" aria-live="polite">
-              جاهز لطلب فحص V36.
-            </p>
-
-            <p>
-              <button id="refresh-report" type="button">
-                تحديث التقرير
-              </button>
-            </p>
-
-            <small>
-              الفحص يجلب بيانات السوق والشورت الحالية ويستخدم آخر ذاكرة محفوظة.
-              كلمة المرور لا تحفظ في الصفحة.
-            </small>
-
-          </section>
-
-          <div class="notice">
-            تقرير ثابت وليس لحظياً. الشورت المتاح لدى IBKR فقط؛
-            عدم ظهور السهم لا يعني صفراً.
-            النتائج المبدئية ليست توصية تداول.
-          </div>
-
+          /* Keep the document still; only the table's own scrollport moves. */
+          html,body{max-width:100%;overflow-x:clip;overscroll-behavior-x:none}
+          .panel{min-width:0}
+          .scroll{
+            direction:ltr;
+            width:100%;
+            overflow-x:auto;
+            overflow-y:auto;
+            overscroll-behavior:none;
+            isolation:isolate;
+            -webkit-overflow-scrolling:auto;
+            touch-action:pan-x pan-y pinch-zoom;
+          }
+          .scroll table{direction:rtl}
+          /* Freeze the entire header vertically, and the symbol on the right. */
+          .scroll thead{position:sticky;top:0;z-index:4;background:#203149}
+          .scroll thead th{position:static;background:#203149}
+          .scroll tbody td:first-child{
+            position:sticky;right:0;z-index:2;background:#152237;
+            box-shadow:-1px 0 0 #30435d;
+          }
+          .scroll thead th:first-child{
+            position:sticky;right:0;top:auto;z-index:5;background:#203149;
+            box-shadow:-1px 0 0 #30435d;
+          }
+          .scroll tbody td[colspan]{position:static;white-space:normal;box-shadow:none}
+          </style></head><body><main>
+          <header><div class="brand">ABU HISHAM · V36</div><h1>سكانر الشورت والذاكرة</h1><p>السوق الأمريكي · V36</p></header>
+          <section class="panel"><h2>إجراء فحص جديد · V36</h2>
+          <form id="scan-form" class="scan-form"><input id="scan-password" type="password" required minlength="24" maxlength="900" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="كلمة مرور الفحص" aria-label="كلمة مرور الفحص"><button id="scan-now" type="submit">فحص جديد · SCAN NOW</button></form>
+          <p id="scan-status" role="status" aria-live="polite">جاهز لطلب فحص V36.</p><p><button id="refresh-report" type="button">تحديث التقرير</button></p><small>الفحص يجلب بيانات السوق والشورت الحالية ويستخدم آخر ذاكرة محفوظة. كلمة المرور لا تحفظ في الصفحة.</small></section>
+          <div class="notice">تقرير ثابت وليس لحظياً. الشورت المتاح لدى IBKR فقط؛ عدم ظهور السهم لا يعني صفراً. النتائج المبدئية ليست توصية تداول.</div>
           <div class="stats" id="stats"></div>
-
-          <section class="panel">
-
-            <h2>نتائج الفحص</h2>
-
-            <div class="controls">
-
-              <select id="tab" aria-label="نوع القائمة"></select>
-
-              <input
-                id="search"
-                placeholder="ابحث برمز السهم"
-                aria-label="رمز السهم"
-              >
-
-              <select id="sort" aria-label="الترتيب">
-
-                <option value="2">أقل شورت</option>
-                <option value="4">أعلى CTB</option>
-                <option value="6">أقل قيمة سوقية</option>
-                <option value="11">أكبر نزول</option>
-                <option value="0">الرمز</option>
-
-              </select>
-
-            </div>
-
-            <p id="note"></p>
-
-            <p id="count" aria-live="polite"></p>
-
-            <div class="scroll">
-
-              <table>
-
-                <colgroup id="cols"></colgroup>
-
-                <thead>
-                  <tr id="heads"></tr>
-                </thead>
-
-                <tbody id="body"></tbody>
-
-              </table>
-
-            </div>
-
-            <div class="pages">
-
-              <button id="prev">السابق</button>
-
-              <span id="page"></span>
-
-              <button id="next">التالي</button>
-
-            </div>
-
-            <small>
-              مرّر الجدول أفقياً لعرض كافة الأعمدة؛
-              — تعني بيانات غير متاحة وليست صفراً.
-            </small>
-
-          </section>
-
-          <section class="panel">
-
-            <h2>مصادر التقرير والتوقيت</h2>
-
-            <p id="meta"></p>
-
-            <p>
-              IBKR: الإتاحة والرسم السنوي؛
-              Yahoo Finance: السعر والقيمة السوقية المقدرة؛
-              SEC: تقدير من إفصاحات مؤرخة.
-              لا يشمل السعر بالضرورة التداول الليلي.
-            </p>
-
-            <a class="action"
-               href="https://github.com/fayez1000/abu-hisham-short-scanner/actions/workflows/market-short-current-v221036.yml">
-              فتح فحص V36 في GitHub
-            </a>
-
-            <p>
-              رابط GitHub للتشغيل اليدوي عند الحاجة.
-              الزر الأخضر أعلاه يشغّل محرك V36 فقط.
-            </p>
-
-          </section>
-
+          <section class="panel"><h2>نتائج الفحص</h2><div class="controls"><select id="tab" aria-label="نوع القائمة"></select><input id="search" placeholder="ابحث برمز السهم" aria-label="رمز السهم"><select id="sort" aria-label="الترتيب"><option value="2">أقل شورت</option><option value="4">أعلى CTB</option><option value="6">أقل قيمة سوقية</option><option value="11">أكبر نزول</option><option value="0">الرمز</option></select></div>
+          <p id="note"></p><p id="count" aria-live="polite"></p><div class="scroll" id="results-scroll" tabindex="0" role="region" aria-label="جدول نتائج الفحص"><table dir="rtl"><colgroup id="cols"></colgroup><thead><tr id="heads"></tr></thead><tbody id="body"></tbody></table></div>
+          <div class="pages"><button id="prev">السابق</button><span id="page"></span><button id="next">التالي</button></div><small>رمز السهم ثابت أثناء التمرير الأفقي، والعناوين ثابتة أثناء النزول داخل الجدول. — تعني بيانات غير متاحة وليست صفراً.</small></section>
+          <section class="panel"><h2>مصادر التقرير والتوقيت</h2><p id="meta"></p><p>IBKR: الإتاحة والرسم السنوي؛ Yahoo Finance: السعر والقيمة السوقية المقدرة؛ SEC: تقدير من إفصاحات مؤرخة. لا يشمل السعر بالضرورة التداول الليلي.</p><a class="action" href="https://github.com/fayez1000/abu-hisham-short-scanner/actions/workflows/market-short-current-v221036.yml">فتح فحص V36 في GitHub</a><p>رابط GitHub للتشغيل اليدوي عند الحاجة. الزر الأخضر أعلاه يشغّل محرك V36 فقط.</p></section>
           </main><script type="application/json" id="data">__DATA__</script>
-
           <script>
-
-          let D=JSON.parse(document.getElementById('data').textContent),
-              S=D.summary,
-              T=D.tabs;
-
+          let D=JSON.parse(document.getElementById('data').textContent),S=D.summary,T=D.tabs;
           const $=x=>document.getElementById(x);
-
-          const labels={
-            matches:'مرشحون مبدئياً',
-            verified:'مؤكدة مالياً',
-            zero:'صفر صريح في المصدر',
-            watch:'قائمة المتابعة',
-            absent:'غائبة / غير موجودة',
-            present:'متابعة: موجودة حالياً',
-            drops:'انخفاض تاريخي 80%+',
-            events:'أحداث الذاكرة التاريخية',
-            market:'جميع فحوص السوق',
-            ledger:'سجل الإتاحة 0–10,000',
-            unknown:'إتاحة غير محسومة'
-          };
-
-          const notes={
-            zero:'صفر مذكور صراحة، قبل فلترة البورصة والقيمة.',
-            present:'وجود الرمز حالياً لا يعني استعادة موثقة أو اجتياز شروط السوق.',
-            drops:'أحداث سابقة محفوظة؛ ليست انخفاضات جديدة في اللقطة الحالية.',
-            events:'أحداث مسجلة في الذاكرة لا في الفحص الحالي.',
-            ledger:'جميع صفوف USD ضمن الحد، بما فيها استبعادات الهوية والبورصة.',
-            unknown:'الكمية غير معروفة أو حد غير دقيق؛ لا تعتبر صفراً.',
-            absent:'قد لا يكون السهم في ملف الوسيط. لا نستنتج نفاد الإتاحة.',
-            market:'يشمل المقبول والمستبعد وغير المحسوم.',
-            matches:'مطابقة أولية للمصدر والسوق؛ تدقيق SEC منفصل.'
-          };
-
-          const status={
-
-            LATEST_AVAILABLE_PROVIDER_MATCH_REVIEW:
-              'مطابقة مبدئية',
-
-            NUMERICAL_AGREEMENT_EVENT_REVIEW:
-              'تقارب رقمي · أحداث معلقة',
-
-            CAPITAL_CONFLICT_REVIEW:
-              'تعارض مالي',
-
-            INSUFFICIENT_EVIDENCE_REVIEW:
-              'أدلة ناقصة',
-
-            PROVIDER_CAP_AT_OR_ABOVE_LIMIT:
-              'القيمة ≥ 5 مليون',
-
-            MISSING_CAP_OR_PRICE:
-              'سعر/قيمة ناقصة',
-
-            QUOTE_FRESHNESS_REVIEW:
-              'تاريخ السعر غير محسوم',
-
-            ABSENT_NOT_ZERO:
-              'غائب — ليس صفراً',
-
-            NOT_IN_SOURCE:
-              'غير موجود بالمصدر',
-
-            LOW_AVAILABLE:
-              'متاح ضمن الحد',
-
-            ABOVE_LIMIT:
-              'الشورت أعلى من الحد',
-
-            IDENTITY_REVIEW:
-              'هوية للمراجعة',
-
-            NO_UNIQUE_LISTING_REVIEW:
-              'الإدراج غير محسوم',
-
-            NON_STOCK_DESCRIPTION:
-              'ليس سهماً عادياً',
-
-            DIRECTORY_OUTSIDE_SCOPE:
-              'خارج نطاق البورصات',
-
-            PREFERRED_REVIEW:
-              'سهم ممتاز للمراجعة',
-
-            ALIAS_SYMBOL_REVIEW:
-              'رمز بديل للمراجعة',
-
-            MISSING_IDENTITY_REVIEW:
-              'هوية ناقصة',
-
-            UNKNOWN_AVAILABILITY:
-              'إتاحة غير محسومة',
-
-            SHORT_DROP:
-              'انخفاض سابق',
-
-            DISAPPEARED:
-              'اختفاء سابق'
-
-          };
-
+          const labels={matches:'مرشحون مبدئياً',verified:'مؤكدة مالياً',zero:'صفر صريح في المصدر',watch:'قائمة المتابعة',absent:'غائبة / غير موجودة',present:'متابعة: موجودة حالياً',drops:'انخفاض تاريخي 80%+',events:'أحداث الذاكرة التاريخية',market:'جميع فحوص السوق',ledger:'سجل الإتاحة 0–10,000',unknown:'إتاحة غير محسومة'};
+          const notes={zero:'صفر مذكور صراحة، قبل فلترة البورصة والقيمة.',present:'وجود الرمز حالياً لا يعني استعادة موثقة أو اجتياز شروط السوق.',drops:'أحداث سابقة محفوظة؛ ليست انخفاضات جديدة في اللقطة الحالية.',events:'أحداث مسجلة في الذاكرة لا في الفحص الحالي.',ledger:'جميع صفوف USD ضمن الحد، بما فيها استبعادات الهوية والبورصة.',unknown:'الكمية غير معروفة أو حد غير دقيق؛ لا تعتبر صفراً.',absent:'قد لا يكون السهم في ملف الوسيط. لا نستنتج نفاد الإتاحة.',market:'يشمل المقبول والمستبعد وغير المحسوم.',matches:'مطابقة أولية للمصدر والسوق؛ تدقيق SEC منفصل.'};
+          const status={LATEST_AVAILABLE_PROVIDER_MATCH_REVIEW:'مطابقة مبدئية',NUMERICAL_AGREEMENT_EVENT_REVIEW:'تقارب رقمي · أحداث معلقة',CAPITAL_CONFLICT_REVIEW:'تعارض مالي',INSUFFICIENT_EVIDENCE_REVIEW:'أدلة ناقصة',PROVIDER_CAP_AT_OR_ABOVE_LIMIT:'القيمة ≥ 5 مليون',MISSING_CAP_OR_PRICE:'سعر/قيمة ناقصة',QUOTE_FRESHNESS_REVIEW:'تاريخ السعر غير محسوم',ABSENT_NOT_ZERO:'غائب — ليس صفراً',NOT_IN_SOURCE:'غير موجود بالمصدر',LOW_AVAILABLE:'متاح ضمن الحد',ABOVE_LIMIT:'الشورت أعلى من الحد',IDENTITY_REVIEW:'هوية للمراجعة',NO_UNIQUE_LISTING_REVIEW:'الإدراج غير محسوم',NON_STOCK_DESCRIPTION:'ليس سهماً عادياً',DIRECTORY_OUTSIDE_SCOPE:'خارج نطاق البورصات',PREFERRED_REVIEW:'سهم ممتاز للمراجعة',ALIAS_SYMBOL_REVIEW:'رمز بديل للمراجعة',MISSING_IDENTITY_REVIEW:'هوية ناقصة',UNKNOWN_AVAILABILITY:'إتاحة غير محسومة',SHORT_DROP:'انخفاض سابق',DISAPPEARED:'اختفاء سابق'};
           const columns=[
-
-            [0,'السهم'],
-            [2,'الشورت'],
-            [4,'CTB %'],
-            [5,'السعر $'],
-
-            [6,'Market Cap $',120],
-            [3,'متاح سابقاً',105],
-            [11,'الانخفاض %',110],
-            [7,'SEC $',125],
-            [9,'البورصة',125],
-            [1,'الحالة',190],
-            [8,'تاريخ البيانات',145],
-            [10,'التفاصيل',270]
-
+           [0,'السهم'],[2,'الشورت'],[4,'CTB %'],[5,'السعر $'],
+           [6,'Market Cap $',120],[3,'متاح سابقاً',105],[11,'الانخفاض %',110],
+           [7,'SEC $',125],[9,'البورصة',125],[1,'الحالة',190],
+           [8,'تاريخ البيانات',145],[10,'التفاصيل',270]
           ];
-
           const headers=columns.map(c=>c[1]);
-
-          function el(tag,text,parent){
-
-            const e=document.createElement(tag);
-
-            e.textContent=text;
-
-            parent.appendChild(e);
-
-            return e;
-
+          function el(tag,text,parent){const e=document.createElement(tag);e.textContent=text;parent.appendChild(e);return e}
+          const n=v=>v==null?'—':typeof v==='number'?v.toLocaleString('en-US',{maximumFractionDigits:4}):String(v);
+          let page=0;const size=75;
+          function resetTableScroll(){
+           const port=$('results-scroll');
+           // LTR scrollport uses nonnegative offsets even with RTL table contents.
+           port.scrollLeft=Math.max(0,port.scrollWidth-port.clientWidth);
+           port.scrollTop=0;
           }
-
-          const n=v=>
-            v==null
-            ?'—'
-            :typeof v==='number'
-            ?v.toLocaleString('en-US',{
-                maximumFractionDigits:4
-              })
-            :String(v);
-
-          let page=0;
-
-          const size=75;
-
           function showReport(){
-
-            const currentTab=$('tab').value;
-
-            $('stats').replaceChildren();
-
-            $('tab').replaceChildren();
-
-            for(const [title,value] of [
-
-              ['صفوف USD',S.usd_rows],
-
-              ['إتاحة ضمن الحد',T.ledger.length],
-
-              ['قائمة السوق',T.market.length],
-
-              ['مطابقة مبدئية',T.matches.length],
-
-              ['صفر صريح',T.zero.length],
-
-              ['مؤكدة مالياً',T.verified.length],
-
-              ['سوق غير محسوم',S.unresolved_market],
-
-              ['إتاحة مجهولة',T.unknown.length],
-
-              ['غائبة في المتابعة',T.absent.length]
-
-            ]){
-
-              const card=el('div','',$('stats'));
-
-              card.className='stat';
-
-              el('small',title,card);
-
-              el('strong',n(value),card);
-
-            }
-
-            for(const [k,v] of Object.entries(labels)){
-
-              const o=el(
-                'option',
-                v+' ('+T[k].length+')',
-                $('tab')
-              );
-
-              o.value=k;
-
-            }
-
-            if(currentTab && Object.hasOwn(T,currentTab)){
-              $('tab').value=currentTab;
-            }
-
-            $('meta').textContent=
-              'اكتمال التقرير: '+
-              new Date(S.completed_utc).toLocaleString(
-                'ar-SA',
-                {
-                  timeZone:'Asia/Riyadh',
-                  calendar:'gregory'
-                }
-              )+
-              ' (السعودية) | جلسة السوق: '+
-              S.last_opened_session+
-              ' | لقطة IBKR: '+
-              S.ibkr_snapshot+
-              ' (توقيت المصدر '+
-              (S.ibkr_timezone_verified?'مؤكد':'غير مؤكد')+
-              ') | لقطة الذاكرة: '+
-              S.recovery_snapshot+
-              ' | Run: '+
-              D.run;
-
-            page=0;
-
-            render();
-
+          const currentTab=$('tab').value;
+          $('stats').replaceChildren();$('tab').replaceChildren();
+          for(const [title,value] of [['صفوف USD',S.usd_rows],['إتاحة ضمن الحد',T.ledger.length],['قائمة السوق',T.market.length],['مطابقة مبدئية',T.matches.length],['صفر صريح',T.zero.length],['مؤكدة مالياً',T.verified.length],['سوق غير محسوم',S.unresolved_market],['إتاحة مجهولة',T.unknown.length],['غائبة في المتابعة',T.absent.length]]){
+           const card=el('div','',$('stats'));card.className='stat';el('small',title,card);el('strong',n(value),card)
           }
-
+          for(const [k,v] of Object.entries(labels)){const o=el('option',v+' ('+T[k].length+')',$('tab'));o.value=k}
+          if(currentTab && Object.hasOwn(T,currentTab))$('tab').value=currentTab;
+          $('meta').textContent='اكتمال التقرير: '+new Date(S.completed_utc).toLocaleString('ar-SA',{timeZone:'Asia/Riyadh',calendar:'gregory'})+' (السعودية) | جلسة السوق: '+S.last_opened_session+' | لقطة IBKR: '+S.ibkr_snapshot+' (توقيت المصدر '+(S.ibkr_timezone_verified?'مؤكد':'غير مؤكد')+') | لقطة الذاكرة: '+S.recovery_snapshot+' | Run: '+D.run;
+          page=0;render();resetTableScroll();
+          }
           for(const [i,h,width] of columns){
-
-            const c=document.createElement('col');
-
-            if(width){
-              c.style.width=width+'px';
-            }else{
-              c.className='primary';
-            }
-
-            $('cols').appendChild(c);
-
-            const th=el('th',h,$('heads'));
-
-            th.scope='col';
-
-            if(i===2){
-              th.title='الشورت المتاح لدى IBKR';
-            }
-
-            if(i===4){
-              th.title='نسبة الاقتراض السنوية CTB';
-            }
-
+           const c=document.createElement('col');
+           if(width)c.style.width=width+'px';else c.className='primary';
+           $('cols').appendChild(c);
+           const th=el('th',h,$('heads'));th.scope='col';
+           if(i===2)th.title='الشورت المتاح لدى IBKR';
+           if(i===4)th.title='نسبة الاقتراض السنوية CTB';
           }
-
           function render(){
-
-            const key=$('tab').value;
-
-            const q=$('search').value
-              .trim()
-              .toUpperCase();
-
-            const i=Number($('sort').value);
-
-            const rows=T[key]
-              .filter(r=>r[0].toUpperCase().includes(q))
-              .sort((a,b)=>{
-
-                if(i===0){
-                  return a[0].localeCompare(b[0]);
-                }
-
-                if(a[i]==null){
-                  return b[i]==null?0:1;
-                }
-
-                if(b[i]==null){
-                  return -1;
-                }
-
-                return [4,11].includes(i)
-                  ?b[i]-a[i]
-                  :a[i]-b[i];
-
-              });
-
-            const last=Math.max(
-              0,
-              Math.ceil(rows.length/size)-1
-            );
-
-            page=Math.min(page,last);
-
-            $('body').replaceChildren();
-
-            $('count').textContent=n(rows.length)+' نتيجة';
-
-            $('note').textContent=notes[key]||'';
-
-            for(const r of rows.slice(
-              page*size,
-              (page+1)*size
-            )){
-
-              const tr=el('tr','',$('body'));
-
-              for(const [j] of columns){
-
-                const v=r[j];
-
-                const td=el(
-                  'td',
-                  j===1?(status[v]||v||'—'):n(v),
-                  tr
-                );
-
-                if(v!=null){
-
-                  td.title=j===1
-                    ?(status[v]||v)
-                    :String(v);
-
-                }
-
-              }
-
+           const key=$('tab').value,q=$('search').value.trim().toUpperCase(),i=Number($('sort').value);
+           const rows=T[key].filter(r=>r[0].toUpperCase().includes(q)).sort((a,b)=>{
+            if(i===0)return a[0].localeCompare(b[0]);
+            if(a[i]==null)return b[i]==null?0:1;
+            if(b[i]==null)return -1;
+            return [4,11].includes(i)?b[i]-a[i]:a[i]-b[i]
+           });
+           const last=Math.max(0,Math.ceil(rows.length/size)-1);page=Math.min(page,last);
+           $('body').replaceChildren();$('count').textContent=n(rows.length)+' نتيجة';$('note').textContent=notes[key]||'';
+           for(const r of rows.slice(page*size,(page+1)*size)){
+            const tr=el('tr','',$('body'));
+            for(const [j] of columns){
+             const v=r[j];
+             const td=el('td',j===1?(status[v]||v||'—'):n(v),tr);
+             if(v!=null)td.title=j===1?(status[v]||v):String(v);
             }
-
-            if(!rows.length){
-
-              const td=el(
-                'td',
-                'لا توجد نتائج مطابقة',
-                el('tr','',$('body'))
-              );
-
-              td.colSpan=headers.length;
-
-            }
-
-            $('page').textContent=
-              (page+1)+' / '+(last+1);
-
-            $('prev').disabled=page===0;
-
-            $('next').disabled=page===last;
-
+           }
+           if(!rows.length){const td=el('td','لا توجد نتائج مطابقة',el('tr','',$('body')));td.colSpan=headers.length}
+           $('page').textContent=(page+1)+' / '+(last+1);$('prev').disabled=page===0;$('next').disabled=page===last
           }
-
-          for(const id of ['tab','search','sort']){
-
-            $(id).addEventListener(
-              id==='search'?'input':'change',
-              ()=>{
-                page=0;
-                render();
-                document.querySelector('.scroll').scrollLeft=0;
-              }
-            );
-
-          }
-
-          $('prev').onclick=()=>{
-            page--;
-            render();
-          };
-
-          $('next').onclick=()=>{
-            page++;
-            render();
-          };
-
+          for(const id of ['tab','search','sort'])$(id).addEventListener(id==='search'?'input':'change',()=>{page=0;render();resetTableScroll()});
+          $('prev').onclick=()=>{page--;render();resetTableScroll()};$('next').onclick=()=>{page++;render();resetTableScroll()};
           showReport();
-
           const CONTROL='https://abu-hisham-short-control.vercel.app/api/scan-v36';
-
           const RUNS='https://api.github.com/repos/fayez1000/abu-hisham-short-scanner/actions/runs/';
-
-          const published=
-            location.origin==='https://fayez1000.github.io' &&
-            [
-              '/abu-hisham-short-scanner/v36/',
-              '/abu-hisham-short-scanner/v36/index.html'
-            ].includes(location.pathname);
-
+          const published=location.origin==='https://fayez1000.github.io' && ['/abu-hisham-short-scanner/v36/','/abu-hisham-short-scanner/v36/index.html'].includes(location.pathname);
           const trackKey='abu-hisham-v36-scan';
-
-          const validId=id=>
-            /^[0-9]+$/.test(String(id??''));
-
-          const wait=ms=>
-            new Promise(resolve=>setTimeout(resolve,ms));
-
-          const scanStatus=(message,kind='')=>{
-
-            $('scan-status').textContent=message;
-
-            $('scan-status').dataset.kind=kind;
-
-          };
-
-          const lock=on=>{
-
-            $('scan-now').disabled=on||!published;
-
-            $('scan-password').disabled=on||!published;
-
-          };
-
-          const saveTrack=t=>{
-
-            try{
-              sessionStorage.setItem(
-                trackKey,
-                JSON.stringify(t)
-              );
-            }catch{}
-
-          };
-
-          const clearTrack=()=>{
-
-            try{
-              sessionStorage.removeItem(trackKey);
-            }catch{}
-
-          };
-
+          const validId=id=>/^[0-9]+$/.test(String(id??''));
+          const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+          const scanStatus=(message,kind='')=>{$('scan-status').textContent=message;$('scan-status').dataset.kind=kind};
+          const lock=on=>{$('scan-now').disabled=on||!published;$('scan-password').disabled=on||!published};
+          const saveTrack=t=>{try{sessionStorage.setItem(trackKey,JSON.stringify(t))}catch{}};
+          const clearTrack=()=>{try{sessionStorage.removeItem(trackKey)}catch{}};
           let refreshing=null;
-
           function refresh(){
-
-            if(!refreshing){
-
-              refreshing=fetchReport().finally(()=>{
-                refreshing=null;
-              });
-
-            }
-
-            return refreshing;
-
+           if(!refreshing)refreshing=fetchReport().finally(()=>{refreshing=null});
+           return refreshing;
           }
-
           async function fetchReport(){
-
-            $('refresh-report').disabled=true;
-
-            try{
-
-              const res=await fetch(
-                location.pathname+'?t='+Date.now(),
-                {
-                  cache:'no-store',
-                  signal:AbortSignal.timeout(20000)
-                }
-              );
-
-              if(!res.ok){
-
-                throw Error('report unavailable');
-
-              }
-
-              const doc=new DOMParser().parseFromString(
-                await res.text(),
-                'text/html'
-              );
-
-              const node=doc.getElementById('data');
-
-              if(!node){
-
-                throw Error('report data missing');
-
-              }
-
-              const next=JSON.parse(node.textContent);
-
-              if(
-                next.summary?.version!=='V36-CURRENT-MARKET-1'||
-                !validId(next.run)||
-                !Number.isFinite(Date.parse(next.summary.completed_utc))||
-                !Object.keys(labels).every(k=>Array.isArray(next.tabs?.[k]))
-              ){
-
-                throw Error('invalid report');
-
-              }
-
-              if(
-                Date.parse(next.summary.completed_utc)<
-                Date.parse(S.completed_utc)
-              ){
-
-                return D;
-
-              }
-
-              if(String(next.run)!==String(D.run)){
-
-                D=next;
-
-                S=D.summary;
-
-                T=D.tabs;
-
-                showReport();
-
-              }
-
-              return D;
-
-            }catch{
-
-              return null;
-
-            }finally{
-
-              $('refresh-report').disabled=!published;
-
+           $('refresh-report').disabled=true;
+           try{
+            const res=await fetch(location.pathname+'?t='+Date.now(),{cache:'no-store',signal:AbortSignal.timeout(20000)});
+            if(!res.ok)throw Error('report unavailable');
+            const doc=new DOMParser().parseFromString(await res.text(),'text/html');
+            const node=doc.getElementById('data');
+            if(!node)throw Error('report data missing');
+            const next=JSON.parse(node.textContent);
+            if(next.summary?.version!=='V36-CURRENT-MARKET-1'||!validId(next.run)||!Number.isFinite(Date.parse(next.summary.completed_utc))||!Object.keys(labels).every(k=>Array.isArray(next.tabs?.[k])))throw Error('invalid report');
+            if(Date.parse(next.summary.completed_utc)<Date.parse(S.completed_utc))return D;
+            if(String(next.run)!==String(D.run)){
+             D=next;S=D.summary;T=D.tabs;showReport();
             }
-
+            return D;
+           }catch{return null}
+           finally{$('refresh-report').disabled=!published}
           }
-
           let monitoring=false;
-
           async function monitor(t){
-
-            if(monitoring)return;
-
-            monitoring=true;
-
-            lock(true);
-
-            saveTrack(t);
-
-            let completed=false;
-
-            try{
-
-              while(Date.now()<t.at+100*60000){
-
-                const d=await refresh();
-
-                if(
-                  d&&
-                  validId(t.id)&&
-                  String(d.run)===String(t.id)
-                ){
-
-                  scanStatus(
-                    String(t.baseline)===String(t.id)
-                      ?'تقرير هذا التشغيل معروض بالفعل.'
-                      :'اكتمل فحص V36 ونُشر تقريره. النتائج محدثة.',
-                    'ok'
-                  );
-
-                  return;
-
-                }
-
-                if(
-                  d&&
-                  String(d.run)!==String(t.baseline)&&
-                  Date.parse(d.summary.completed_utc)>=t.at-60000&&
-                  (!validId(t.id)||completed)
-                ){
-
-                  scanStatus(
-                    'ظهر تقرير أحدث، لكن تعذر ربطه بطلبك بشكل قطعي. راجع وقت التقرير.'
-                  );
-
-                  return;
-
-                }
-
-                if(validId(t.id)&&!completed){
-
-                  try{
-
-                    const res=await fetch(
-                      RUNS+t.id,
-                      {
-                        cache:'no-store',
-                        headers:{
-                          Accept:'application/vnd.github+json'
-                        },
-                        signal:AbortSignal.timeout(10000)
-                      }
-                    );
-
-                    if(res.ok){
-
-                      const r=await res.json();
-
-                      if(String(r.id)!==String(t.id)){
-
-                        throw Error('run mismatch');
-
-                      }
-
-                      if(r.status==='completed'){
-
-                        if(r.conclusion!=='success'){
-
-                          scanStatus(
-                            'انتهى الفحص دون نجاح. التقرير السابق محفوظ.',
-                            'error'
-                          );
-
-                          return;
-
-                        }
-
-                        completed=true;
-
-                        scanStatus(
-                          'نجح المحرك، بانتظار نشر تقرير V36…'
-                        );
-
-                      }else{
-
-                        scanStatus(
-                          r.status==='in_progress'
-                            ?'فحص V36 قيد التنفيذ…'
-                            :'طلب فحص V36 في انتظار التشغيل…'
-                        );
-
-                      }
-
-                    }else{
-
-                      scanStatus(
-                        'بانتظار التقرير المنشور؛ حالة GitHub غير متاحة مؤقتاً.'
-                      );
-
-                    }
-
-                  }catch{
-
-                    scanStatus(
-                      'بانتظار التقرير المنشور؛ الاتصال بحالة GitHub غير متاح.'
-                    );
-
-                  }
-
-                }else if(!validId(t.id)){
-
-                  scanStatus(
-                    'نتابع ظهور تقرير جديد؛ رقم التشغيل غير مؤكد.'
-                  );
-
-                }else{
-
-                  scanStatus(
-                    'نجح المحرك، بانتظار نشر تقرير V36…'
-                  );
-
-                }
-
-                await wait(30000);
-
-              }
-
-              scanStatus(
-                'انتهت مدة المتابعة دون تأكيد النشر. اضغط تحديث التقرير أو تحقق من GitHub.',
-                'error'
-              );
-
-            }finally{
-
-              monitoring=false;
-
-              clearTrack();
-
-              lock(false);
-
-            }
-
-          }
-
-          $('refresh-report').addEventListener(
-            'click',
-            async()=>{
-
-              const d=await refresh();
-
-              if(!monitoring){
-
-                scanStatus(
-                  d
-                    ?'تم تحميل آخر تقرير منشور.'
-                    :'تعذر تحديث التقرير؛ التقرير السابق محفوظ.',
-                  d?'ok':'error'
-                );
-
-              }
-
-            }
-          );
-
-          $('scan-form').addEventListener(
-            'submit',
-            async event=>{
-
-              event.preventDefault();
-
-              if(!published||$('scan-now').disabled)return;
-
-              let password=$('scan-password').value;
-
-              $('scan-password').value='';
-
-              lock(true);
-
-              const t={
-                id:null,
-                baseline:String(D.run),
-                at:Date.now()
-              };
-
-              scanStatus('جاري إرسال طلب فحص V36…');
-
+           if(monitoring)return;
+           monitoring=true;lock(true);saveTrack(t);
+           let completed=false;
+           try{
+            while(Date.now()<t.at+100*60000){
+             const d=await refresh();
+             if(d&&validId(t.id)&&String(d.run)===String(t.id)){
+              scanStatus(String(t.baseline)===String(t.id)?'تقرير هذا التشغيل معروض بالفعل.':'اكتمل فحص V36 ونُشر تقريره. النتائج محدثة.','ok');
+              return;
+             }
+             if(d&&String(d.run)!==String(t.baseline)&&Date.parse(d.summary.completed_utc)>=t.at-60000&&(!validId(t.id)||completed)){
+              scanStatus('ظهر تقرير أحدث، لكن تعذر ربطه بطلبك بشكل قطعي. راجع وقت التقرير.');
+              return;
+             }
+             if(validId(t.id)&&!completed){
               try{
-
-                const res=await fetch(
-                  CONTROL,
-                  {
-                    method:'POST',
-                    headers:{
-                      Authorization:'Bearer '+password
-                    },
-                    cache:'no-store',
-                    signal:AbortSignal.timeout(35000)
-                  }
-                );
-
-                password='';
-
-                const result=await res.json();
-
-                if(
-                  res.status===202||
-                  (res.status===409&&result.status==='already_running')||
-                  (res.status===429&&result.status==='cooldown')
-                ){
-
-                  t.id=validId(result.run_id)
-                    ?String(result.run_id)
-                    :null;
-
-                  scanStatus(
-                    res.status===202
-                      ?'تم قبول طلب فحص V36.'
-                      :res.status===409
-                      ?'يوجد فحص جارٍ؛ نتابعه.'
-                      :'تم طلب فحص مؤخراً؛ نتابعه.'
-                  );
-
-                  await monitor(t);
-
-                }else if(res.status===401){
-
-                  scanStatus(
-                    'كلمة مرور الفحص غير صحيحة.',
-                    'error'
-                  );
-
-                }else if(res.status===503){
-
-                  scanStatus(
-                    'خدمة التحكم غير مهيأة. راجع Vercel.',
-                    'error'
-                  );
-
-                }else if(
-                  result.error==='SCAN_REQUEST_UNCERTAIN'||
-                  result.error==='GITHUB_DISPATCH_ERROR'
-                ){
-
-                  scanStatus(
-                    'تعذر تأكيد الطلب. لا تعِد إرساله الآن. نتابع التقرير…',
-                    'error'
-                  );
-
-                  await monitor(t);
-
-                }else{
-
-                  scanStatus(
-                    'تعذر تشغيل V36. رمز الخطأ: '+res.status,
-                    'error'
-                  );
-
-                }
-
-              }catch{
-
-                scanStatus(
-                  'تعذر تأكيد الطلب بسبب الاتصال. لا تعِد إرساله قبل المراجعة.',
-                  'error'
-                );
-
-                await monitor(t);
-
-              }finally{
-
-                password='';
-
-                lock(false);
-
-              }
-
+               const res=await fetch(RUNS+t.id,{cache:'no-store',headers:{Accept:'application/vnd.github+json'},signal:AbortSignal.timeout(10000)});
+               if(res.ok){
+                const r=await res.json();
+                if(String(r.id)!==String(t.id))throw Error('run mismatch');
+                if(r.status==='completed'){
+                 if(r.conclusion!=='success'){scanStatus('انتهى الفحص دون نجاح. التقرير السابق محفوظ.','error');return}
+                 completed=true;scanStatus('نجح المحرك، بانتظار نشر تقرير V36…');
+                }else scanStatus(r.status==='in_progress'?'فحص V36 قيد التنفيذ…':'طلب فحص V36 في انتظار التشغيل…');
+               }else scanStatus('بانتظار التقرير المنشور؛ حالة GitHub غير متاحة مؤقتاً.');
+              }catch{scanStatus('بانتظار التقرير المنشور؛ الاتصال بحالة GitHub غير متاح.')}
+             }else if(!validId(t.id)){
+              scanStatus('نتابع ظهور تقرير جديد؛ رقم التشغيل غير مؤكد.');
+             }else{
+              scanStatus('نجح المحرك، بانتظار نشر تقرير V36…');
+             }
+             await wait(30000);
             }
-          );
-
-          lock(false);
-
-          $('refresh-report').disabled=!published;
-
-          if(!published){
-
-            scanStatus(
-              'زر الفحص يعمل في صفحة V36 المنشورة فقط.'
-            );
-
-          }else{
-
-            try{
-
-              const t=JSON.parse(
-                sessionStorage.getItem(trackKey)||'null'
-              );
-
-              if(
-                t&&
-                Number.isFinite(t.at)&&
-                t.at<=Date.now()&&
-                Date.now()<t.at+100*60000&&
-                (!t.id||validId(t.id))
-              ){
-
-                monitor(t);
-
-              }else{
-
-                clearTrack();
-
-              }
-
-            }catch{}
-
+            scanStatus('انتهت مدة المتابعة دون تأكيد النشر. اضغط تحديث التقرير أو تحقق من GitHub.','error');
+           }finally{monitoring=false;clearTrack();lock(false)}
           }
-
+          $('refresh-report').addEventListener('click',async()=>{
+           const d=await refresh();
+           if(!monitoring)scanStatus(d?'تم تحميل آخر تقرير منشور.':'تعذر تحديث التقرير؛ التقرير السابق محفوظ.',d?'ok':'error');
+          });
+          $('scan-form').addEventListener('submit',async event=>{
+           event.preventDefault();if(!published||$('scan-now').disabled)return;
+           let password=$('scan-password').value;
+           $('scan-password').value='';lock(true);
+           const t={id:null,baseline:String(D.run),at:Date.now()};
+           scanStatus('جاري إرسال طلب فحص V36…');
+           try{
+            const res=await fetch(CONTROL,{method:'POST',headers:{Authorization:'Bearer '+password},cache:'no-store',signal:AbortSignal.timeout(35000)});
+            password='';
+            const result=await res.json();
+            if(res.status===202||(res.status===409&&result.status==='already_running')||(res.status===429&&result.status==='cooldown')){
+             t.id=validId(result.run_id)?String(result.run_id):null;
+             scanStatus(res.status===202?'تم قبول طلب فحص V36.':res.status===409?'يوجد فحص جارٍ؛ نتابعه.':'تم طلب فحص مؤخراً؛ نتابعه.');
+             await monitor(t);
+            }else if(res.status===401)scanStatus('كلمة مرور الفحص غير صحيحة.','error');
+            else if(res.status===503)scanStatus('خدمة التحكم غير مهيأة. راجع Vercel.','error');
+            else if(result.error==='SCAN_REQUEST_UNCERTAIN'||result.error==='GITHUB_DISPATCH_ERROR'){
+             scanStatus('تعذر تأكيد الطلب. لا تعِد إرساله الآن. نتابع التقرير…','error');
+             await monitor(t);
+            }else scanStatus('تعذر تشغيل V36. رمز الخطأ: '+res.status,'error');
+           }catch{scanStatus('تعذر تأكيد الطلب بسبب الاتصال. لا تعِد إرساله قبل المراجعة.','error');await monitor(t)}
+           finally{password='';lock(false)}
+          });
+          lock(false);$('refresh-report').disabled=!published;
+          if(!published)scanStatus('زر الفحص يعمل في صفحة V36 المنشورة فقط.');
+          else{
+           try{
+            const t=JSON.parse(sessionStorage.getItem(trackKey)||'null');
+            if(t&&Number.isFinite(t.at)&&t.at<=Date.now()&&Date.now()<t.at+100*60000&&(!t.id||validId(t.id)))monitor(t);
+            else clearTrack();
+           }catch{clearTrack()}
+          }
           </script></body></html>"""
-
           out=Path("preview")
-
           out.mkdir(exist_ok=True)
-
-          (out/"index.html").write_text(
-              html.replace("__DATA__",data),
-              encoding="utf-8"
-          )
-
+          (out/"index.html").write_text(html.replace("__DATA__",data),encoding="utf-8")
           print({k:len(v) for k,v in tabs.items()})
-
           PYCODE
-
       - name: Upload independent preview
         uses: actions/upload-artifact@v4
         with:
