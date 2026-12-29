@@ -1,0 +1,253 @@
+name: Abu Hisham V36 Current Market Verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-v36-current
+  cancel-in-progress: false
+
+jobs:
+  current-market:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install yfinance==1.9.0 pandas-market-calendars lxml==6.1.1 PyYAML==6.0.3
+      - name: Verify current market and recover watchlist
+        run: |
+          python3 - <<'PY'
+          import json, os, re, time, subprocess
+          from collections import Counter
+          from datetime import datetime, timedelta
+          from pathlib import Path
+
+          VERSION = "V36-CURRENT-MARKET-1"
+          WORKFLOW = "market-short-current-v221036.yml"
+          ARTIFACT = "abu-hisham-short-current-v221036"
+          WATCH = {"MRNO", "COOT", "CETX", "VRAX", "VWAV"}
+
+          def require(ok, msg):
+              if not ok:
+                  raise RuntimeError(msg)
+
+          def read(p):
+              return json.loads(Path(p).read_text())
+
+          def latest(workflow, artifact, folder, optional=False):
+              runs = json.loads(subprocess.check_output([
+                  "gh", "run", "list", "--repo", os.environ["GITHUB_REPOSITORY"],
+                  "--workflow", workflow, "--branch", "main", "--status", "success",
+                  "--limit", "5", "--json", "databaseId"], text=True))
+              ids = [str(r["databaseId"]) for r in runs
+                     if str(r["databaseId"]) != os.environ["GITHUB_RUN_ID"]]
+              if not ids and optional:
+                  return None
+              require(bool(ids), "Required successful workflow missing: " + workflow)
+              download(ids[0], artifact, folder)
+              return ids[0]
+
+          def download(rid, artifact, folder):
+              require(re.fullmatch(r"[0-9]+", rid), "Invalid run ID")
+              subprocess.run(["gh", "run", "download", rid, "--repo",
+                              os.environ["GITHUB_REPOSITORY"], "--name", artifact,
+                              "--dir", folder], check=True)
+
+          def history(core, meta, recovery, snapshot, memory, at):
+              require(recovery["version"] == "V36-HISTORICAL-RECOVERY-1"
+                      and memory["version"] == "V2.2.10.36-MEMORY-1"
+                      and recovery["snapshot"] == snapshot["snapshot"] == memory["snapshot"]
+                      and recovery["retrieved_utc"] == memory["retrieved_utc"]
+                      and snapshot["sha256"] == memory["sha256"]
+                      and len(snapshot["rows"]) == memory["total_rows"]
+                      and dict(Counter(r["status"] for r in recovery["rows"])) == recovery["counts"],
+                      "Recovery or memory integrity mismatch")
+              t = datetime.fromisoformat(memory["retrieved_utc"])
+              require(t.tzinfo is not None and timedelta(0) <= at-t <= timedelta(days=90),
+                      "Historical recovery expired or invalid")
+              a, b = core.stamp(snapshot["snapshot"]), core.stamp(meta["ibkr_snapshot"])
+              require(b >= a and meta["ibkr_total_rows"] >= .8*memory["total_rows"],
+                      "Older or incomplete current IBKR snapshot")
+              require(b != a or snapshot["sha256"] == meta["ibkr_sha256"],
+                      "Conflicting snapshot content")
+
+          def track(usd, aliases, recovery, low, market_rows):
+              # Missing is never converted into zero; even an old identity can be ambiguous.
+              hist = [r for r in recovery["rows"] if r["status"] == "ABSENT_NOT_ZERO"]
+              rows = []
+              symbols = WATCH | {r["symbol"] for r in hist}
+              for sym in sorted(symbols):
+                  hs = [r for r in hist if r["symbol"] == sym]
+                  cur = [r for r in usd if r["symbol"] == sym]
+                  for h in hs or [None]:
+                      collisions = [r for r in usd if h and
+                                    (r["conid"] == h["conid"] or r["figi"] == h["figi"])]
+                      match = [r for r in cur if not h or
+                               (r["conid"] == h["conid"] and r["figi"] == h["figi"])]
+                      a = match[0] if len(match)==len(cur)==1 and (not h or len(collisions)==1) else None
+                      if a and (not re.fullmatch(r"[1-9][0-9]*",a["conid"]) or not re.fullmatch(r"BBG[A-Z0-9]{9}",a["figi"]) or
+                                sum(x["conid"]==a["conid"] or x["figi"]==a["figi"] for x in usd)!=1):
+                          a=None
+                      n = a["available"] if a else None
+                      status = ("IDENTITY_REVIEW" if not a and (cur or collisions) else
+                                ("ABSENT_NOT_ZERO" if h else "NOT_IN_SOURCE") if not a else
+                                "AVAILABILITY_UNKNOWN" if n is None else
+                                "EXPLICIT_ZERO" if n==0 else
+                                "LOW_AVAILABLE" if n<=10000 else "ABOVE_LIMIT")
+                      ms = next((r["status"] for r in market_rows if a and
+                                 r["source"]["row_id"] == a["row_id"]), None)
+                      ls = next((r["status"] for r in low if a and
+                                 r["row_id"] == a["row_id"]), None)
+                      listings = aliases.get(sym, [])
+                      listing = listings[0] if len(listings)==1 and listings[0]["eligible"] and listings[0]["symbol"]==sym else {}
+                      rows.append(dict(symbol=sym, status=status, available=n,
+                                       ctb_pct=a["ctb_pct"] if a else None,
+                                       current_identity=a, history=h, market_status=ms or ls,
+                                       listing_exchange=listing.get("exchange"),
+                                       historical_market_only=None))
+              return rows
+
+          def main():
+              import yfinance as yf
+              import pandas_market_calendars as pmc
+              import yaml, types
+              require(os.environ.get("GITHUB_REF")=="refs/heads/main", "Run on main only")
+              p = Path(".github/workflows/market-short-final-operational-v221035.yml")
+              wf = yaml.safe_load(p.read_bytes())
+              run = next(x["run"] for x in wf["jobs"]["final-scanner"]["steps"]
+                         if x.get("name")=="Run final operational scanner")
+              require(run.startswith("python3 - <<'PY'\n") and run.rstrip().endswith("\nPY"), "V35 layout changed")
+              v = types.ModuleType("v35")
+              exec(compile(run.split("\n",1)[1].rstrip().rsplit("\nPY",1)[0],str(p),"exec"),v.__dict__)
+              require(v.VERSION.endswith("2.2.10.35") and v.LIMIT==5000000 and v.MAX_SHORT==10000,"V35 version mismatch")
+              v34,h34=v.load_engine()
+              v33,h33=v34.engine(v34.V33,"smart-live-batch","Resume market scan with fresh IBKR data","v33")
+              b,h32=v33.load_base(v33.BASE)
+              core,h20=b.load_core(b.BASE)
+              ix,h28=v34.engine(v34.V28,"capital-verification","Analyze historical capital evidence and targeted SEC documents","v28")
+              core.tests()
+              require(re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", core.CONTACT), "SEC_CONTACT_EMAIL missing")
+              rid=latest("market-short-recovery-v221036.yml","abu-hisham-short-recovery-v221036","recovery-input")
+              recovery=read("recovery-input/recovery.json")
+              mid=next(x["run"] for x in recovery["accepted"] if x["kind"]=="V36" and x["snapshot"]==recovery["snapshot"] and x["retrieved_utc"]==recovery["retrieved_utc"])
+              download(mid,"abu-hisham-short-memory-v221036","memory-input")
+              snapshot=read("memory-input/snapshot.json")
+              memory=read("memory-input/report.json")
+              old35,prior35,cs,_=v.previous(core)
+              require(cs!="CHECKPOINT_UNAVAILABLE_REVIEW","V35 checkpoint unavailable; do not bypass access stop")
+              prev=latest(WORKFLOW,ARTIFACT,"previous-current",optional=True)
+              previous=read("previous-current/checkpoint.json") if prev else None
+              if previous:
+                  v.validate_checkpoint(previous)
+              old=previous or old35
+              acquired=core.now()
+              today,last,cal=b.make_calendars(core,pmc,acquired)
+              usd,aliases,meta=b.acquire_sources(core,today,last)
+              history(core,meta,recovery,snapshot,memory,core.now())
+              meta["last_opened_session"]=str(last)
+              meta["source_dates_ok"]=bool(meta["ibkr_snapshot_date_ok"] and meta["listing_directory_date_ok"])
+              # Preserve access stops from both workflows.
+              if old:
+                  for field in ("market_stop_at","sec_stop_at"):
+                      holds=[v.blocked(x,field,str(last),core.now())[1] for x in (previous,old35)
+                             if x and v.blocked(x,field,str(last),core.now())[0]]
+                      if holds:
+                          old["summary"][field]=max(holds)
+                          old["summary"]["last_opened_session"]=str(last)
+              rows,low,unknown,n,mhold,mstop=v.market_scan(v33,b,core,usd,aliases,meta,cal,core.now,
+                  lambda s:yf.Ticker(s).get_info(),old,"VALID_CHECKPOINT" if old else "FIRST_RUN",lambda:time.sleep(2))
+              v.revalidate(v33,b,core,rows,cal,core.now(),meta["source_dates_ok"])
+              candidates=[r for r in rows if r["status"] in (v33.CANDIDATE,v33.CTB_MISSING)]
+              sec,st,h,shold,sstop=v.sec_scan(v34,core,ix,candidates,old,"VALID_CHECKPOINT" if old else "FIRST_RUN",str(last),core.now)
+              watch=track(usd,aliases,recovery,low,rows)
+              # Historical matches and named absent symbols: quote-only, never qualified.
+              requests=0
+              if meta["source_dates_ok"] and not mhold and not mstop:
+                  for r in watch:
+                      if r["status"] not in ("ABSENT_NOT_ZERO","NOT_IN_SOURCE") or not r["listing_exchange"]:
+                          continue
+                      if not (r["symbol"] in WATCH or (r["history"] or {}).get("market_review")=="HISTORICAL_MATCH_RECHECK"):
+                          continue
+                      if requests>=10 or n+requests>=500:
+                          break
+                      time.sleep(2)
+                      requests+=1
+                      try:
+                          m=b.screen(core,dict(symbol=r["symbol"],exchange=r["listing_exchange"]),
+                                     yf.Ticker(r["symbol"]).get_info(),core.now(),cal)
+                          r["historical_market_only"]=m
+                          if m["status"]=="MISSING_CAP_OR_PRICE":
+                              break
+                      except Exception as e:
+                          r["historical_market_only"]={"status":"PROVIDER_ERROR_REVIEW","error_type":type(e).__name__}
+                          mstop=core.now().isoformat()
+                          break
+              end=core.now()
+              end_today,end_last,_=b.make_calendars(core,pmc,end)
+              dates=bool(meta["source_dates_ok"] and str(end_last)==str(last)
+                         and b.date_ok(core.stamp(meta["ibkr_snapshot"]).date(),end_today,end_last)
+                         and all(b.date_ok(datetime.fromisoformat(x["created"]).date(),end_today,end_last) for x in meta["directory_sources"]))
+              meta["source_dates_ok_at_report"]=dates
+              v.revalidate(v33,b,core,rows,cal,end,dates)
+              # Refresh watch classification from final market outcomes.
+              for r in watch:
+                  a=r["current_identity"]
+                  if a:
+                      r["market_status"]=next((x["status"] for x in rows if x["source"]["row_id"]==a["row_id"]),r["market_status"])
+                  if r["historical_market_only"] and not dates:
+                      r["historical_market_only"].update(quote_fresh=False,status="SOURCE_DATE_REVIEW")
+              obj=v.report(v33,v34,b,core,meta,rows,low,unknown,n,mhold,mstop,sec,st,h,shold,sstop,
+                           prev or prior35,"VALID_CHECKPOINT" if old else "FIRST_RUN",None,core.now)
+              out=Path("current-report")
+              out.mkdir(exist_ok=True)
+              # The internal checkpoint retains V35 schema for the reused validator.
+              (out/"checkpoint.json").write_text(json.dumps(obj,allow_nan=False))
+              obj["summary"].update(version=VERSION,recovery_run=rid,memory_run=mid,
+                   recovery_snapshot=recovery["snapshot"],history_quote_requests=requests,
+                   watch_counts=dict(Counter(r["status"] for r in watch)),
+                   engine_hashes=dict(v35=core.sha(p.read_bytes()),v34=h34,v33=h33,v32=h32,v20=h20,v28=h28))
+              obj["watch"]=watch
+              obj["historical_memory_events"]=recovery["memory_events"]
+              (out/"current.json").write_text(json.dumps(obj,indent=2,allow_nan=False))
+              (out/"summary.json").write_text(json.dumps(obj["summary"],indent=2,allow_nan=False))
+              b.csv_write(out/"current-candidates.csv",["symbol","short_available","ctb_pct","price_usd","provider_cap_usd","sec_estimate_usd","sec_status","tier"],obj["candidates"])
+              b.csv_write(out/"watch.csv",["symbol","status","available","ctb_pct","market_status","listing_exchange"],watch)
+              b.csv_write(out/"identity-review.csv",["symbol","available","figi","conid","status"],low)
+              md="# V36 Current Market Verification\n\n"
+              md+=f"Current IBKR snapshot: {meta['ibkr_snapshot']} (timezone unverified)\n\n"
+              md+=f"Eligible queue: {len(rows)}; provider matches: {len(obj['candidates'])}; unresolved: {len(obj['unresolved_market'])}\n\n"
+              md+="Missing is not zero. Historical quote reviews are not current matches. No final verified matches asserted.\n\n"
+              md+="| Symbol | Available | CTB | Status |\n|---|---:|---:|---|\n"
+              for r in watch:
+                  if r["symbol"] in WATCH or (r["history"] or {}).get("market_review")=="HISTORICAL_MATCH_RECHECK":
+                      md+=f"| {r['symbol']} | {r['available']} | {r['ctb_pct']} | {r['status']} |\n"
+              (out/"report.md").write_text(md)
+              print(md)
+              if os.environ.get("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+                      f.write(md)
+
+          if __name__=="__main__":
+              main()
+          PY
+      - name: Save V36 current verification
+        uses: actions/upload-artifact@v6
+        with:
+          name: abu-hisham-short-current-v221036
+          path: current-report/
+          if-no-files-found: error
+          retention-days: 30
