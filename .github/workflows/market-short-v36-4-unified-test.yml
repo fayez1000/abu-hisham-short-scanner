@@ -1,0 +1,766 @@
+name: Abu Hisham V36.4 Unified Scan Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: abu-hisham-v36-4-unified
+  cancel-in-progress: false
+
+jobs:
+  unified:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Run and verify the three stages
+        run: |
+          python3 -u - <<'PY'
+          import json, os, re, subprocess, time, hashlib
+          from pathlib import Path
+          from collections import Counter
+          from datetime import datetime, timezone
+
+          REPO=os.environ["GITHUB_REPOSITORY"]
+          SHA=os.environ["GITHUB_SHA"]
+          ROOT="repos/"+REPO+"/actions/"
+          API_VERSION="2026-03-10"
+
+          STAGES=[
+              (
+                  "market-short-current-v2210361.yml",
+                  "abu-hisham-short-current-v2210361",
+                  "base",
+                  90
+              ),
+              (
+                  "market-short-v36-2-absent-review.yml",
+                  "abu-hisham-short-v36-2-absent-review",
+                  "review",
+                  25
+              ),
+              (
+                  "market-short-v36-3-dashboard-preview.yml",
+                  "abu-hisham-short-v36-3-dashboard-preview",
+                  "preview",
+                  20
+              ),
+          ]
+
+          def require(ok,msg):
+
+              if not ok:
+                  raise RuntimeError(msg)
+
+          def gh(*args):
+
+              return subprocess.check_output(
+                  ["gh",*args],
+                  text=True,
+                  timeout=120
+              )
+
+          def api(path,*args):
+
+              return json.loads(
+                  gh(
+                      "api",
+                      path,
+                      "-H",
+                      "Accept: application/vnd.github+json",
+                      "-H",
+                      "X-GitHub-Api-Version: "+API_VERSION,
+                      *args
+                  )
+              )
+
+          def read(path):
+
+              return json.loads(
+                  Path(path).read_text()
+              )
+
+          def run_id(x):
+
+              require(
+                  type(x) is int and x>0,
+                  "Missing exact workflow run ID"
+              )
+
+              return str(x)
+
+          def run_info(id):
+
+              return api(
+                  ROOT+"runs/"+id
+              )
+
+          def validate_run(r,id,wid):
+
+              require(
+                  str(r["id"])==id,
+                  "Wrong run ID"
+              )
+
+              require(
+                  r["workflow_id"]==wid,
+                  "Wrong workflow"
+              )
+
+              require(
+                  r["head_branch"]=="main",
+                  "Wrong branch"
+              )
+
+              require(
+                  r["head_sha"]==SHA,
+                  "Main changed during scan"
+              )
+
+              require(
+                  r["head_repository"]["full_name"].lower()
+                  ==REPO.lower(),
+                  "Wrong repository"
+              )
+
+              require(
+                  r["event"]=="workflow_dispatch",
+                  "Wrong trigger"
+              )
+
+              require(
+                  r["run_attempt"]==1,
+                  "Run was repeated"
+              )
+
+          def stage_info():
+
+              result={}
+
+              for wf,_,_,_ in STAGES:
+
+                  m=api(
+                      ROOT+"workflows/"+wf
+                  )
+
+                  require(
+                      m["state"]=="active",
+                      "Disabled workflow: "+wf
+                  )
+
+                  result[wf]=m["id"]
+
+              return result
+
+          def no_active(ids):
+
+              for wf,wid in ids.items():
+
+                  data=api(
+                      ROOT
+                      +"workflows/"
+                      +str(wid)
+                      +"/runs?branch=main&per_page=30"
+                  )
+
+                  require(
+                      not any(
+                          r["status"]!="completed"
+                          for r in data["workflow_runs"]
+                      ),
+                      "Another stage is active: "+wf
+                  )
+
+          def latest_success(wid,id):
+
+              data=api(
+                  ROOT
+                  +"workflows/"
+                  +str(wid)
+                  +"/runs?branch=main&status=success&per_page=1"
+              )
+
+              rows=data["workflow_runs"]
+
+              require(
+                  rows
+                  and str(rows[0]["id"])==id,
+                  "A different successful run appeared; retry unified scan"
+              )
+
+          def dispatch(wf,wid,minutes):
+
+              print(
+                  "Starting:",
+                  wf,
+                  flush=True
+              )
+
+              # Dispatch only once.
+              # Never guess a run ID.
+
+              try:
+
+                  result=api(
+                      ROOT
+                      +"workflows/"
+                      +str(wid)
+                      +"/dispatches",
+                      "--method",
+                      "POST",
+                      "-f",
+                      "ref=main"
+                  )
+
+                  id=run_id(
+                      result["workflow_run_id"]
+                  )
+
+              except Exception as e:
+
+                  raise RuntimeError(
+                      "Dispatch not confirmed for "
+                      +wf
+                      +"; check Actions before retrying"
+                  ) from e
+
+              print(
+                  "Tracking exact run:",
+                  id,
+                  flush=True
+              )
+
+              deadline=(
+                  time.monotonic()
+                  +minutes*60
+              )
+
+              last=None
+              failures=0
+
+              while time.monotonic()<deadline:
+
+                  try:
+
+                      r=run_info(id)
+
+                  except (
+                      subprocess.SubprocessError,
+                      ValueError
+                  ):
+
+                      failures+=1
+
+                      require(
+                          failures<8,
+                          "Cannot read run status; check Actions"
+                      )
+
+                      time.sleep(20)
+
+                      continue
+
+                  failures=0
+
+                  validate_run(
+                      r,
+                      id,
+                      wid
+                  )
+
+                  state=r["status"]
+
+                  if state!=last:
+
+                      print(
+                          wf,
+                          state,
+                          flush=True
+                      )
+
+                      last=state
+
+                  if state=="completed":
+
+                      require(
+                          r["conclusion"]=="success",
+                          wf
+                          +" ended: "
+                          +str(r["conclusion"])
+                      )
+
+                      return id
+
+                  time.sleep(20)
+
+              raise RuntimeError(
+                  "Timed out waiting for "
+                  +wf
+                  +" run "
+                  +id
+                  +"; check Actions"
+              )
+
+          def download(id,art,folder):
+
+              require(
+                  not Path(folder).exists(),
+                  "Unexpected existing folder"
+              )
+
+              gh(
+                  "run",
+                  "download",
+                  id,
+                  "--repo",
+                  REPO,
+                  "--name",
+                  art,
+                  "--dir",
+                  folder
+              )
+
+          def validate_base():
+
+              d=read(
+                  "base/current.json"
+              )
+
+              s=d["summary"]
+
+              require(
+                  s["version"]
+                  =="V36.1-CURRENT-MARKET-1",
+                  "Base version"
+              )
+
+              require(
+                  s["source_dates_ok"] is True
+                  and s["source_dates_ok_at_report"] is True,
+                  "Source failed date validation"
+              )
+
+              require(
+                  s["max_short_inclusive"]==10000
+                  and s["market_cap_limit_usd"]==5000000
+                  and s["market_cap_limit_exclusive"] is True,
+                  "Filter mismatch"
+              )
+
+              require(
+                  hashlib.sha256(
+                      Path(
+                          "base/ibkr-usa.txt"
+                      ).read_bytes()
+                  ).hexdigest()
+                  ==s["ibkr_sha256"],
+                  "Raw source hash mismatch"
+              )
+
+              require(
+                  len(d["candidates"])
+                  ==s["provider_candidates"],
+                  "Candidate count mismatch"
+              )
+
+              require(
+                  len(d["verified_matches"])
+                  ==s["final_verified_matches"],
+                  "Verified count mismatch"
+              )
+
+              return d
+
+          def validate_review(d,base_id):
+
+              a=read(
+                  "review/report.json"
+              )
+
+              s=a["summary"]
+
+              require(
+                  s["version"]
+                  =="V36.2-ABSENT-MARKET-REVIEW-1",
+                  "Review version"
+              )
+
+              require(
+                  str(s["base_run"])==base_id,
+                  "Review belongs to another scan"
+              )
+
+              for k in (
+                  "ibkr_snapshot",
+                  "ibkr_retrieved_utc"
+              ):
+
+                  require(
+                      s[k]==d["summary"][k],
+                      "Different IBKR snapshot"
+                  )
+
+              require(
+                  len(a["rows"])==s["absent_rows"],
+                  "Absent count mismatch"
+              )
+
+              require(
+                  dict(
+                      Counter(
+                          r["review_status"]
+                          for r in a["rows"]
+                      )
+                  )==s["review_counts"],
+                  "Review counts mismatch"
+              )
+
+              require(
+                  s["current_matches"]
+                  ==s["financially_verified"]
+                  ==0,
+                  "Absent match promoted"
+              )
+
+              require(
+                  all(
+                      r["available"] is None
+                      and r["ctb_pct"] is None
+                      and r["current_match"] is False
+                      and r["verified"] is False
+                      for r in a["rows"]
+                  ),
+                  "Absent availability was invented"
+              )
+
+              return a
+
+          def validate_preview(
+              d,
+              a,
+              base_id,
+              review_id
+          ):
+
+              h=Path(
+                  "preview/index.html"
+              ).read_text()
+
+              m=re.search(
+                  r'<script type="application/json" id="data">([\s\S]*?)</script>',
+                  h
+              )
+
+              require(
+                  m is not None,
+                  "Missing preview data"
+              )
+
+              p=json.loads(
+                  m.group(1)
+              )
+
+              require(
+                  str(p["base_run"])==base_id
+                  and str(p["review_run"])==review_id,
+                  "Preview used different runs"
+              )
+
+              require(
+                  p["snapshot"]
+                  ==d["summary"]["ibkr_snapshot"]
+                  and p["retrieved"]
+                  ==d["summary"]["ibkr_retrieved_utc"],
+                  "Preview snapshot mismatch"
+              )
+
+              require(
+                  p["base"]
+                  ==d["summary"]["completed_utc"]
+                  and p["review"]
+                  ==a["summary"]["completed_utc"],
+                  "Preview timing mismatch"
+              )
+
+              t=p["tabs"]
+
+              require(
+                  all(
+                      isinstance(r,list)
+                      and len(r)==15
+                      for rows in t.values()
+                      for r in rows
+                  ),
+                  "Wrong table schema"
+              )
+
+              expected={
+
+                  "matches":
+                      len(d["candidates"]),
+
+                  "absent_low":
+                      sum(
+                          r["review_status"]
+                          =="CAP_BELOW_LIMIT_SHORT_UNKNOWN"
+                          for r in a["rows"]
+                      ),
+
+                  "absent_all":
+                      len(a["rows"]),
+
+                  "verified":
+                      len(d["verified_matches"]),
+
+                  "unresolved":
+                      len(d["unresolved_market"]),
+
+                  "watch":
+                      len(d["watch"]),
+
+                  "zero":
+                      sum(
+                          r["available"]==0
+                          for r in d["low_short_identity_ledger"]
+                      ),
+
+                  "market":
+                      len(d["market_rows"]),
+
+                  "ledger":
+                      len(d["low_short_identity_ledger"]),
+
+                  "unknown":
+                      len(d["unknown_availability_rows"]),
+
+                  "events":
+                      len(d["historical_memory_events"]),
+
+              }
+
+              require(
+                  {
+                      k:len(v)
+                      for k,v in t.items()
+                  }==expected,
+                  "Preview count mismatch"
+              )
+
+              require(
+                  all(
+                      r[1] is None
+                      and r[2] is None
+                      for r in
+                      t["absent_all"]+t["absent_low"]
+                  ),
+                  "Preview invented availability"
+              )
+
+              return p,expected
+
+          def main():
+
+              ids=stage_info()
+
+              no_active(ids)
+
+              runs={}
+
+              d=a=p=counts=None
+
+              for wf,art,folder,minutes in STAGES:
+
+                  no_active(ids)
+
+                  for prev,id in runs.items():
+
+                      latest_success(
+                          ids[prev],
+                          id
+                      )
+
+                  id=dispatch(
+                      wf,
+                      ids[wf],
+                      minutes
+                  )
+
+                  runs[wf]=id
+
+                  latest_success(
+                      ids[wf],
+                      id
+                  )
+
+                  download(
+                      id,
+                      art,
+                      folder
+                  )
+
+                  if folder=="base":
+
+                      d=validate_base()
+
+                  elif folder=="review":
+
+                      a=validate_review(
+                          d,
+                          runs[STAGES[0][0]]
+                      )
+
+                  else:
+
+                      p,counts=validate_preview(
+                          d,
+                          a,
+                          runs[STAGES[0][0]],
+                          runs[STAGES[1][0]]
+                      )
+
+              for wf,id in runs.items():
+
+                  latest_success(
+                      ids[wf],
+                      id
+                  )
+
+              base=d["summary"]
+              review=a["summary"]
+
+              summary=dict(
+
+                  version="V36.4-UNIFIED-TEST-1",
+
+                  completed_utc=datetime.now(
+                      timezone.utc
+                  ).isoformat(),
+
+                  unified_run=os.environ[
+                      "GITHUB_RUN_ID"
+                  ],
+
+                  base_run=runs[
+                      STAGES[0][0]
+                  ],
+
+                  review_run=runs[
+                      STAGES[1][0]
+                  ],
+
+                  preview_run=runs[
+                      STAGES[2][0]
+                  ],
+
+                  ibkr_snapshot=base[
+                      "ibkr_snapshot"
+                  ],
+
+                  counts=counts,
+
+                  base_market_access_held=base[
+                      "market_access_held"
+                  ],
+
+                  base_sec_access_held=base[
+                      "sec_access_held"
+                  ],
+
+                  review_market_access_held=review[
+                      "market_access_held"
+                  ],
+
+                  base_unresolved=base[
+                      "unresolved_market"
+                  ],
+
+                  review_counts=review[
+                      "review_counts"
+                  ],
+
+                  published=False,
+
+              )
+
+              out=Path(
+                  "unified"
+              )
+
+              out.mkdir()
+
+              (
+                  out/"summary.json"
+              ).write_text(
+
+                  json.dumps(
+                      summary,
+                      indent=2,
+                      ensure_ascii=False,
+                      allow_nan=False
+                  )
+
+              )
+
+              (
+                  out/"index.html"
+              ).write_bytes(
+
+                  Path(
+                      "preview/index.html"
+                  ).read_bytes()
+
+              )
+
+              print(
+                  json.dumps(
+                      summary,
+                      indent=2,
+                      ensure_ascii=False
+                  )
+              )
+
+              with open(
+                  os.environ["GITHUB_STEP_SUMMARY"],
+                  "a"
+              ) as f:
+
+                  f.write(
+                      "## V36.4 unified test completed\n\n"
+                  )
+
+                  for wf,id in runs.items():
+
+                      f.write(
+                          "- ["
+                          +wf
+                          +"](https://github.com/"
+                          +REPO
+                          +"/actions/runs/"
+                          +id
+                          +")\n"
+                      )
+
+                  f.write(
+                      "\nNo dashboard was published.\n"
+                  )
+
+          if __name__=="__main__":
+
+              main()
+
+          PY
+
+      - name: Upload unified test result
+        uses: actions/upload-artifact@v4
+        with:
+          name: abu-hisham-short-v36-4-unified-test
+          path: unified/
+          if-no-files-found: error
