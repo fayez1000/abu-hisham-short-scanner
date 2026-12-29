@@ -1,0 +1,853 @@
+name: Abu Hisham V36.2 Absent Stocks Review
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: abu-hisham-v36-current
+  cancel-in-progress: false
+
+jobs:
+  review:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install yfinance==1.9.0 pandas-market-calendars lxml==6.1.1 PyYAML==6.0.3
+
+      - name: Review absent stocks without inventing availability
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, json, os, re, subprocess, time, types, yaml
+          from collections import Counter, defaultdict
+          from datetime import datetime, timedelta
+          from pathlib import Path
+
+          import pandas_market_calendars as pmc
+          import yfinance as yf
+
+          VERSION = "V36.2-ABSENT-MARKET-REVIEW-1"
+
+          BASE = "market-short-current-v2210361.yml"
+          BASE_ART = "abu-hisham-short-current-v2210361"
+
+          WF = "market-short-v36-2-absent-review.yml"
+          ART = "abu-hisham-short-v36-2-absent-review"
+
+          EXCHANGES = (
+              "NASDAQ",
+              "NYSE",
+              "NYSE AMERICAN"
+          )
+
+          BUDGET = 20
+
+          def require(ok, msg):
+              if not ok:
+                  raise ValueError(msg)
+
+          def read(p):
+              return json.loads(Path(p).read_text())
+
+          def load(file, job, step):
+
+              p = Path(".github/workflows") / file
+              raw = p.read_bytes()
+
+              r = next(
+                  x["run"]
+                  for x in yaml.safe_load(raw)["jobs"][job]["steps"]
+                  if x.get("name") == step
+              )
+
+              require(
+                  r.startswith("python3 - <<'PY'\n")
+                  and r.rstrip().endswith("\nPY"),
+                  "Unexpected source format"
+              )
+
+              m = types.ModuleType(job.replace("-", "_"))
+
+              exec(
+                  compile(
+                      r.split("\n", 1)[1].rstrip().rsplit("\nPY", 1)[0],
+                      str(p),
+                      "exec"
+                  ),
+                  m.__dict__
+              )
+
+              return m, hashlib.sha256(raw).hexdigest()
+
+          def latest(wf, art, folder, optional=False):
+
+              runs = json.loads(subprocess.check_output([
+                  "gh", "run", "list",
+                  "--repo", os.environ["GITHUB_REPOSITORY"],
+                  "--workflow", wf,
+                  "--branch", "main",
+                  "--status", "success",
+                  "--limit", "5",
+                  "--json", "databaseId,headBranch,conclusion"
+              ], text=True))
+
+              ids = [
+                  str(r["databaseId"])
+                  for r in runs
+                  if r["headBranch"] == "main"
+                  and r["conclusion"] == "success"
+                  and str(r["databaseId"]) != os.environ["GITHUB_RUN_ID"]
+              ]
+
+              if not ids and optional:
+                  return None
+
+              require(
+                  bool(ids),
+                  "Missing successful workflow " + wf
+              )
+
+              download(ids[0], art, folder)
+
+              return ids[0]
+
+          def download(rid, art, folder):
+
+              require(
+                  re.fullmatch(r"[0-9]+", str(rid)),
+                  "Invalid run id"
+              )
+
+              subprocess.run([
+                  "gh", "run", "download", str(rid),
+                  "--repo", os.environ["GITHUB_REPOSITORY"],
+                  "--name", art,
+                  "--dir", folder
+              ], check=True)
+
+          def key(r):
+
+              return (
+                  r["symbol"],
+                  r.get("conid"),
+                  r.get("figi")
+              )
+
+          def exact_history(history, sources):
+
+              # A fee is usable only from the very same observation.
+
+              for stamp, at, rows in sources:
+
+                  if (stamp, at) != (
+                      history["source_snapshot"],
+                      history["observation_utc"]
+                  ):
+                      continue
+
+                  hits = [
+                      a for a in rows
+                      if a["currency"] == "USD"
+                      and (
+                          a["symbol"] == history["symbol"]
+                          or a.get("conid") == history["conid"]
+                          or a.get("figi") == history["figi"]
+                      )
+                  ]
+
+                  if (
+                      len(hits) == 1
+                      and key(hits[0]) == key(history)
+                  ):
+
+                      a = hits[0]
+
+                      if a["available"] == history["previous_available"]:
+
+                          return a.get("ctb_pct")
+
+              return None
+
+          def classify(m, core):
+
+              if m.get("identity_match") is not True:
+
+                  return "MARKET_IDENTITY_REVIEW"
+
+              if m.get("quote_fresh") is not True:
+
+                  return "QUOTE_FRESHNESS_REVIEW"
+
+              p = core.positive(m.get("price"))
+              c = core.positive(m.get("market_cap"))
+
+              if p is None or c is None:
+
+                  return "MISSING_CAP_OR_PRICE"
+
+              return (
+                  "CAP_BELOW_LIMIT_SHORT_UNKNOWN"
+                  if c < core.LIMIT
+                  else "CAP_AT_OR_ABOVE_LIMIT"
+              )
+
+          def pair(folder, core):
+
+              d = read(folder + "/current.json")
+              s = d["summary"]
+
+              raw = Path(
+                  folder + "/ibkr-usa.txt"
+              ).read_bytes()
+
+              st = read(
+                  folder + "/tracking-state.json"
+              )
+
+              require(
+                  s["version"] == "V36.1-CURRENT-MARKET-1"
+                  and s["tracking_version"] == "V36.1-TRACKING-1"
+                  and st == d["tracking_state"]
+                  and st["source_sha256"] == s["ibkr_sha256"]
+                  == core.sha(raw)
+                  and st["source_snapshot"] == s["ibkr_snapshot"],
+                  "V36.1 report integrity mismatch"
+              )
+
+              snapshot, usd, total = core.ibkr(raw)
+
+              require(
+                  snapshot == s["ibkr_snapshot"]
+                  and total == s["ibkr_total_rows"]
+                  and len(usd) == s["usd_rows"],
+                  "IBKR row count mismatch"
+              )
+
+              require(
+                  s["max_short_inclusive"] == 10000
+                  and s["market_cap_limit_usd"] == 5000000
+                  and s["market_cap_limit_exclusive"] is True,
+                  "Filter mismatch"
+              )
+
+              require(
+                  len(d["watch"]) == len({
+                      key(r["tracking_identity"])
+                      for r in d["watch"]
+                  })
+                  and dict(Counter(
+                      r["status"] for r in d["watch"]
+                  )) == s["watch_counts"],
+                  "Watch mismatch"
+              )
+
+              return d, usd
+
+          def main():
+
+              b, _ = load(
+                  "market-short-live-market-refresh-v221032.yml",
+                  "live-market-refresh",
+                  "Refresh borrowing file and current market review queue"
+              )
+
+              core, digest = b.load_core(b.BASE)
+
+              core.tests()
+
+              v, _ = load(
+                  "market-short-final-operational-v221035.yml",
+                  "final-scanner",
+                  "Run final operational scanner"
+              )
+
+              rid = latest(
+                  BASE,
+                  BASE_ART,
+                  "base"
+              )
+
+              d, usd = pair("base", core)
+
+              s = d["summary"]
+
+              require(
+                  s["engine_hashes"]["v20"] == digest,
+                  "Quote engine changed"
+              )
+
+              now = core.now()
+
+              retrieved = datetime.fromisoformat(
+                  s["ibkr_retrieved_utc"]
+              )
+
+              completed = datetime.fromisoformat(
+                  s["completed_utc"]
+              )
+
+              require(
+                  timedelta(0) <= now-retrieved <= timedelta(hours=24)
+                  and retrieved <= completed <= now
+                  and s["source_dates_ok"] is True
+                  and s["source_dates_ok_at_report"] is True,
+                  "Base report expired: run V36.1 first"
+              )
+
+              today, last, cal = b.make_calendars(
+                  core,
+                  pmc,
+                  now
+              )
+
+              require(
+                  b.date_ok(
+                      core.stamp(s["ibkr_snapshot"]).date(),
+                      today,
+                      last
+                  ),
+                  "IBKR date no longer valid: run V36.1 first"
+              )
+
+              # Learn fees only from existing historical observations,
+              # never today's absence.
+
+              sources = []
+
+              prior = s.get("previous_v361_run")
+
+              if prior:
+
+                  download(
+                      prior,
+                      BASE_ART,
+                      "prior-base"
+                  )
+
+                  prev, prev_usd = pair(
+                      "prior-base",
+                      core
+                  )
+
+                  ps = prev["summary"]
+
+                  sources.append((
+                      ps["ibkr_snapshot"],
+                      ps["ibkr_retrieved_utc"],
+                      prev_usd
+                  ))
+
+              download(
+                  s["memory_run"],
+                  "abu-hisham-short-memory-v221036",
+                  "memory"
+              )
+
+              snap = read("memory/snapshot.json")
+              mem = read("memory/report.json")
+
+              require(
+                  mem["version"] == "V2.2.10.36-MEMORY-1"
+                  and snap["snapshot"] == mem["snapshot"]
+                  == s["recovery_snapshot"]
+                  and snap["sha256"] == mem["sha256"]
+                  and len(snap["rows"]) == mem["total_rows"],
+                  "Historical source mismatch"
+              )
+
+              historical = [
+                  dict(
+                      a,
+                      ctb_pct=core.number(a.get("ctb_raw"))
+                  )
+                  for a in snap["rows"]
+              ]
+
+              sources.append((
+                  snap["snapshot"],
+                  mem["retrieved_utc"],
+                  historical
+              ))
+
+              # Honour previous access stops,
+              # including a previous diagnostic run.
+
+              old35, _, cs, _ = v.previous(core)
+
+              require(
+                  cs != "CHECKPOINT_UNAVAILABLE_REVIEW",
+                  "V35 checkpoint unavailable"
+              )
+
+              latest(
+                  "market-short-current-v221036.yml",
+                  "abu-hisham-short-current-v221036",
+                  "v36"
+              )
+
+              old36 = read("v36/checkpoint.json")
+
+              v.validate_checkpoint(old36)
+
+              old_id = latest(
+                  WF,
+                  ART,
+                  "previous-review",
+                  optional=True
+              )
+
+              old_review = (
+                  read("previous-review/summary.json")
+                  if old_id else None
+              )
+
+              if old_review:
+
+                  require(
+                      old_review["version"] == VERSION,
+                      "Prior review version mismatch"
+                  )
+
+              checkpoints = [
+                  d,
+                  old35,
+                  old36,
+                  {"summary": old_review} if old_review else None
+              ]
+
+              holds = [
+                  v.blocked(
+                      c,
+                      "market_stop_at",
+                      str(last),
+                      now
+                  )[1]
+
+                  for c in checkpoints
+
+                  if c and v.blocked(
+                      c,
+                      "market_stop_at",
+                      str(last),
+                      now
+                  )[0]
+              ]
+
+              held = bool(holds)
+
+              stop = max(holds) if holds else None
+
+              aliases = defaultdict(list)
+
+              for file, nasdaq in (
+                  ("nasdaqlisted.txt", True),
+                  ("otherlisted.txt", False)
+              ):
+
+                  created, items = core.directory(
+                      core.fetch_public(
+                          core.DIR + file,
+                          8000000
+                      ),
+                      nasdaq
+                  )
+
+                  require(
+                      b.date_ok(created.date(), today, last),
+                      "Listing directory stale"
+                  )
+
+                  for item in items:
+
+                      for alias in item["aliases"]:
+
+                          aliases[alias].append(item)
+
+              rows = []
+
+              for w in d["watch"]:
+
+                  if w["status"] != "ABSENT_NOT_ZERO":
+
+                      continue
+
+                  h = w["history"]
+
+                  k = key(w["tracking_identity"])
+
+                  require(
+                      w["available"] is None
+                      and w["ctb_pct"] is None
+                      and w["current_identity"] is None
+                      and key(h) == k
+                      and type(h["previous_available"]) is int
+                      and 0 <= h["previous_available"] <= 10000,
+                      "Absence history mismatch"
+                  )
+
+                  require(
+                      not any(
+                          a["symbol"] == k[0]
+                          or a["conid"] == k[1]
+                          or a["figi"] == k[2]
+                          for a in usd
+                      ),
+                      "Absent identity still exists in source"
+                  )
+
+                  listing = aliases.get(k[0], [])
+
+                  eligible = (
+                      w["listing_exchange"] in EXCHANGES
+                      and len(listing) == 1
+                      and listing[0]["eligible"]
+                      and listing[0]["symbol"] == k[0]
+                      and listing[0]["exchange"] == w["listing_exchange"]
+                      and re.fullmatch(
+                          r"[A-Z0-9]{1,15}",
+                          k[0]
+                      ) is not None
+                  )
+
+                  rows.append(dict(
+
+                      symbol=k[0],
+
+                      conid=k[1],
+
+                      figi=k[2],
+
+                      exchange=w["listing_exchange"],
+
+                      available=None,
+
+                      ctb_pct=None,
+
+                      previous_available=h["previous_available"],
+
+                      previous_ctb_pct=exact_history(
+                          h,
+                          sources
+                      ),
+
+                      observation_utc=h["observation_utc"],
+
+                      source_snapshot=h["source_snapshot"],
+
+                      eligible=bool(eligible),
+
+                      market_cap_usd=None,
+
+                      price_usd=None,
+
+                      quote_utc=None,
+
+                      quote_retrieved_utc=None,
+
+                      short_status="ABSENT_NOT_ZERO",
+
+                      verified=False,
+
+                      current_match=False,
+
+                      review_status=(
+                          "PENDING_MARKET_REVIEW"
+                          if eligible
+                          else "LISTING_REVIEW"
+                      )
+
+                  ))
+
+              # Lowest historical availability first;
+              # do not exceed a shared market budget.
+
+              queue = sorted(
+                  (
+                      r for r in rows
+                      if r["eligible"]
+                  ),
+                  key=lambda r:(
+                      r["previous_available"],
+                      r["symbol"]
+                  )
+              )
+
+              budget = min(
+                  BUDGET,
+                  max(0, 500-s["market_requests"])
+              )
+
+              requests = 0
+
+              for r in queue:
+
+                  if held or stop:
+
+                      r["review_status"] = "ACCESS_HOLD_REVIEW"
+                      continue
+
+                  if requests >= budget:
+
+                      r["review_status"] = "BUDGET_PENDING"
+                      continue
+
+                  time.sleep(2)
+
+                  requests += 1
+
+                  try:
+
+                      info = yf.Ticker(
+                          r["symbol"]
+                      ).get_info()
+
+                      if not isinstance(info,dict) or not info:
+
+                          raise ValueError(
+                              "Empty provider response"
+                          )
+
+                      r["_market"] = core.market(
+                          info,
+                          r,
+                          core.now(),
+                          cal[
+                              "NASDAQ"
+                              if r["exchange"] == "NASDAQ"
+                              else "NYSE"
+                          ]
+                      )
+
+                      r["review_status"] = classify(
+                          r["_market"],
+                          core
+                      )
+
+                  except Exception as e:
+
+                      r["review_status"] = "PROVIDER_ERROR_REVIEW"
+
+                      r["error_type"] = type(e).__name__
+
+                      stop = core.now().isoformat()
+
+              end = core.now()
+
+              _, session, _ = b.make_calendars(
+                  core,
+                  pmc,
+                  end
+              )
+
+              for r in rows:
+
+                  m = r.pop("_market",None)
+
+                  if m:
+
+                      # Recheck age and session at the end of the report.
+
+                      info = dict(
+
+                          symbol=r["symbol"],
+
+                          currency=m["currency"],
+
+                          quoteType=m["quote_type"],
+
+                          exchange=m["exchange"],
+
+                          regularMarketPrice=m["price"],
+
+                          marketCap=m["market_cap"],
+
+                          regularMarketTime=(
+                              datetime.fromisoformat(
+                                  m["quote_utc"]
+                              ).timestamp()
+                              if m["quote_utc"]
+                              else None
+                          )
+
+                      )
+
+                      if m["identity_match"] is True:
+
+                          m2 = core.market(
+                              info,
+                              r,
+                              end,
+                              cal[
+                                  "NASDAQ"
+                                  if r["exchange"] == "NASDAQ"
+                                  else "NYSE"
+                              ]
+                          )
+
+                          r["review_status"] = (
+                              classify(m2,core)
+                              if session == last
+                              else "QUOTE_FRESHNESS_REVIEW"
+                          )
+
+                      if r["review_status"] in (
+                          "CAP_BELOW_LIMIT_SHORT_UNKNOWN",
+                          "CAP_AT_OR_ABOVE_LIMIT"
+                      ):
+
+                          r.update(
+
+                              price_usd=m["price"],
+
+                              market_cap_usd=m["market_cap"],
+
+                              quote_utc=m["quote_utc"],
+
+                              quote_retrieved_utc=m["retrieved_at"]
+
+                          )
+
+                  require(
+                      r["available"] is None
+                      and r["ctb_pct"] is None
+                      and not r["verified"]
+                      and not r["current_match"],
+                      "False match"
+                  )
+
+              summary = dict(
+
+                  version=VERSION,
+
+                  base_run=rid,
+
+                  ibkr_snapshot=s["ibkr_snapshot"],
+
+                  ibkr_retrieved_utc=s["ibkr_retrieved_utc"],
+
+                  completed_utc=end.isoformat(),
+
+                  last_opened_session=str(last),
+
+                  market_stop_at=stop,
+
+                  market_access_held=held,
+
+                  absent_rows=len(rows),
+
+                  eligible_rows=len(queue),
+
+                  market_requests=requests,
+
+                  review_counts=dict(Counter(
+                      r["review_status"]
+                      for r in rows
+                  )),
+
+                  current_matches=0,
+
+                  financially_verified=0
+
+              )
+
+              out = Path("absent-review")
+
+              out.mkdir()
+
+              (out/"report.json").write_text(
+                  json.dumps(
+                      dict(summary=summary,rows=rows),
+                      indent=2,
+                      allow_nan=False
+                  )
+              )
+
+              (out/"summary.json").write_text(
+                  json.dumps(
+                      summary,
+                      indent=2,
+                      allow_nan=False
+                  )
+              )
+
+              fields = [
+
+                  "symbol",
+                  "exchange",
+                  "available",
+                  "ctb_pct",
+                  "previous_available",
+                  "previous_ctb_pct",
+                  "price_usd",
+                  "market_cap_usd",
+                  "short_status",
+                  "review_status",
+                  "observation_utc",
+                  "source_snapshot",
+                  "quote_utc",
+                  "quote_retrieved_utc"
+
+              ]
+
+              with (out/"absent-stocks.csv").open(
+                  "w",
+                  encoding="utf-8-sig",
+                  newline=""
+              ) as f:
+
+                  writer = csv.DictWriter(
+                      f,
+                      fields,
+                      extrasaction="ignore"
+                  )
+
+                  writer.writeheader()
+
+                  writer.writerows(rows)
+
+              msg = (
+                  "## V36.2 quote-only review\n\n"
+                  + json.dumps(summary,indent=2)
+              )
+
+              print(msg)
+
+              with open(
+                  os.environ["GITHUB_STEP_SUMMARY"],
+                  "a"
+              ) as f:
+
+                  f.write(
+                      msg
+                      + "\n\nNo current short availability is inferred.\n"
+                  )
+
+          if __name__ == "__main__":
+
+              main()
+
+          PY
+
+      - name: Save independent review
+        uses: actions/upload-artifact@v6
+        with:
+          name: abu-hisham-short-v36-2-absent-review
+          path: absent-review/
+          if-no-files-found: error
+          retention-days: 90
