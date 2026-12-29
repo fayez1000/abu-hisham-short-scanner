@@ -1,0 +1,813 @@
+name: Abu Hisham V36 Tracking Audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Test and audit corrected tracking
+        run: |
+          python3 - <<'PY'
+          import os, json, re, hashlib, subprocess, textwrap, types
+          from pathlib import Path
+          from collections import Counter, defaultdict
+          from datetime import datetime, timezone, timedelta
+
+          VERSION = "V36-TRACKING-AUDIT-1"
+          LIMIT = 10000
+          WATCH = {"MRNO", "COOT", "CETX", "VRAX", "VWAV"}
+
+          def require(ok, message):
+              if not ok:
+                  raise ValueError(message)
+
+          def read(path):
+              return json.loads(Path(path).read_text())
+
+          def gh(*args):
+              return subprocess.check_output(
+                  ["gh", *args, "--repo", os.environ["GITHUB_REPOSITORY"]],
+                  text=True
+              )
+
+          def latest(workflow):
+              rows = json.loads(gh(
+                  "run", "list",
+                  "--workflow", workflow,
+                  "--branch", "main",
+                  "--status", "success",
+                  "--limit", "1",
+                  "--json", "databaseId"
+              ))
+
+              require(
+                  len(rows) == 1,
+                  "No successful run: " + workflow
+              )
+
+              return str(rows[0]["databaseId"])
+
+          def download(run, artifact, folder):
+              require(
+                  re.fullmatch(r"[0-9]+", run),
+                  "Invalid run ID"
+              )
+
+              gh(
+                  "run", "download", run,
+                  "--name", artifact,
+                  "--dir", folder
+              )
+
+          def valid_id(c, f):
+              return isinstance(c, str) and isinstance(f, str) and bool(
+                  re.fullmatch(r"[1-9][0-9]*", c)
+                  and re.fullmatch(r"BBG[A-Z0-9]{9}", f)
+              )
+
+          def low(n):
+              return type(n) is int and 0 <= n <= LIMIT
+
+          def tracking(current, previous, recovery, memory):
+
+              seeds = {}
+              anchors = defaultdict(set)
+              memory_ids = defaultdict(set)
+
+              for r in memory["rows"]:
+                  if r["currency"] == "USD" and valid_id(r["conid"], r["figi"]):
+                      memory_ids[(r["symbol"], r["conid"])].add(r["figi"])
+
+              def add(symbol, conid, figi, reason):
+
+                  k = (symbol, conid, figi)
+
+                  seeds.setdefault(k, set()).add(reason)
+
+                  if valid_id(conid, figi):
+                      anchors[(symbol, conid)].add(figi)
+
+              for d, tag in [
+                  (previous, "V35_MATCH"),
+                  (current, "V36_MATCH")
+              ]:
+
+                  candidates = {
+                      r["symbol"]
+                      for r in d["candidates"]
+                  }
+
+                  for item in d["market_rows"]:
+
+                      r = item["source"]
+
+                      if r["symbol"] in candidates and item["status"] in (
+                          "LATEST_AVAILABLE_PROVIDER_MATCH_REVIEW",
+                          "LATEST_AVAILABLE_PROVIDER_MATCH_CTB_MISSING_REVIEW"
+                      ):
+
+                          add(
+                              r["symbol"],
+                              r["conid"],
+                              r["figi"],
+                              tag
+                          )
+
+              for r in recovery["rows"]:
+
+                  if (
+                      r["status"] != "ABSENT_NOT_ZERO"
+                      and not low(r.get("previous_available"))
+                  ):
+                      continue
+
+                  add(
+                      r["symbol"],
+                      r.get("conid"),
+                      r.get("figi"),
+                      "RECOVERY_" + r["status"]
+                  )
+
+              for e in recovery["memory_events"]:
+
+                  if e["currency"] != "USD" or e["status"] not in (
+                      "SHORT_DROP",
+                      "EXPLICIT_ZERO",
+                      "DISAPPEARED"
+                  ):
+                      continue
+
+                  if not (
+                      low(e.get("previous_available"))
+                      or low(e.get("current_available"))
+                  ):
+                      continue
+
+                  sym = e["symbol"]
+                  c = e["conid"]
+
+                  fs = set(
+                      anchors.get((sym, c), set())
+                  )
+
+                  if e.get("source_snapshot") == memory.get("snapshot"):
+
+                      fs.update(
+                          memory_ids.get((sym, c), set())
+                      )
+
+                  add(
+                      sym,
+                      c,
+                      next(iter(fs)) if len(fs) == 1 else None,
+                      "MEMORY_" + e["status"]
+                  )
+
+              for sym in WATCH:
+
+                  if not any(k[0] == sym for k in seeds):
+
+                      add(
+                          sym,
+                          None,
+                          None,
+                          "NAMED_WATCH"
+                      )
+
+              return seeds
+
+          def classify(seeds, rows):
+
+              symbols = defaultdict(list)
+              conids = defaultdict(list)
+              figis = defaultdict(list)
+
+              for r in rows:
+
+                  if r["currency"] != "USD":
+                      continue
+
+                  symbols[r["symbol"]].append(r)
+
+                  if r["conid"]:
+                      conids[r["conid"]].append(r)
+
+                  if r["figi"]:
+                      figis[r["figi"]].append(r)
+
+              out = []
+
+              for (sym, c, f), reasons in sorted(
+                  seeds.items(),
+                  key=lambda x: tuple(str(v) for v in x[0])
+              ):
+
+                  hits = symbols[sym]
+
+                  collisions = (
+                      conids.get(c, [])
+                      + figis.get(f, [])
+                  )
+
+                  if (c or f) and not valid_id(c, f):
+
+                      out.append(dict(
+                          symbol=sym,
+                          conid=c,
+                          figi=f,
+                          reasons=sorted(reasons),
+                          status="IDENTITY_REVIEW",
+                          available=None,
+                          ctb_raw=None,
+                          source_rows=hits,
+                          identity_hits=len(collisions)
+                      ))
+
+                      continue
+
+                  if not hits and not collisions:
+
+                      status = (
+                          "ABSENT_NOT_ZERO"
+                          if valid_id(c, f)
+                          else "NOT_IN_SOURCE"
+                      )
+
+                      a = None
+
+                  else:
+
+                      a = hits[0] if len(hits) == 1 else None
+
+                      if (
+                          not a
+                          or not valid_id(a["conid"], a["figi"])
+                          or len(conids[a["conid"]]) != 1
+                          or len(figis[a["figi"]]) != 1
+                          or (
+                              (c or f)
+                              and (
+                                  not valid_id(c, f)
+                                  or (c, f) != (a["conid"], a["figi"])
+                              )
+                          )
+                      ):
+
+                          a = None
+                          status = "IDENTITY_REVIEW"
+
+                      else:
+
+                          n = a["available"]
+
+                          status = (
+                              "AVAILABILITY_UNKNOWN"
+                              if n is None else
+                              "EXPLICIT_ZERO"
+                              if n == 0 else
+                              "LOW_AVAILABLE"
+                              if low(n) else
+                              "ABOVE_LIMIT"
+                          )
+
+                  out.append(dict(
+                      symbol=sym,
+                      conid=c,
+                      figi=f,
+                      reasons=sorted(reasons),
+                      status=status,
+                      available=a["available"] if a else None,
+                      ctb_raw=a.get("ctb_raw") if a else None,
+                      source_rows=hits,
+                      identity_hits=len(collisions)
+                  ))
+
+              require(
+                  len(out) == len(seeds),
+                  "Tracking coverage mismatch"
+              )
+
+              require(
+                  all(
+                      r["available"] is None
+                      for r in out
+                      if r["status"] in (
+                          "ABSENT_NOT_ZERO",
+                          "NOT_IN_SOURCE",
+                          "IDENTITY_REVIEW",
+                          "AVAILABILITY_UNKNOWN"
+                      )
+                  ),
+                  "Unknown cannot become zero"
+              )
+
+              return out
+
+          def tests():
+
+              k = (
+                  "TEST",
+                  "123",
+                  "BBG000000001"
+              )
+
+              seed = {
+                  k: {"MEMORY_SHORT_DROP"}
+              }
+
+              def row(n, **kw):
+
+                  return dict(
+                      dict(
+                          symbol=k[0],
+                          conid=k[1],
+                          figi=k[2],
+                          currency="USD",
+                          available=n,
+                          ctb_raw="24.49"
+                      ),
+                      **kw
+                  )
+
+              cases = [
+
+                  ([], "ABSENT_NOT_ZERO", None),
+
+                  ([row(0)], "EXPLICIT_ZERO", 0),
+
+                  ([row(100)], "LOW_AVAILABLE", 100),
+
+                  ([row(10000)], "LOW_AVAILABLE", 10000),
+
+                  ([row(10001)], "ABOVE_LIMIT", 10001),
+
+                  ([row(None)], "AVAILABILITY_UNKNOWN", None),
+
+                  (
+                      [row(100), row(100)],
+                      "IDENTITY_REVIEW",
+                      None
+                  ),
+
+                  (
+                      [row(100, figi="BBG000000002")],
+                      "IDENTITY_REVIEW",
+                      None
+                  ),
+
+                  (
+                      [row(100, symbol="OTHER")],
+                      "IDENTITY_REVIEW",
+                      None
+                  ),
+
+                  (
+                      [row(100, currency="EUR")],
+                      "ABSENT_NOT_ZERO",
+                      None
+                  ),
+
+                  (
+                      [row(100), row(100, symbol="ALIAS")],
+                      "IDENTITY_REVIEW",
+                      None
+                  )
+
+              ]
+
+              for rows, status, available in cases:
+
+                  r = classify(seed, rows)[0]
+
+                  require(
+                      (r["status"], r["available"])
+                      == (status, available),
+                      "Failed: " + status
+                  )
+
+              empty = {
+                  "candidates": [],
+                  "market_rows": []
+              }
+
+              rec = {
+
+                  "rows": [],
+
+                  "memory_events": [
+
+                      dict(
+                          symbol=k[0],
+                          conid=k[1],
+                          currency="USD",
+                          status="SHORT_DROP",
+                          previous_available=8000,
+                          current_available=100,
+                          source_snapshot="2026.12.28|19:04:40"
+                      )
+
+                  ]
+
+              }
+
+              all_seeds = tracking(
+                  empty,
+                  empty,
+                  rec,
+                  {
+                      "snapshot": "2026.12.28|19:04:40",
+                      "rows": [row(100)]
+                  }
+              )
+
+              require(
+                  k in all_seeds
+                  and classify(
+                      {k: all_seeds[k]},
+                      []
+                  )[0]["status"] == "ABSENT_NOT_ZERO",
+                  "Regression: drop disappears from follow-up"
+              )
+
+              require(
+                  classify(
+                      {
+                          (k[0], k[1], None):
+                          {"MEMORY_SHORT_DROP"}
+                      },
+                      [row(100)]
+                  )[0]["status"] == "IDENTITY_REVIEW",
+                  "Unanchored event"
+              )
+
+              require(
+                  classify(
+                      {
+                          (k[0], k[1], None):
+                          {"MEMORY_SHORT_DROP"}
+                      },
+                      []
+                  )[0]["status"] == "IDENTITY_REVIEW",
+                  "Unanchored absence"
+              )
+
+              print("14 regression cases passed")
+
+          def main():
+
+              tests()
+
+              rid = latest(
+                  "market-short-current-v221036.yml"
+              )
+
+              download(
+                  rid,
+                  "abu-hisham-short-current-v221036",
+                  "current"
+              )
+
+              current = read(
+                  "current/current.json"
+              )
+
+              s = current["summary"]
+
+              require(
+                  s["version"] == "V36-CURRENT-MARKET-1",
+                  "Wrong current version"
+              )
+
+              download(
+                  str(s["recovery_run"]),
+                  "abu-hisham-short-recovery-v221036",
+                  "recovery"
+              )
+
+              download(
+                  str(s["memory_run"]),
+                  "abu-hisham-short-memory-v221036",
+                  "memory"
+              )
+
+              recovery = read(
+                  "recovery/recovery.json"
+              )
+
+              memory = read(
+                  "memory/snapshot.json"
+              )
+
+              ms = read(
+                  "memory/report.json"
+              )
+
+              require(
+                  recovery["snapshot"]
+                  == memory["snapshot"]
+                  == ms["snapshot"]
+                  == s["recovery_snapshot"]
+
+                  and recovery["retrieved_utc"]
+                  == ms["retrieved_utc"]
+
+                  and memory["sha256"]
+                  == ms["sha256"]
+
+                  and len(memory["rows"])
+                  == ms["total_rows"]
+
+                  and dict(
+                      Counter(
+                          r["status"]
+                          for r in recovery["rows"]
+                      )
+                  ) == recovery["counts"],
+
+                  "Historical artifact mismatch"
+              )
+
+              v35id = latest(
+                  "market-short-final-operational-v221035.yml"
+              )
+
+              download(
+                  v35id,
+                  "abu-hisham-short-final-v221035",
+                  "v35"
+              )
+
+              previous = read(
+                  "v35/abu-hisham-short-final-v221035.json"
+              )
+
+              require(
+                  previous["summary"]["version"]
+                  == "MARKET-SHORT-FINAL-OPERATIONAL-V2.2.10.35",
+                  "Wrong V35 version"
+              )
+
+              code = Path(
+                  ".github/workflows/market-short-memory-v221036.yml"
+              ).read_text()
+
+              source = textwrap.dedent(
+                  code.split(
+                      "python3 - <<'PY'\n",
+                      1
+                  )[1].split(
+                      "\n          PY",
+                      1
+                  )[0]
+              )
+
+              mod = types.ModuleType(
+                  "memory_parser"
+              )
+
+              exec(
+                  compile(
+                      source,
+                      "memory_parser",
+                      "exec"
+                  ),
+                  mod.__dict__
+              )
+
+              require(
+                  mod.VERSION == "V2.2.10.36-MEMORY-1",
+                  "Wrong parser version"
+              )
+
+              links = mod.Links()
+
+              links.feed(
+                  mod.fetch(
+                      mod.INDEX,
+                      3_000_000
+                  ).decode("utf-8")
+              )
+
+              require(
+                  len(links.urls) == 1,
+                  "Official IBKR link unavailable"
+              )
+
+              raw = mod.fetch(
+                  next(iter(links.urls)),
+                  10_000_000
+              )
+
+              stamp, rows = mod.parse(raw)
+
+              digest = hashlib.sha256(
+                  raw
+              ).hexdigest()
+
+              now = datetime.now(
+                  timezone.utc
+              )
+
+              for oldstamp, oldhash, total in [
+
+                  (
+                      s["ibkr_snapshot"],
+                      s["ibkr_sha256"],
+                      s["ibkr_total_rows"]
+                  ),
+
+                  (
+                      memory["snapshot"],
+                      memory["sha256"],
+                      ms["total_rows"]
+                  ),
+
+                  (
+                      previous["summary"]["ibkr_snapshot"],
+                      previous["summary"]["ibkr_sha256"],
+                      previous["summary"]["ibkr_total_rows"]
+                  )
+
+              ]:
+
+                  require(
+                      stamp >= oldstamp
+                      and len(rows) >= .8 * total,
+                      "Older or incomplete IBKR file"
+                  )
+
+                  require(
+                      stamp != oldstamp
+                      or digest == oldhash,
+                      "Snapshot hash conflict"
+                  )
+
+              for at in (
+
+                  s["ibkr_retrieved_utc"],
+
+                  ms["retrieved_utc"],
+
+                  previous["summary"]["ibkr_retrieved_utc"]
+
+              ):
+
+                  t = datetime.fromisoformat(at)
+
+                  require(
+                      t.tzinfo is not None
+                      and timedelta(0)
+                      <= now - t
+                      <= timedelta(days=90),
+                      "Stale history"
+                  )
+
+              seeds = tracking(
+                  current,
+                  previous,
+                  recovery,
+                  memory
+              )
+
+              verified = classify(
+                  seeds,
+                  rows
+              )
+
+              old_symbols = {
+                  r["symbol"]
+                  for r in current["watch"]
+              }
+
+              added = sorted(
+                  {
+                      r["symbol"]
+                      for r in verified
+                  }
+                  - old_symbols
+              )
+
+              result = dict(
+
+                  version=VERSION,
+
+                  test_cases_passed=14,
+
+                  current_run=rid,
+
+                  v35_run=v35id,
+
+                  source_snapshot=stamp,
+
+                  source_sha256=digest,
+
+                  retrieved_utc=now.isoformat(),
+
+                  source_timezone_verified=False,
+
+                  row_count=len(rows),
+
+                  same_snapshot_as_current=(
+                      stamp == s["ibkr_snapshot"]
+                      and digest == s["ibkr_sha256"]
+                  ),
+
+                  counts=dict(
+                      Counter(
+                          r["status"]
+                          for r in verified
+                      )
+                  ),
+
+                  newly_tracked=added,
+
+                  rows=verified,
+
+                  note=(
+                      "Read-only audit; absence is not zero; "
+                      "no market or SEC qualification."
+                  )
+
+              )
+
+              out = Path("audit")
+
+              out.mkdir(exist_ok=True)
+
+              (out / "tracking-audit.json").write_text(
+
+                  json.dumps(
+                      result,
+                      indent=2,
+                      allow_nan=False
+                  )
+
+              )
+
+              print(
+                  "Counts:",
+                  result["counts"],
+                  "Newly tracked:",
+                  len(added)
+              )
+
+              print(
+
+                  "SNTI:",
+
+                  json.dumps([
+                      r
+                      for r in verified
+                      if r["symbol"] == "SNTI"
+                  ])
+
+              )
+
+              with open(
+                  os.environ["GITHUB_STEP_SUMMARY"],
+                  "a"
+              ) as f:
+
+                  f.write(
+                      "## Tracking regression audit\n\n"
+                      "14/14 tests passed.\n\n"
+                  )
+
+                  f.write(
+                      "Counts: "
+                      + str(result["counts"])
+                      + "\n\nNewly tracked: "
+                      + str(len(added))
+                  )
+
+                  f.write(
+                      "\n\nSee tracking-audit.json. "
+                      "Missing is not zero. "
+                      "No deployment performed.\n"
+                  )
+
+          if __name__ == "__main__":
+              main()
+
+          PY
+
+      - name: Save audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: abu-hisham-v36-tracking-audit
+          path: audit/
+          if-no-files-found: error
